@@ -1,0 +1,46 @@
+[package]
+name = "tandem"
+version = "0.1.0"
+edition = "2024"
+description = "Claude and ChatGPT side by side, in one native workspace"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+egui = "0.37"
+egui-phosphor = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+portable-pty = "0.9"
+vt100 = "0.18"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+similar = "3"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+fontdb = "0.24"
+rfd = "0.18"
+arboard = "3"
+ignore = "0.4"
+dirs = "7"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Security"] }
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
