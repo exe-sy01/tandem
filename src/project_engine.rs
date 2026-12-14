@@ -1,0 +1,304 @@
+use super::*;
+use crate::project::{Artifact, CheckRun, CheckResult, Preset};
+use base64::Engine as _;
+
+impl Engine {
+    pub fn steer_user(&mut self, i: usize, agent: Agent, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() { return; }
+        let s = &mut self.sessions[i];
+        let item = Item::new(Author::User, Body::Text { text:text.clone(), to:Some(agent.target()), files:vec![], peer:false });
+        let id = item.id.clone();
+        s.push(item);
+        let delivery = format!("[Correction from the user]\n{text}");
+        let r = &s.run[agent.i()];
+        let can_steer = r.state == State::Working && !r.stopping;
+        if can_steer && agent == Agent::Codex
+            && !r.turn.is_empty() && let (Some(c), Some(thread)) = (&mut self.codex, &s.ids[1])
+        {
+            c.steer(Tag::UserSteer { session:s.id.clone(), id, text }, thread, &r.turn, &delivery);
+            s.notice(Author::System, "Waiting for ChatGPT to accept the correction.", false);
+        } else if can_steer && self.steer(i, agent, &delivery, None) {
+            let s = &mut self.sessions[i];
+            s.run[agent.i()].user_steers.insert(delivery, (id, text));
+            s.notice(Author::System, format!("Sent the correction to {}'s current turn.", agent.name()), false);
+        } else {
+            self.queue_correction(i, agent, id, text);
+        }
+    }
+
+    pub(super) fn queue_correction(&mut self, i: usize, agent: Agent, id: String, text: String) {
+        let s = &mut self.sessions[i];
+        let mut prompt = Prompt::new(Outgoing { text, target:agent.target(), files:vec![] });
+        prompt.id = id;
+        prompt.mode = Some(Flow::Parallel);
+        s.work.queue.push_front(prompt);
+        s.notice(Author::System, format!("Correction queued for {}'s next turn.", agent.name()), false);
+        if self.persist_work(i) { self.pump(i); }
+    }
+
+    pub fn project_preset(&self, cwd: &str) -> Option<&Preset> {
+        self.set.project_presets.get(&crate::project::key(cwd))
+    }
+
+    pub fn save_project_preset(&mut self, i: usize, mut preset: Preset, capture_defaults: bool) {
+        let session = &self.sessions[i];
+        if capture_defaults {
+            let mut cfg = session.cfg.clone();
+            cfg.copies.clear();
+            cfg.pinned.clear();
+            cfg.forked = false;
+            preset.defaults = Some(cfg);
+        }
+        self.set.project_presets.insert(crate::project::key(&session.cwd), preset);
+        self.set.save();
+        self.toast("Project preset saved", false);
+    }
+
+    pub(super) fn project_context(&self, i: usize, agent: Agent, prompt: &str) -> String {
+        let session = &self.sessions[i];
+        let mut text = String::new();
+        if let Some(preset) = self.project_preset(&session.cwd) {
+            let brief = util::clip(&preset.brief, 5000);
+            if !brief.is_empty() || !preset.build.is_empty() || !preset.launch.is_empty() {
+                text += &format!("<user_project_brief>\n{brief}\nBuild: {}\nLaunch: {}\n</user_project_brief>\n\n",
+                    util::clip(&preset.build, 600), util::clip(&preset.launch, 600));
+            }
+        }
+        let skills = self.relevant_skills(i, agent, prompt, 3);
+        if !skills.is_empty() {
+            text += "Installed skills that may fit this task. Read the skill instructions when they apply:\n";
+            for skill in skills {
+                text += &format!("- {} [{}]: {}\n", skill.name, skill.path, util::clip(&skill.desc, 180));
+            }
+            text += "\n";
+        }
+        text
+    }
+
+    pub fn relevant_skills(&self, i: usize, agent: Agent, query: &str, max: usize) -> Vec<&SkillRow> {
+        let words = skill_words(query);
+        if words.is_empty() { return Vec::new(); }
+        let project = crate::project::key(&self.sessions[i].cwd);
+        let mut matches = self.skills[agent.i()].iter().filter(|row| row.enabled && !row.path.is_empty()).filter(|row| {
+            row.scope != "project" || crate::project::key(&row.path).strip_prefix(&project).is_some_and(|suffix| suffix.starts_with('/'))
+        }).filter_map(|row| {
+            let names = skill_words(&row.name);
+            let descriptions = skill_words(&row.desc);
+            let name_hits = names.intersection(&words).count();
+            let desc_hits = descriptions.intersection(&words).count();
+            (name_hits > 0 || desc_hits > 1).then_some((3 * name_hits + desc_hits.min(5), row))
+        }).collect::<Vec<_>>();
+        matches.sort_by(|(left, a), (right, b)| right.cmp(left).then_with(|| a.name.cmp(&b.name)));
+        matches.into_iter().take(max).map(|(_, row)| row).collect()
+    }
+
+    pub(super) fn reload_command(&mut self, i: usize, command: &str) -> bool {
+        let Some(args) = command.strip_prefix("/reload") else { return false };
+        if !args.is_empty() && !args.starts_with(char::is_whitespace) { return false; }
+        let kind = args.trim();
+        let cwd = self.sessions[i].cwd.clone();
+        match kind {
+            "skills" => {
+                self.refresh_skills(&cwd);
+                self.sessions[i].notice(Author::System, "Refreshed the skill catalogue.", false);
+            }
+            "" | "all" | "mcp" | "plugins" => {
+                self.reload_session = Some(self.sessions[i].id.clone());
+                if self.sessions.iter().any(Session::any_busy) {
+                    self.sessions[i].notice(Author::System, "Reload scheduled for when the current turns finish.", false);
+                }
+                self.complete_reload_if_idle();
+            }
+            _ => self.sessions[i].notice(Author::System, "Use /reload, /reload skills, /reload mcp, or /reload plugins.", true),
+        }
+        true
+    }
+
+    pub(super) fn complete_reload_if_idle(&mut self) {
+        if self.reload_session.is_none() || self.sessions.iter().any(Session::any_busy) { return; }
+        let id = self.reload_session.take().unwrap();
+        let cwd = self.idx(&id).map_or_else(String::new, |i| self.sessions[i].cwd.clone());
+        for session in &mut self.sessions {
+            for run in &mut session.run {
+                (run.claude, run.acp) = (None, None);
+                run.thread_open = false;
+                run.run = 0;
+                run.key.clear();
+            }
+        }
+        if !self.set.off.contains(&Agent::Codex) && self.exe(Agent::Codex).is_some() {
+            self.reconnect_codex();
+        }
+        self.refresh_mcp(&cwd);
+        self.refresh_skills(&cwd);
+        if let Some(i) = self.idx(&id) {
+            self.sessions[i].notice(Author::System, "Refreshed the catalogues. The next turn reconnects its provider plugins and MCP servers.", false);
+        }
+    }
+
+    pub fn publish_artifact(&mut self, i: usize, title: &str, kind: &str, author: Option<Agent>, data: &[u8]) -> Result<Artifact, String> {
+        if self.sessions[i].work.artifacts.len() >= 100 { return Err("This chat already has 100 artifacts.".into()); }
+        let artifact = Artifact::write(title, kind, author, data)?;
+        self.sessions[i].work.artifacts.push(artifact.clone());
+        if !self.persist_work(i) {
+            self.sessions[i].work.artifacts.pop();
+            let _ = std::fs::remove_file(artifact.path());
+            return Err("Could not save the artifact to this chat.".into());
+        }
+        Ok(artifact)
+    }
+
+    pub fn review_artifacts(&self, i: usize) -> Vec<crate::snap::ReviewArtifact> {
+        self.sessions[i].items.iter().rev().filter_map(|item| item.review.as_ref())
+            .filter(|event| event["kind"] == "snapshot")
+            .filter_map(|event| serde_json::from_value(event["handoff"].clone()).ok()).take(20).collect()
+    }
+
+    pub fn run_verified_check(&mut self, i: usize, artifact: &str, n: usize) -> bool {
+        let session = &self.sessions[i];
+        if session.work.checks.iter().any(|check| check.result.is_none()) { return false; }
+        let Some(snapshot) = self.review_artifacts(i).into_iter().find(|a| a.id == artifact) else { return false };
+        let Some(check) = self.project_preset(&session.cwd).and_then(|preset| preset.checks.get(n)).cloned() else { return false };
+        if check.program.trim().is_empty() { return false; }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let session = session.id.clone();
+        let entry = CheckRun { id:id.clone(), artifact:snapshot.id.clone(), revision:snapshot.revision.clone(), check:check.clone(), result:None };
+        let runs = &mut self.sessions[i].work.checks;
+        if runs.len() >= 60 { runs.remove(0); }
+        runs.push(entry);
+        if !self.persist_work(i) {
+            self.sessions[i].work.checks.pop();
+            return false;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::project::verify(&snapshot, &check);
+            let _ = tx.send(Msg::CheckDone { session, id, result });
+        });
+        true
+    }
+
+    pub(super) fn waiting_for_checks(&mut self, i: usize, id: &str) -> bool {
+        let session = &self.sessions[i];
+        let Some(preset) = self.project_preset(&session.cwd).filter(|p| p.verify_before_review) else { return false };
+        if session.work.checks.iter().any(|c| c.result.is_none()) { return true; }
+        let next = preset.checks.iter().position(|check| !check.program.trim().is_empty()
+            && !session.work.checks.iter().any(|run| run.artifact == id && run.check == *check));
+        next.is_some_and(|n| self.run_verified_check(i, id, n))
+    }
+
+    pub(super) fn check_summary(&self, i: usize, id: &str) -> String {
+        let mut summary = String::new();
+        for run in self.sessions[i].work.checks.iter().filter(|run| run.artifact == id) {
+            if let Some(result) = &run.result {
+                summary += &format!("\n- {} [{}]\n{}", run.check.name, if result.passed { "passed" } else { "failed or interrupted" }, util::clip(&result.output, 1200));
+            }
+        }
+        if summary.is_empty() { summary } else { format!("\n\nTandem verified checks on this exact revision:{summary}\n") }
+    }
+
+    pub(super) fn check_done(&mut self, i: usize, id: &str, result: CheckResult) {
+        let s = &mut self.sessions[i];
+        let Some(check) = s.work.checks.iter_mut().find(|c| c.id == id) else { return };
+        let state = if result.passed { "passed" } else { "failed" };
+        let message = format!("Check “{}” {state} on review snapshot {}.", check.check.name, check.artifact);
+        let error = !result.passed;
+        check.result = Some(result);
+        s.notice(Author::System, message, error);
+        self.persist_work(i);
+        self.pump(i);
+    }
+
+    pub(super) fn project_tool(&mut self, i: usize, agent: Agent, tool: &str, args: &Value) -> Result<Value, String> {
+        let structured = match tool {
+            "artifact_create" => {
+                let kind = args["kind"].as_str().unwrap_or("markdown");
+                let content = args["content"].as_str().ok_or("content is required")?;
+                if content.len() > 1_400_000 { return Err("Artifact exceeds the size limit.".into()); }
+                let bytes = if matches!(kind, "png" | "jpeg") {
+                    base64::engine::general_purpose::STANDARD.decode(content).map_err(|e| e.to_string())?
+                } else { content.as_bytes().to_vec() };
+                let a = self.publish_artifact(i, args["title"].as_str().unwrap_or(""), kind, Some(agent), &bytes)?;
+                self.sessions[i].push(Item::new(agent.author(), Body::Artifact { id: a.id.clone(), title: a.title.clone(), kind: a.kind.clone() }));
+                json!(a)
+            }
+            "artifact_list" => json!({"artifacts":self.sessions[i].work.artifacts}),
+            "artifact_read" => {
+                let a = self.sessions[i].work.artifacts.iter().find(|a| Some(a.id.as_str()) == args["id"].as_str()).ok_or("This chat has no artifact with that ID.")?;
+                let data = std::fs::read(a.path()).map_err(|e| e.to_string())?;
+                if matches!(a.kind.as_str(), "png" | "jpeg") {
+                    return Ok(json!({"image":base64::engine::general_purpose::STANDARD.encode(data),"mime":if a.kind == "png" { "image/png" } else { "image/jpeg" },"structured":{"artifact":a}}));
+                }
+                let text = String::from_utf8(data).map_err(|e| e.to_string())?;
+                let start = args["offset"].as_u64().unwrap_or(0).min(text.len() as u64) as usize;
+                if !text.is_char_boundary(start) { return Err("Use the byte offset returned by the previous read.".into()); }
+                let end = (start..=(start + 20_000).min(text.len())).rev().find(|&n| text.is_char_boundary(n)).unwrap_or(start);
+                json!({"artifact":a,"text":&text[start..end],"next_offset":(end < text.len()).then_some(end)})
+            }
+            "skills_find" => {
+                let mut team = vec![agent];
+                if args["include_teammates"] != false && self.set.share_mcp { team.extend(self.mates(agent)); }
+                let query = args["query"].as_str().unwrap_or("");
+                json!({"skills":team.iter().flat_map(|&a| self.relevant_skills(i, a, query, 4)).map(|s| {
+                    json!({"agent":s.agent.name(),"name":s.name,"description":s.desc,"path":s.path,"scope":s.scope})
+                }).collect::<Vec<_>>()})
+            }
+            "skill_read" => {
+                let name = args["name"].as_str().unwrap_or("").trim();
+                let row = self.skills.iter().flatten().find(|s| s.enabled && s.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("No enabled skill is called {name}."))?;
+                let main = std::path::PathBuf::from(&row.path);
+                let dir = if main.is_dir() { main.clone() } else { main.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
+                let path = match args["file"].as_str().filter(|f| !f.is_empty()) {
+                    // Only files in the skill's own folder.
+                    Some(f) => {
+                        let p = dir.join(f).canonicalize().map_err(|e| e.to_string())?;
+                        if !p.starts_with(dir.canonicalize().map_err(|e| e.to_string())?) { return Err("That file is not part of the skill.".into()); }
+                        p
+                    }
+                    None if main.is_dir() => main.join("SKILL.md"),
+                    None => main,
+                };
+                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let files: Vec<String> = walkdir_files(&dir, 40);
+                json!({"name":row.name,"from":row.agent.name(),"folder":dir.to_string_lossy(),"content":util::clip(&text, 40_000),"files":files})
+            }
+            "check_results" => {
+                let runs = self.sessions[i].work.checks.iter().rev().filter(|c| {
+                    args["artifact_id"].as_str().is_none_or(|id| c.artifact == id)
+                }).take(8).map(|c| {
+                    let summary = c.result.as_ref().map(|r| json!({"passed":r.passed,"exit_code":r.exit_code,"output":util::clip(&r.output, 4500),"elapsed_ms":r.elapsed_ms}));
+                    json!({"id":c.id,"artifact_id":c.artifact,"revision":c.revision,"check":c.check,"result":summary})
+                }).collect::<Vec<_>>();
+                json!({"runs":runs})
+            }
+            _ => return Err("Unknown project tool.".into()),
+        };
+        Ok(json!({"structured":structured}))
+    }
+}
+
+fn skill_words(text: &str) -> HashSet<String> {
+    const COMMON: &[&str] = &["about","after","also","another","before","create","files","from","have","into","make","more","need","other","should","some","task","that","their","them","there","these","this","through","when","which","will","with","work","would","your"];
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.len() >= 4)
+        .map(str::to_lowercase).filter(|word| !COMMON.contains(&word.as_str())).collect()
+}
+
+/// Files in a skill's folder, relative to it, a few levels deep.
+fn walkdir_files(dir: &std::path::Path, max: usize) -> Vec<String> {
+    let mut out = vec![];
+    let mut todo = vec![(dir.to_path_buf(), 0)];
+    while let Some((d, depth)) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth < 2 { todo.push((p, depth + 1)); }
+            } else if let Ok(r) = p.strip_prefix(dir) {
+                out.push(r.to_string_lossy().replace('\\', "/"));
+            }
+            if out.len() >= max { return out; }
+        }
+    }
+    out.sort();
+    out
+}

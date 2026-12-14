@@ -1,2 +1,8 @@
 /target
-*.log
+/build.log
+/Tandem.exe
+/Tandem.old.exe
+/Tandem.old*.exe
+/ios/build/
+/ios/*.xcodeproj/
+/ios/*.ipa

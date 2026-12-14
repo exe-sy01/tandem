@@ -1,0 +1,388 @@
+//! Direct provider connections. A turn owns its HTTP requests and Tandem tool calls.
+use crate::model::*;
+use serde_json::{Value, json};
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
+
+pub struct Provider {
+    pub agent: Agent,
+    pub name: &'static str,
+    pub base: &'static str,
+    pub env: &'static str,
+}
+
+macro_rules! provider {
+    ($id:ident, $name:literal, $url:literal, $env:literal) => {
+        Provider { agent: Agent::$id, name: $name, base: $url, env: $env }
+    };
+}
+
+pub const PROVIDERS: &[Provider] = &[
+    provider!(OpenAI, "OpenAI API", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    provider!(Anthropic, "Anthropic API", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    provider!(Gemini, "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    provider!(Xai, "xAI API", "https://api.x.ai/v1", "XAI_API_KEY"),
+    provider!(DeepSeek, "DeepSeek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    provider!(Mistral, "Mistral API", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    provider!(Groq, "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    provider!(OpenRouter, "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    provider!(Together, "Together AI", "https://api.together.ai/v1", "TOGETHER_API_KEY"),
+    provider!(Fireworks, "Fireworks AI", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY"),
+];
+
+#[cfg(windows)]
+mod vault {
+    use windows_sys::Win32::Security::Credentials::*;
+    fn target(name: &str) -> Vec<u16> {
+        format!("Tandem/API/{name}").encode_utf16().chain(Some(0)).collect()
+    }
+    pub fn read(name: &str) -> Option<String> {
+        let mut ptr = std::ptr::null_mut();
+        // CredRead owns the result until CredFree. The bytes are copied before releasing it.
+        unsafe {
+            if CredReadW(target(name).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
+                return None;
+            }
+            let cred = &*ptr;
+            let value = if cred.CredentialBlobSize > 0 && !cred.CredentialBlob.is_null() {
+                std::str::from_utf8(std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)).ok().map(str::to_owned)
+            } else {
+                None
+            };
+            CredFree(ptr.cast());
+            value
+        }
+    }
+    pub fn remove(name: &str) -> Result<(), String> {
+        if unsafe { CredDeleteW(target(name).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(1168) {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+    pub fn write(name: &str, value: &str) -> Result<(), String> {
+        let mut target = target(name);
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            CredentialBlobSize: value.len() as u32,
+            CredentialBlob: value.as_ptr().cast_mut(),
+            ..Default::default()
+        };
+        // The target and key are valid for the duration of CredWrite.
+        if unsafe { CredWriteW(&cred, 0) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+}
+
+pub fn save_key(p: &Provider, key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 2500 || key.chars().any(char::is_control) {
+        return Err("Enter a valid API key.".into());
+    }
+    #[cfg(windows)]
+    {
+        vault::write(p.env, key)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("Set {} in the Tandem process environment.", p.env))
+    }
+}
+pub fn remove_key(p: &Provider) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        vault::remove(p.env)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("Remove {} from your environment.", p.env))
+    }
+}
+pub fn has_key(p: &Provider) -> bool {
+    key(p).is_ok()
+}
+fn key(p: &Provider) -> Result<String, String> {
+    #[cfg(windows)]
+    if let Some(v) = vault::read(p.env) {
+        return Ok(v);
+    }
+    std::env::var(p.env)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("Add a key for {} in Settings › Accounts, or set {}.", p.name, p.env))
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("HTTP runtime"))
+}
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+impl Provider {
+    fn anthropic(&self) -> bool {
+        self.agent == Agent::Anthropic
+    }
+
+    async fn request(&self, client: &reqwest::Client, key: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        let url = format!("{}/{path}", self.base);
+        let req = match body {
+            Some(v) => client.post(url).json(&v),
+            None => client.get(url),
+        };
+        let req = if self.anthropic() { req.header("x-api-key", key).header("anthropic-version", "2023-06-01") } else { req.bearer_auth(key) };
+        let mut reply = req.send().await.map_err(|e| format!("{} could not be reached: {e}", self.name))?;
+        let status = reply.status();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|e| e.to_string())? {
+            if bytes.len() + chunk.len() > 8_000_000 {
+                return Err("Provider response exceeded 8 MB.".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let value = serde_json::from_slice::<Value>(&bytes);
+        if !status.is_success() {
+            let detail =
+                value.as_ref().ok().and_then(|v| v["error"]["message"].as_str()).unwrap_or("Check the provider key, model access, and billing.");
+            return Err(format!("{} returned {status}. {}", self.name, crate::util::clip(&detail.replace(key, "[redacted]"), 400)));
+        }
+        value.map_err(|_| format!("{} returned an unreadable response.", self.name))
+    }
+}
+
+pub fn list(p: &'static Provider, tx: mpsc::Sender<Msg>) {
+    runtime().spawn(async move {
+        let result = async {
+            let response = p.request(&client()?, &key(p)?, "models", None).await?;
+            let mut rows: Vec<_> = response["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?;
+                    Some(ModelInfo { id: id.into(), name: m["display_name"].as_str().unwrap_or(id).into(), ..Default::default() })
+                })
+                .collect();
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            if rows.is_empty() {
+                return Err("The provider listed no models. You can enter an exact model ID.".into());
+            }
+            Ok(rows)
+        }
+        .await;
+        match result {
+            Ok(rows) => {
+                let _ = tx.send(Msg::Global(Global::Models(p.agent, rows)));
+            }
+            Err(error) => {
+                let _ = tx.send(Msg::Global(Global::Toast(error, true)));
+            }
+        }
+    });
+}
+
+pub fn history(items: &[Item], agent: Agent, share: bool, skip: Option<&str>) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let mut left = 32000;
+    for item in items.iter().rev().filter(|i| !i.live && Some(i.id.as_str()) != skip) {
+        let Body::Text { text, to, .. } = &item.body else { continue };
+        if !share && item.author != agent.author() && !(item.author == Author::User && to.is_none_or(|t| t.includes(agent))) {
+            continue;
+        }
+        if left == 0 {
+            break;
+        }
+        let value = crate::util::clip(text, left.min(8000));
+        left = left.saturating_sub(value.len());
+        let (role, text) = if item.author == agent.author() {
+            ("assistant", value)
+        } else if let Some(other) = item.author.agent() {
+            ("user", format!("[{}] {value}", other.name()))
+        } else {
+            ("user", value)
+        };
+        messages.push(json!({"role":role,"content":text}));
+    }
+    messages.reverse();
+    messages
+}
+
+pub struct Task(tokio::task::JoinHandle<()>);
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub struct Turn {
+    pub provider: &'static Provider,
+    pub model: String,
+    pub system: String,
+    pub history: Vec<Value>,
+    pub prompt: String,
+    pub images: Vec<String>,
+    pub tools: Vec<Value>,
+    pub session: String,
+    pub run: u64,
+    pub tx: mpsc::Sender<Msg>,
+}
+impl Turn {
+    pub fn start(self) -> Result<Task, String> {
+        if self.model.trim().is_empty() {
+            return Err(format!("Select a model for {} in Settings › Accounts or in the composer.", self.provider.name));
+        }
+        let key = key(self.provider)?;
+        Ok(Task(runtime().spawn(async move {
+            self.event(Ev::TurnStarted(String::new()));
+            let error = self.run_http(&key).await.err();
+            self.event(Ev::TurnDone { error });
+        })))
+    }
+    fn event(&self, ev: Ev) {
+        let _ = self.tx.send(Msg::Agent { session: self.session.clone(), agent: self.provider.agent, run: self.run, ev });
+    }
+    async fn run_http(&self, key: &str) -> Result<(), String> {
+        let client = client()?;
+        let anthropic = self.provider.anthropic();
+        let mut messages = self.history.clone();
+        if !anthropic {
+            messages.insert(0, json!({"role":"system","content":self.system}));
+        }
+        let mut content = vec![json!({"type":"text","text":self.prompt})];
+        for file in &self.images {
+            let (mime, data) = crate::claude::load_image(file).ok_or_else(|| format!("Could not read the attached image: {file}"))?;
+            content.push(if anthropic {
+                json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}})
+            } else {
+                json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}})
+            });
+        }
+        messages.push(json!({"role":"user","content":if self.images.is_empty() { json!(self.prompt) } else { json!(content) }}));
+        let tools: Vec<_> = self
+            .tools
+            .iter()
+            .map(|t| {
+                if anthropic {
+                    json!({"name":t["name"],"description":t["description"],"input_schema":t["inputSchema"]})
+                } else {
+                    json!({"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["inputSchema"]}})
+                }
+            })
+            .collect();
+        for _ in 0..24 {
+            let mut body = json!({"model":self.model,"messages":messages});
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+            }
+            if anthropic {
+                body["system"] = json!(self.system);
+                body["max_tokens"] = json!(4096);
+            }
+            let v = self.provider.request(&client, key, if anthropic { "messages" } else { "chat/completions" }, Some(body)).await?;
+            let (text, calls, assistant) = parse_reply(&v, anthropic)?;
+            let u = &v["usage"];
+            self.event(Ev::Spent {
+                model: self.model.clone(),
+                input: u["input_tokens"].as_u64().or(u["prompt_tokens"].as_u64()).unwrap_or(0),
+                output: u["output_tokens"].as_u64().or(u["completion_tokens"].as_u64()).unwrap_or(0),
+                cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()).unwrap_or(0),
+            });
+            if !text.is_empty() {
+                self.event(Ev::TextDone { id: uuid::Uuid::new_v4().to_string(), text });
+            }
+            if calls.is_empty() {
+                return Ok(());
+            }
+            messages.push(assistant);
+            let mut results = vec![];
+            for (id, name, args) in calls {
+                if !self.tools.iter().any(|t| t["name"] == name) {
+                    return Err(format!("Unavailable tool requested: {name}"));
+                }
+                let item_id = format!("api-{}-{}-{id}", self.run, uuid::Uuid::new_v4());
+                self.event(Ev::ToolStart { id: item_id.clone(), name: name.clone(), title: name.clone(), input: args.to_string() });
+                let (reply, rx) = mpsc::channel();
+                self.tx
+                    .send(Msg::ApiTool {
+                        run: self.run,
+                        request: crate::hub::HubReq {
+                            session: self.session.clone(),
+                            agent: self.provider.agent,
+                            tool: name.clone(),
+                            args,
+                            reply,
+                        },
+                    })
+                    .map_err(|_| "Tandem closed")?;
+                let value = tokio::task::spawn_blocking(move || rx.recv_timeout(crate::hub::reply_timeout(&name)))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|_| "Tandem tool timed out")?;
+                let result = value.to_string();
+                self.event(Ev::ToolEnd { id: item_id, output: result.clone(), ok: value.get("error").is_none(), diffs: vec![] });
+                if anthropic {
+                    results.push(json!({"type":"tool_result","tool_use_id":id,"content":result}));
+                } else {
+                    messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+                }
+            }
+            if anthropic {
+                messages.push(json!({"role":"user","content":results}));
+            }
+        }
+        Err("The provider reached the tool-call limit for this turn.".into())
+    }
+}
+
+type Call = (String, String, Value);
+fn parse_reply(v: &Value, anthropic: bool) -> Result<(String, Vec<Call>, Value), String> {
+    let mut calls = vec![];
+    let (text, msg) = if anthropic {
+        let content = v["content"].as_array().ok_or("The provider returned no message content.")?;
+        let mut text = Vec::new();
+        for block in content {
+            if let Some(t) = block["text"].as_str() {
+                text.push(t);
+            }
+            if block["type"] == "tool_use" {
+                calls.push((
+                    block["id"].as_str().ok_or("Missing tool ID")?.into(),
+                    block["name"].as_str().ok_or("Missing tool name")?.into(),
+                    block["input"].clone(),
+                ));
+            }
+        }
+        (text.join("\n"), json!({"role":"assistant","content":content}))
+    } else {
+        let m = &v["choices"][0]["message"];
+        for call in m["tool_calls"].as_array().into_iter().flatten() {
+            let f = &call["function"];
+            calls.push((
+                call["id"].as_str().ok_or("Missing tool ID")?.into(),
+                f["name"].as_str().ok_or("Missing tool name")?.into(),
+                serde_json::from_str(f["arguments"].as_str().unwrap_or("{}")).map_err(|_| "Invalid tool arguments")?,
+            ));
+        }
+        (m["content"].as_str().or(m["refusal"].as_str()).unwrap_or("").to_owned(), m.clone())
+    };
+    if text.is_empty() && calls.is_empty() {
+        return Err("The provider returned neither text nor tool calls for this model.".into());
+    }
+    Ok((text, calls, msg))
+}
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

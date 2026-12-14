@@ -1,6 +1,7 @@
 use crate::model::*;
+use crate::work::WorkState;
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, params};
 
 pub struct Store {
     db: Connection,
@@ -14,11 +15,12 @@ pub struct Row {
     pub archived: bool,
     pub created: i64,
     pub updated: i64,
-    pub claude_id: Option<String>,
-    pub codex_id: Option<String>,
-    pub seen: [usize; 2],
+    /// Each agent's own saved session.
+    pub ids: [Option<String>; N],
+    pub seen: [usize; N],
     pub cfg: SessionCfg,
     pub preview: String,
+    pub work: Option<WorkState>,
 }
 
 impl Store {
@@ -33,14 +35,21 @@ impl Store {
                id TEXT PRIMARY KEY, session TEXT REFERENCES sessions(id) ON DELETE CASCADE, ord INT, json TEXT);
              CREATE INDEX IF NOT EXISTS items_by ON items(session, ord);
              CREATE TABLE IF NOT EXISTS spent(
-               ts INT, agent TEXT, model TEXT, session TEXT, input INT, cached INT, output INT);",
+               ts INT, agent TEXT, model TEXT, session TEXT, input INT, cached INT, output INT);
+             CREATE TABLE IF NOT EXISTS checkpoints(
+               session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, json TEXT);
+             CREATE TABLE IF NOT EXISTS members(
+               session TEXT REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT, id TEXT, seen INT, PRIMARY KEY(session, agent));
+             CREATE TABLE IF NOT EXISTS work_state(
+               session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, json TEXT NOT NULL);",
         )?;
         Ok(Self { db })
     }
 
     pub fn sessions(&self) -> Result<Vec<Row>> {
         let mut q = self.db.prepare(
-            "SELECT id,title,cwd,pinned,archived,created,updated,claude_id,codex_id,seen0,seen1,cfg,preview FROM sessions ORDER BY updated DESC",
+            "SELECT id,title,cwd,pinned,archived,created,updated,claude_id,codex_id,seen0,seen1,cfg,preview,work_state.json
+             FROM sessions LEFT JOIN work_state ON sessions.id=work_state.session ORDER BY updated DESC",
         )?;
         let rows = q.query_map([], |r| {
             Ok(Row {
@@ -51,25 +60,52 @@ impl Store {
                 archived: r.get(4)?,
                 created: r.get(5)?,
                 updated: r.get(6)?,
-                claude_id: r.get(7)?,
-                codex_id: r.get(8)?,
-                seen: [r.get::<_, i64>(9)? as usize, r.get::<_, i64>(10)? as usize],
+                ids: { let mut v = [const { None }; N]; v[0] = r.get(7)?; v[1] = r.get(8)?; v },
+                seen: { let mut v = [0; N]; v[0] = r.get::<_, i64>(9)? as usize; v[1] = r.get::<_, i64>(10)? as usize; v },
                 cfg: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
                 preview: r.get(12)?,
+                work: r.get::<_, Option<String>>(13)?.and_then(|json| serde_json::from_str(&json).ok()),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut rows: Vec<Row> = rows.filter_map(|r| r.ok()).collect();
+        let mut q = self.db.prepare("SELECT session,agent,id,seen FROM members")?;
+        let more = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?)))?;
+        for (s, a, id, seen) in more.flatten() {
+            if let (Some(r), Some(a)) = (rows.iter_mut().find(|r| r.id == s), Agent::named(&a)) {
+                (r.ids[a.i()], r.seen[a.i()]) = (id, seen as usize);
+            }
+        }
+        Ok(rows)
     }
 
     pub fn save_session(&self, r: &Row) -> Result<()> {
-        self.db.execute(
+        self.save_session_and_items(r, &[])
+    }
+
+    pub fn save_session_and_items(&self, r: &Row, items: &[(usize, &Item)]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(id) DO UPDATE SET title=?2,cwd=?3,pinned=?4,archived=?5,updated=?7,claude_id=?8,codex_id=?9,seen0=?10,seen1=?11,cfg=?12,preview=?13",
             params![
-                r.id, r.title, r.cwd, r.pinned, r.archived, r.created, r.updated, r.claude_id, r.codex_id,
+                r.id, r.title, r.cwd, r.pinned, r.archived, r.created, r.updated, r.ids[0], r.ids[1],
                 r.seen[0] as i64, r.seen[1] as i64, serde_json::to_string(&r.cfg)?, r.preview
             ],
         )?;
+        for a in Agent::ALL.into_iter().skip(2).filter(|a| r.ids[a.i()].is_some() || r.seen[a.i()] > 0) {
+            tx.execute(
+                "INSERT INTO members VALUES(?1,?2,?3,?4) ON CONFLICT(session,agent) DO UPDATE SET id=?3,seen=?4",
+                params![r.id, a.name(), r.ids[a.i()], r.seen[a.i()] as i64],
+            )?;
+        }
+        if let Some(work) = &r.work {
+            tx.execute(
+                "INSERT INTO work_state VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET json=?2",
+                params![r.id, serde_json::to_string(work)?],
+            )?;
+        }
+        Self::write_items(&tx, &r.id, items)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -81,13 +117,27 @@ impl Store {
 
     pub fn save_items(&mut self, session: &str, items: &[(usize, &Item)]) -> Result<()> {
         let tx = self.db.transaction()?;
-        {
+        Self::write_items(&tx, session, items)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_items(tx: &Transaction<'_>, session: &str, items: &[(usize, &Item)]) -> Result<()> {
+        if !items.is_empty() {
             let mut q = tx.prepare_cached("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET ord=?3,json=?4")?;
             for (ord, it) in items {
                 q.execute(params![it.id, session, *ord as i64, serde_json::to_string(it)?])?;
             }
         }
-        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn checkpoints(&self, session: &str) -> Vec<Checkpoint> {
+        let j: Option<String> = self.db.query_row("SELECT json FROM checkpoints WHERE session=?1", [session], |r| r.get(0)).ok();
+        j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
+    pub fn save_checkpoints(&self, session: &str, c: &[Checkpoint]) -> Result<()> {
+        self.db.execute("INSERT INTO checkpoints VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET json=?2", params![session, serde_json::to_string(c)?])?;
         Ok(())
     }
 
@@ -104,18 +154,19 @@ impl Store {
         Ok(())
     }
 
-    /// Tokens per local day, oldest first: [claude, chatgpt].
-    pub fn daily(&self, days: i64) -> Vec<[u64; 2]> {
-        let mut out = vec![[0u64; 2]; days as usize];
+    /// Tokens per local day, oldest first, for each agent.
+    pub fn daily(&self, days: i64) -> Vec<[u64; N]> {
+        let mut out = vec![[0u64; N]; days as usize];
         let today = chrono::Local::now().date_naive();
         let since = crate::util::now() - days * 86400;
         let Ok(mut q) = self.db.prepare("SELECT ts,agent,input+output FROM spent WHERE ts>=?1") else { return out };
         let Ok(rows) = q.query_map([since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) else { return out };
         for (ts, agent, n) in rows.flatten() {
+            let Some(a) = Agent::named(&agent) else { continue };
             let Some(d) = chrono::DateTime::from_timestamp(ts, 0) else { continue };
             let off = (today - d.with_timezone(&chrono::Local).date_naive()).num_days();
             if off >= 0 && off < days {
-                out[(days - 1 - off) as usize][if agent == "Claude" { 0 } else { 1 }] += n.max(0) as u64;
+                out[(days - 1 - off) as usize][a.i()] += n.max(0) as u64;
             }
         }
         out
@@ -138,7 +189,8 @@ mod tests {
         let mut s = Store::open(&p).unwrap();
         let mut r = Row {
             id: "a".into(), title: "T".into(), cwd: "C:/x".into(), pinned: false, archived: false, created: 1, updated: 2,
-            claude_id: None, codex_id: Some("t1".into()), seen: [0, 1], cfg: SessionCfg::default(), preview: String::new(),
+            ids: std::array::from_fn(|n| match n { 1 => Some("t1".into()), 2 => Some("g1".into()), _ => None }), seen: std::array::from_fn(|n| match n { 1 => 1, 2 => 5, _ => 0 }), cfg: SessionCfg::default(), preview: String::new(),
+            work: None,
         };
         s.save_session(&r).unwrap();
         let mut it = Item::new(Author::User, Body::Text { text: "hello 100%".into(), to: None, files: vec![], peer: false });
@@ -152,7 +204,8 @@ mod tests {
         assert_eq!(s.search("100%"), vec!["a".to_string()]);
         assert!(s.search("100x").is_empty());
         let rows = s.sessions().unwrap();
-        assert_eq!((rows[0].title.as_str(), rows[0].codex_id.as_deref()), ("T2", Some("t1")));
+        assert_eq!((rows[0].title.as_str(), rows[0].ids[1].as_deref()), ("T2", Some("t1")));
+        assert_eq!((rows[0].ids[2].as_deref(), &rows[0].seen[..4]), (Some("g1"), &[0, 1, 5, 0][..]));
         assert_eq!(rows[0].cfg.claude.perm, "auto");
         assert_eq!(rows[0].cfg.codex.perm, "full");
         s.delete("a").unwrap();

@@ -3,6 +3,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct Term {
     pub title: String,
@@ -12,6 +13,7 @@ pub struct Term {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     pub size: (u16, u16),
+    next_resize: Option<Instant>,
     pub scroll: usize,
     pub sel: Option<((u16, u16), (u16, u16))>,
 }
@@ -85,7 +87,7 @@ impl Term {
             *d2.lock().unwrap() = true;
             wake();
         });
-        Ok(Self { title: title.into(), parser, dead, writer, master: pair.master, child, size: (rows, cols), scroll: 0, sel: None })
+        Ok(Self { title: title.into(), parser, dead, writer, master: pair.master, child, size: (rows, cols), next_resize: None, scroll: 0, sel: None })
     }
     pub fn write(&mut self, b: &[u8]) {
         self.scroll = 0;
@@ -93,12 +95,21 @@ impl Term {
         let _ = w.write_all(b);
         let _ = w.flush();
     }
-    pub fn resize(&mut self, rows: u16, cols: u16) {
-        if (rows, cols) != self.size && rows > 1 && cols > 4 {
-            self.size = (rows, cols);
-            let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
-            self.parser.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
+    /// ConPTY reflows synchronously. Coalesce intermediate sizes and wake for the last one.
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Option<Duration> {
+        if (rows, cols) == self.size || rows <= 1 || cols <= 4 {
+            return None;
         }
+        let now = Instant::now();
+        if let Some(delay) = self.next_resize.and_then(|deadline| deadline.checked_duration_since(now)) {
+            return Some(delay);
+        }
+        if self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).is_ok() {
+            self.parser.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
+            self.size = (rows, cols);
+        }
+        self.next_resize = Some(Instant::now() + Duration::from_millis(50));
+        None
     }
     pub fn paste(&mut self, t: &str) {
         let bracketed = self.parser.lock().unwrap().screen().bracketed_paste();
@@ -132,6 +143,21 @@ impl Drop for Term {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    #[test]
+    fn rapid_resizes_apply_the_latest_grid_to_the_parser_and_console() {
+        let mut term = Term::open("cmd.exe", &[], ".", "resize test", || {}).unwrap();
+        term.next_resize = Some(Instant::now() + Duration::from_secs(5));
+        assert!(term.resize(30, 110).is_some());
+        assert!(term.resize(36, 120).is_some());
+        assert_eq!(term.size, (24, 100));
+        term.next_resize = None;
+        assert!(term.resize(36, 120).is_none());
+        assert_eq!(term.size, (36, 120));
+        assert_eq!(term.parser.lock().unwrap().screen().size(), (nz(36), nz(120)));
+        let actual = term.master.get_size().unwrap();
+        assert_eq!((actual.rows, actual.cols), (36, 120));
+    }
+
     #[test]
     fn runs_a_command() {
         let mut t = Term::open("cmd.exe", &[], ".", "t", || {}).unwrap();

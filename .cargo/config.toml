@@ -1,0 +1,4 @@
+# Tandem builds in its own target folder, next to the source.
+# A global CARGO_TARGET_DIR overrides this; build.ps1 sets it back for Tandem's builds.
+[build]
+target-dir = "target"

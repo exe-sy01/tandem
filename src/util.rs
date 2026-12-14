@@ -1,27 +1,30 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 /// Prepare a background child: no console window, and no inherited API keys.
-/// Both agents must authenticate through the user's own subscription login, so
+/// Every agent must authenticate through the user's own subscription login, so
 /// every variable that could switch them to metered API billing is dropped.
 pub fn quiet(cmd: &mut Command) -> &mut Command {
+    hidden(cmd);
+    for (k, _) in std::env::vars_os() {
+        if is_billing_or_host_var(&k.to_string_lossy()) { cmd.env_remove(k); }
+    }
+    cmd
+}
+
+pub fn hidden(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
-    }
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy().to_string();
-        if is_billing_or_host_var(&k) {
-            cmd.env_remove(&k);
-        }
     }
     cmd
 }
 
 pub fn is_billing_or_host_var(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
-    if u == "CLAUDE_CONFIG_DIR" || u == "CODEX_HOME" {
+    if u == "CLAUDE_CONFIG_DIR" || u == "CODEX_HOME" || u == "GROK_HOME" {
         return false;
     }
     u.starts_with("ANTHROPIC_")
@@ -30,6 +33,13 @@ pub fn is_billing_or_host_var(k: &str) -> bool {
         || u.starts_with("OPENAI_")
         || u == "CODEX_API_KEY"
         || u == "CODEX_ACCESS_TOKEN"
+        || u.starts_with("XAI_")
+        || u == "GEMINI_API_KEY"
+        || u == "GOOGLE_API_KEY"
+        || u.starts_with("GOOGLE_GENAI_")
+        || u.starts_with("GROK_")
+        || u.starts_with("CURSOR_API_")
+        || u == "CURSOR_AUTH_TOKEN"
 }
 
 #[cfg(windows)]
@@ -81,33 +91,223 @@ pub fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Drain both pipes while the process runs, keeping the deadline even if a descendant holds a pipe open.
+pub fn wait_with_deadline(child: Child, deadline: Instant) -> std::io::Result<std::process::Output> {
+    wait_with_deadline_limited(child, deadline, None)
+}
+
+pub fn wait_with_deadline_limited(mut child: Child, deadline: Instant, limit: Option<usize>) -> std::io::Result<std::process::Output> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+
+    fn drain_pipe(mut pipe: impl Read + Send + 'static, limit: Option<usize>) -> Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = sync_channel(1);
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = if let Some(limit) = limit {
+                pipe.by_ref().take(limit as u64).read_to_end(&mut bytes)
+                    .and_then(|_| std::io::copy(&mut pipe, &mut std::io::sink())).map(|rest| {
+                        if rest > 0 { bytes.extend_from_slice(b"\n[output truncated]\n"); }
+                        bytes
+                    })
+            } else {
+                pipe.read_to_end(&mut bytes).map(|_| bytes)
+            };
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    let stdout = drain_pipe(child.stdout.take().expect("stdout must be piped"), limit);
+    let stderr = drain_pipe(child.stderr.take().expect("stderr must be piped"), limit);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+            Ok(None) => {
+                kill_tree(&mut child);
+                return Err(Error::new(ErrorKind::TimedOut, "The program exceeded its time limit"));
+            }
+            Err(error) => {
+                kill_tree(&mut child);
+                return Err(error);
+            }
+        }
+    };
+    let read = |rx: Receiver<std::io::Result<Vec<u8>>>| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|error| match error {
+            RecvTimeoutError::Timeout => Error::new(ErrorKind::TimedOut, "The program did not close its output"),
+            RecvTimeoutError::Disconnected => Error::new(ErrorKind::BrokenPipe, "Could not read program output"),
+        })?
+    };
+    Ok(std::process::Output { status, stdout: read(stdout)?, stderr: read(stderr)? })
+}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-pub fn find_claude(custom: &str) -> Option<PathBuf> {
-    if !custom.trim().is_empty() {
-        return Some(PathBuf::from(custom.trim())).filter(|p| p.is_file());
-    }
-    let exe = if cfg!(windows) { "claude.exe" } else { "claude" };
-    let local = dirs::home_dir()?.join(".local/bin").join(exe);
-    if local.is_file() {
-        return Some(local);
-    }
-    which(exe)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cli {
+    pub path: PathBuf,
+    pub version: String,
+    /// Where it came from, in words.
+    pub source: &'static str,
 }
 
-pub fn find_codex(custom: &str) -> Option<PathBuf> {
-    if !custom.trim().is_empty() {
-        return Some(PathBuf::from(custom.trim())).filter(|p| p.is_file());
+/// Folders of Store apps, which move with every update.
+fn store_apps(prefix: &str) -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return vec![];
     }
-    let exe = if cfg!(windows) { "codex.exe" } else { "codex" };
-    if let Some(p) = which(exe) {
-        return Some(p);
+    let key = r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let out = run_capture_until(Path::new("reg.exe"), &["query", key], None, Some(Instant::now() + Duration::from_secs(5))).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| l.trim().rsplit('\\').next())
+        .filter(|n| n.starts_with(prefix))
+        .map(|n| PathBuf::from(r"C:\Program Files\WindowsApps").join(n))
+        .collect()
+}
+
+fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
+    use crate::model::Agent;
+    let mut v: Vec<(PathBuf, &'static str)> = vec![];
+    let ext = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_string() };
+    match a {
+        Agent::Claude => {
+            let exe = ext("claude");
+            if let Some(h) = dirs::home_dir() {
+                v.push((h.join(".local").join("bin").join(&exe), "Claude Code"));
+            }
+            v.extend(which(&exe).map(|p| (p, "Claude Code")));
+            let mut roots: Vec<PathBuf> = dirs::data_dir().into_iter().map(|d| d.join("Claude").join("claude-code")).collect();
+            if let Some(l) = dirs::data_local_dir() {
+                for e in std::fs::read_dir(l.join("Packages")).into_iter().flatten().flatten() {
+                    if e.file_name().to_string_lossy().starts_with("Claude_") {
+                        roots.push(e.path().join("LocalCache").join("Roaming").join("Claude").join("claude-code"));
+                    }
+                }
+            }
+            for r in roots {
+                // <version>/claude.exe, or <version>/<build>/claude.exe
+                for e in std::fs::read_dir(r).into_iter().flatten().flatten() {
+                    v.push((e.path().join(&exe), "Claude desktop app"));
+                    for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                        v.push((f.path().join(&exe), "Claude desktop app"));
+                    }
+                }
+            }
+        }
+        Agent::Codex => {
+            let exe = ext("codex");
+            if let Some(l) = dirs::data_local_dir() {
+                v.push((l.join("Programs").join("OpenAI").join("Codex").join("bin").join(&exe), "Codex CLI"));
+            }
+            v.extend(which(&exe).map(|p| (p, "Codex CLI")));
+            v.extend(store_apps("OpenAI.Codex_").into_iter().map(|p| (p.join("app").join("resources").join(&exe), "Codex desktop app")));
+        }
+        Agent::Grok => {
+            let exe = ext("grok");
+            if let Some(h) = dirs::home_dir() {
+                v.push((h.join(".grok").join("bin").join(&exe), "Grok CLI"));
+            }
+            v.extend(which(&exe).map(|p| (p, "Grok CLI")));
+        }
+        Agent::GeminiCli => {
+            // Installed with npm: Node runs its script.
+            if let Some(d) = dirs::data_dir() {
+                v.push((d.join("npm").join("node_modules").join("@google").join("gemini-cli").join("bundle").join("gemini.js"), "Gemini CLI"));
+            }
+        }
+        a if a.connection() => {
+            let name = match a {
+                Agent::OpenCode | Agent::OpenCode2 => "opencode", Agent::Copilot => "copilot", Agent::Antigravity => "agy",
+                Agent::Kiro => "kiro-cli", Agent::Vibe => "vibe-acp", Agent::Kimi => "kimi", _ => return v,
+            };
+            let exe = ext(name);
+            v.extend(which(&exe).map(|p| (p, a.program())));
+            // Google's installer puts it here, and adds it to the PATH only for new terminals.
+            if a == Agent::Antigravity && let Some(l) = dirs::data_local_dir() {
+                v.push((l.join("agy").join("bin").join(&exe), "Antigravity CLI"));
+            }
+            if let Some(home) = dirs::home_dir() {
+                v.push((home.join(".local/bin").join(&exe), a.program()));
+            }
+            if a.api_catalog() && let Some(root) = dirs::data_dir() {
+                v.push((root.join("npm/node_modules/opencode-ai/bin").join(&exe), a.program()));
+            }
+        }
+        _ if a != Agent::Cursor => {}
+        _ => {
+            v.extend(cursor_scripts().into_iter().map(|p| (p, "Cursor CLI")));
+            if !cfg!(windows) {
+                v.extend(which("cursor-agent").map(|p| (p, "Cursor CLI")));
+            }
+        }
     }
-    let p = dirs::data_local_dir()?.join("Programs/OpenAI/Codex/bin").join(exe);
-    p.is_file().then_some(p)
+    v
+}
+
+/// Cursor keeps each version in a folder of its own: Node and a script.
+fn cursor_scripts() -> Vec<PathBuf> {
+    let Some(l) = dirs::data_local_dir() else { return vec![] };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(l.join("cursor-agent").join("versions")).into_iter().flatten().flatten().map(|e| e.path().join("index.js")).filter(|p| p.is_file()).collect();
+    v.sort();
+    v.reverse();
+    v
+}
+/// The newest Cursor, for when an update removed the one in use.
+pub fn cursor_newest() -> Option<PathBuf> {
+    cursor_scripts().into_iter().next()
+}
+
+/// What to actually run for a program: itself, or the Node beside a script.
+pub fn argv(p: &Path) -> (PathBuf, Vec<String>) {
+    if p.extension().is_some_and(|e| e == "js") {
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        // Cursor brings its own Node; npm programs use the one on the PATH.
+        let beside = p.with_file_name(name);
+        let node = if beside.is_file() { beside } else { which(name).unwrap_or(beside) };
+        return (node, vec![p.to_string_lossy().to_string()]);
+    }
+    (p.to_path_buf(), vec![])
+}
+pub fn command(p: &Path) -> Command {
+    let (exe, first) = argv(p);
+    let mut c = Command::new(exe);
+    c.args(first);
+    c
+}
+
+/// Every installed copy, newest first. Runs each one briefly, so call it off the UI thread.
+pub fn detect(a: crate::model::Agent) -> Vec<Cli> {
+    let mut out: Vec<Cli> = vec![];
+    let flat = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    for (p, source) in candidates(a) {
+        if !p.is_file() || out.iter().any(|c| flat(&c.path) == flat(&p)) {
+            continue;
+        }
+        // Some standalone ACP entry points do not support a version command.
+        if a == crate::model::Agent::Vibe {
+            out.push(Cli {path:p, version:String::new(), source});
+            continue;
+        }
+        // One that cannot be run from here is no use, however new it is.
+        let Ok(s) = run_capture_until(&p, &["--version"], None, Some(Instant::now() + Duration::from_secs(4))) else { continue };
+        if let Some(version) = s.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit())) {
+            out.push(Cli { path: p, version: version.into(), source });
+        }
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(version_key(&c.version)));
+    out
+}
+
+/// Sortable form of "0.171.0-alpha.13.2". A pre-release ranks just below its release.
+pub fn version_key(v: &str) -> (Vec<u64>, u8, Vec<u64>) {
+    let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
+    let nums = |s: &str| s.split('.').filter_map(|x| x.parse().ok()).collect::<Vec<u64>>();
+    (nums(core), pre.is_none() as u8, pre.map(nums).unwrap_or_default())
 }
 
 pub fn find_chrome(custom: &str) -> Option<PathBuf> {
@@ -128,13 +328,36 @@ pub fn find_chrome(custom: &str) -> Option<PathBuf> {
     c.into_iter().find(|p| p.is_file()).or_else(|| which("google-chrome")).or_else(|| which("chromium"))
 }
 
+pub fn design_preview() -> bool {
+    static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREVIEW.get_or_init(|| std::env::args_os().any(|arg| arg == "--design-preview"))
+}
+
 pub fn data_dir() -> PathBuf {
-    let d = match std::env::var_os("TANDEM_DATA") {
-        Some(d) => PathBuf::from(d),
-        None => dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Tandem"),
-    };
+    // Tests never touch the user's own chats, settings or snapshots.
+    #[cfg(test)]
+    let default = || std::env::temp_dir().join("tandem-tests");
+    #[cfg(not(test))]
+    let default = || dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Tandem");
+    let d = std::env::var_os("TANDEM_DATA").map(PathBuf::from).unwrap_or_else(default);
+    let d = if design_preview() { d.join("design-preview") } else { d };
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// The folder conversations run in. It holds nothing, so there is nothing of the user's to touch.
+pub fn talk_dir() -> String {
+    let d = data_dir().join("talk");
+    let _ = std::fs::create_dir_all(&d);
+    d.to_string_lossy().to_string()
+}
+pub fn is_talk_dir(p: &str) -> bool {
+    let n = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    n(p) == n(&talk_dir())
+}
+/// What a chat's folder is called in the sidebar and title bar.
+pub fn place(cwd: &str) -> String {
+    if is_talk_dir(cwd) { "Conversations".into() } else { base_name(cwd) }
 }
 
 pub fn now() -> i64 {
@@ -211,12 +434,21 @@ pub fn base_name(p: &str) -> String {
 }
 
 pub fn run_capture(exe: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
-    let mut c = Command::new(exe);
+    run_capture_until(exe, args, cwd, None)
+}
+
+fn run_capture_until(exe: &Path, args: &[&str], cwd: Option<&Path>, deadline: Option<Instant>) -> Result<String, String> {
+    let mut c = command(exe);
     c.args(args);
     if let Some(d) = cwd {
         c.current_dir(d);
     }
-    let out = quiet(&mut c).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+    quiet(&mut c).stdin(std::process::Stdio::null());
+    let out = match deadline {
+        Some(deadline) => c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+            .and_then(|child| wait_with_deadline(child, deadline)),
+        None => c.output(),
+    }.map_err(|e| e.to_string())?;
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     if out.status.success() {
         Ok(s)
@@ -230,6 +462,14 @@ pub fn run_capture(exe: &Path, args: &[&str], cwd: Option<&Path>) -> Result<Stri
 mod tests {
     use super::*;
     #[test]
+    fn versions_rank() {
+        let k = version_key;
+        assert!(k("0.171.0-alpha.13.2") > k("0.145.0"));
+        assert!(k("0.171.0") > k("0.171.0-alpha.13.2"));
+        assert!(k("2.1.331") > k("2.1.261"));
+        assert!(k("2.1.100") > k("2.1.99"));
+    }
+    #[test]
     fn rel_paths() {
         assert_eq!(rel(r"D:\a\b\c.rs", r"d:\a"), "b/c.rs");
         assert_eq!(rel(r"D:\ab\c.rs", r"D:\a"), "D:/ab/c.rs");
@@ -237,10 +477,10 @@ mod tests {
     }
     #[test]
     fn billing_vars_are_stripped() {
-        for k in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE"] {
+        for k in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "XAI_API_KEY", "GROK_AUTH_PROVIDER_COMMAND", "CURSOR_API_KEY"] {
             assert!(is_billing_or_host_var(k), "{k}");
         }
-        for k in ["PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "USERPROFILE"] {
+        for k in ["PATH", "GROK_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "USERPROFILE"] {
             assert!(!is_billing_or_host_var(k), "{k}");
         }
     }
@@ -249,4 +489,27 @@ mod tests {
         assert_eq!(clip("héllo", 3), "hé…");
         assert_eq!(clip("abc", 3), "abc");
     }
+}
+
+/// The Unity CLI, if it is installed. It is often an app alias, which is not a plain file.
+pub fn unity_cli() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "unity.exe" } else { "unity" };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    dirs.extend(dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps")));
+    dirs.extend(dirs::home_dir().map(|h| h.join(".local").join("bin")));
+    dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.symlink_metadata().is_ok())
+}
+
+/// A Unity project's folder and Editor version, if the folder is one (or holds one just inside).
+pub fn unity_project(cwd: &str) -> Option<(PathBuf, String)> {
+    let root = Path::new(cwd);
+    let check = |p: &Path| {
+        let v = std::fs::read_to_string(p.join("ProjectSettings").join("ProjectVersion.txt")).ok()?;
+        p.join("Assets").is_dir().then_some(())?;
+        let ver = v.lines().find_map(|l| l.strip_prefix("m_EditorVersion:")).unwrap_or("").trim().to_string();
+        Some((p.to_path_buf(), ver))
+    };
+    check(root).or_else(|| {
+        std::fs::read_dir(root).ok()?.flatten().filter(|e| e.path().is_dir()).take(40).find_map(|e| check(&e.path()))
+    })
 }

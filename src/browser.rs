@@ -3,7 +3,6 @@
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -26,7 +25,7 @@ pub enum Cmd {
     NewTab(String),
     SelectTab(String),
     CloseTab(String),
-    Tool(String, Value, Sender<Value>),
+    Tool(String, Value, String, Sender<Value>),
 }
 
 #[derive(Default)]
@@ -52,7 +51,8 @@ impl Browser {
         let view: Arc<Mutex<View>> = Default::default();
         let v2 = view.clone();
         std::thread::spawn(move || {
-            let r = Worker::launch(chrome, v2.clone()).and_then(|mut w| w.run(rx, home, &wake));
+            let profile = crate::util::data_dir().join("browser");
+            let r = Worker::launch(chrome, v2.clone(), profile).and_then(|mut w| w.run(rx, home, &wake));
             let mut v = v2.lock().unwrap();
             v.running = false;
             v.error = r.err().unwrap_or_else(|| "The browser closed.".into());
@@ -74,10 +74,43 @@ struct Worker {
     session: String,
     target: String,
     sessions: HashMap<String, String>,
+    worlds: HashMap<String, i64>,
+    latest: HashMap<String, (String, String)>,
+    waits: Vec<WaitRequest>,
     console: Vec<String>,
     events: Vec<Value>,
     size: (u32, u32, f32),
     visible: bool,
+}
+
+struct BrowserError {
+    status: &'static str,
+    message: String,
+}
+
+impl BrowserError {
+    fn new(status: &'static str, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+
+    fn reply(self, tab: &str) -> Value {
+        json!({"error":self.message, "structured":{"status":self.status, "tab_id":tab}})
+    }
+}
+
+impl From<String> for BrowserError {
+    fn from(message: String) -> Self {
+        Self::new("browser_error", message)
+    }
+}
+
+struct WaitRequest {
+    tab: String,
+    caller: String,
+    filter: Value,
+    deadline: Instant,
+    next_poll: Instant,
+    reply: Sender<Value>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -88,8 +121,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>) -> Result<Self, String> {
-        let profile = crate::util::data_dir().join("browser");
+    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&profile);
         let port_file = profile.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
@@ -118,8 +150,10 @@ impl Worker {
         let cfg = tungstenite::protocol::WebSocketConfig::default().max_message_size(None).max_frame_size(None);
         let (ws, _) = tungstenite::client::client_with_config(format!("ws://127.0.0.1:{port}{path}"), sock, Some(cfg)).map_err(|e| e.to_string())?;
         let _ = ws.get_ref().set_nodelay(true);
+        let _ = ws.get_ref().set_write_timeout(Some(Duration::from_secs(3)));
         let mut w = Self {
             child, ws, view, id: 0, session: String::new(), target: String::new(), sessions: HashMap::new(),
+            worlds: HashMap::new(), latest: HashMap::new(), waits: vec![],
             console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true,
         };
         let _ = w.call("Target.setDiscoverTargets", json!({"discover":true}), false);
@@ -139,10 +173,20 @@ impl Worker {
 
     /// Send and wait for the reply; events seen meanwhile are kept for the main loop.
     fn call(&mut self, method: &str, params: Value, page: bool) -> Result<Value, String> {
+        self.call_before(method, params, page, Instant::now() + Duration::from_secs(20))
+    }
+
+    fn call_before(&mut self, method: &str, params: Value, page: bool, deadline: Instant) -> Result<Value, String> {
+        if Instant::now() >= deadline {
+            return Err(format!("{method} timed out"));
+        }
         let id = self.raw(method, params, page)?;
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(20) {
-            let Some(v) = self.read(100)? else { continue };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("{method} timed out"));
+            }
+            let Some(v) = self.read((left.as_millis() as u64).clamp(1, 100))? else { continue };
             if v["id"].as_u64() == Some(id) {
                 return match v.get("error") {
                     Some(e) => Err(e["message"].as_str().unwrap_or("failed").into()),
@@ -153,7 +197,6 @@ impl Worker {
                 self.events.push(v);
             }
         }
-        Err(format!("{method} timed out"))
     }
 
     fn read(&mut self, ms: u64) -> Result<Option<Value>, String> {
@@ -247,7 +290,7 @@ impl Worker {
         let mut started = false;
         loop {
             let mut busy = false;
-            loop {
+            for _ in 0..16 {
                 match rx.try_recv() {
                     Ok(c) => {
                         busy = true;
@@ -269,6 +312,7 @@ impl Worker {
             for e in std::mem::take(&mut self.events) {
                 self.event(e, wake)?;
             }
+            self.poll_wait();
             if let Some(v) = self.read(if busy { 1 } else { 8 })?
                 && v["method"].is_string()
             {
@@ -353,6 +397,8 @@ impl Worker {
             "Target.targetDestroyed" => {
                 let id = p["targetId"].as_str().unwrap_or("").to_string();
                 self.sessions.remove(&id);
+                self.worlds.remove(&id);
+                self.latest.retain(|_, (tab, _)| *tab != id);
                 let next = {
                     let mut view = self.view.lock().unwrap();
                     view.tabs.retain(|t| t.0 != id);
@@ -426,107 +472,364 @@ impl Worker {
             Cmd::CloseTab(id) => {
                 self.call("Target.closeTarget", json!({"targetId":id}), false)?;
             }
-            Cmd::Tool(name, args, reply) => {
-                let r = self.tool(&name, &args);
-                let _ = reply.send(r.unwrap_or_else(|e| json!({ "error": e })));
+            Cmd::Tool(name, args, caller, reply) => {
+                if name == "browser_wait" {
+                    if let Err(e) = self.wait_for(&args, caller, reply.clone()) {
+                        let _ = reply.send(e.reply(&self.target));
+                    }
+                } else {
+                    let r = self.tool(&name, &args, &caller);
+                    let _ = reply.send(r.unwrap_or_else(|e| e.reply(&self.target)));
+                }
             }
         }
         Ok(())
     }
 
-    fn eval(&mut self, js: &str) -> Result<Value, String> {
-        let r = self.call("Runtime.evaluate", json!({"expression":js,"returnByValue":true,"awaitPromise":true}), true)?;
+    fn world(&mut self, deadline: Instant) -> Result<i64, String> {
+        if let Some(id) = self.worlds.get(&self.target) {
+            return Ok(*id);
+        }
+        let tree = self.call_before("Page.getFrameTree", json!({}), true, deadline)?;
+        let frame = tree["frameTree"]["frame"]["id"].as_str().ok_or("No main frame")?;
+        let world = self.call_before("Page.createIsolatedWorld", json!({
+            "frameId":frame, "worldName":"Tandem browser tools"
+        }), true, deadline)?;
+        let id = world["executionContextId"].as_i64().ok_or("No browser tool context")?;
+        self.worlds.insert(self.target.clone(), id);
+        Ok(id)
+    }
+
+    fn evaluate(&mut self, js: &str, context: i64, deadline: Instant) -> Result<Value, String> {
+        let r = self.call_before("Runtime.evaluate", json!({
+            "expression":js, "contextId":context, "returnByValue":true,
+            "timeout":deadline.saturating_duration_since(Instant::now()).as_millis().max(1)
+        }), true, deadline)?;
         if let Some(e) = r.get("exceptionDetails") {
             return Err(e["exception"]["description"].as_str().unwrap_or("script failed").into());
         }
         Ok(r["result"]["value"].clone())
     }
 
-    fn settle(&mut self) {
-        let t = Instant::now();
-        std::thread::sleep(Duration::from_millis(250));
-        while t.elapsed() < Duration::from_secs(10) {
-            if self.eval("document.readyState").is_ok_and(|v| v == "complete") {
-                break;
+    fn eval(&mut self, js: &str, deadline: Instant) -> Result<Value, String> {
+        let id = self.world(deadline)?;
+        match self.evaluate(js, id, deadline) {
+            Err(e) if e.to_ascii_lowercase().contains("context") => {
+                self.worlds.remove(&self.target);
+                let id = self.world(deadline)?;
+                self.evaluate(js, id, deadline)
             }
-            std::thread::sleep(Duration::from_millis(150));
+            outcome => outcome,
         }
-        self.refresh_nav();
     }
 
-    fn page_text(&mut self) -> Result<Value, String> {
-        let v = self.eval(READ_JS)?;
-        Ok(json!({"text": v.as_str().unwrap_or("")}))
+    fn check_tab(&self, expected: Option<&str>) -> Result<(), BrowserError> {
+        if expected.is_some_and(|tab| tab != self.target) {
+            return Err(BrowserError::new("tab_changed", "The active tab changed. Use browser_tabs and select the intended tab."));
+        }
+        Ok(())
     }
 
-    fn tool(&mut self, name: &str, a: &Value) -> Result<Value, String> {
-        match name {
-            "browser_open" => {
-                self.navigate(a["url"].as_str().ok_or("url is required")?)?;
-                self.settle();
-                self.page_text()
-            }
-            "browser_read" => self.page_text(),
-            "browser_click" => {
-                let (x, y) = self.locate(a)?;
-                for k in ["mousePressed", "mouseReleased"] {
-                    self.cmd(Cmd::Mouse { kind: k, x, y, button: "left", clicks: 1, mods: 0 })?;
+    fn snapshot(&mut self, caller: &str, full: bool, filter: &Value, deadline: Instant) -> Result<Option<Value>, BrowserError> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let options = json!({
+            "id":id, "tab":self.target, "filter":filter,
+            "elementLimit":if full { 150 } else { 12 },
+            "textLimit":if full { 8000 } else { 1000 }
+        });
+        let page = self.eval(&format!("(options => {{{DOM_HELPERS}{SNAPSHOT_JS}}})({options})"), deadline)?;
+        if page.is_null() {
+            return Ok(None);
+        }
+        self.latest.insert(caller.into(), (self.target.clone(), id));
+        Ok(Some(snapshot_reply(page, full)))
+    }
+
+    fn page(&mut self, caller: &str, full: bool) -> Result<Value, BrowserError> {
+        self.snapshot(caller, full, &Value::Null, Instant::now() + Duration::from_secs(3))?
+            .ok_or_else(|| BrowserError::new("page_unavailable", "The page has no snapshot yet. Call browser_read again."))
+    }
+
+    fn after_action(&mut self, caller: &str) -> Value {
+        self.page(caller, false).unwrap_or_else(|_| json!({
+            "text":"The action ran. Call browser_read or browser_wait to see the new page.",
+            "structured":{"status":"action_performed", "tab_id":self.target}
+        }))
+    }
+
+    fn tool_click_at(&mut self, x: f32, y: f32, count: u32) -> Result<(), BrowserError> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+            self.call_before("Input.dispatchMouseEvent", json!({
+                "type":kind, "x":x, "y":y, "button":"left", "buttons":buttons, "clickCount":count
+            }), true, deadline)?;
+        }
+        Ok(())
+    }
+
+    fn wait_for(&mut self, a: &Value, caller: String, reply: Sender<Value>) -> Result<(), BrowserError> {
+        self.check_tab(a["tab_id"].as_str())?;
+        let role = a["role"].as_str().unwrap_or("").trim();
+        let label = a["label"].as_str().unwrap_or("").trim();
+        if role.is_empty() && label.is_empty() {
+            return Err(BrowserError::new("invalid_input", "Set at least one of role or label."));
+        }
+        if self.waits.len() >= 8 {
+            return Err(BrowserError::new("browser_busy", "Too many browser waits are running. Try again after one finishes."));
+        }
+        let timeout = Duration::from_millis(a["timeout_ms"].as_u64().unwrap_or(3000).clamp(100, 10_000));
+        let now = Instant::now();
+        self.waits.push(WaitRequest {
+            tab:self.target.clone(), caller, filter:json!({"role":role, "label":label, "exact":a["exact"].as_bool().unwrap_or(true)}),
+            deadline:now + timeout, next_poll:now, reply,
+        });
+        Ok(())
+    }
+
+    fn poll_wait(&mut self) {
+        let now = Instant::now();
+        let Some(index) = self.waits.iter().position(|w| w.next_poll <= now || w.tab != self.target || w.deadline <= now) else {
+            return;
+        };
+        let mut wait = self.waits.remove(index);
+        let result = if let Err(e) = self.check_tab(Some(&wait.tab)) {
+            e.reply(&self.target)
+        } else if now >= wait.deadline {
+            BrowserError::new("timeout", "No visible element matched before the browser wait expired.").reply(&wait.tab)
+        } else {
+            let poll_until = wait.deadline.min(now + Duration::from_millis(200));
+            match self.snapshot(&wait.caller, false, &wait.filter, poll_until) {
+                Ok(Some(page)) => page,
+                _ => {
+                    wait.next_poll = Instant::now() + Duration::from_millis(100);
+                    self.waits.push(wait);
+                    return;
                 }
-                self.settle();
-                self.page_text()
+            }
+        };
+        let _ = wait.reply.send(result);
+    }
+
+    fn tool(&mut self, name: &str, a: &Value, caller: &str) -> Result<Value, BrowserError> {
+        if name != "browser_select_tab" {
+            self.check_tab(a["tab_id"].as_str())?;
+        }
+        match name {
+            "browser_tabs" => {
+                let r = self.call("Target.getTargets", json!({}), false)?;
+                let tabs: Vec<Value> = r["targetInfos"].as_array().into_iter().flatten()
+                    .filter(|t| t["type"] == "page")
+                    .map(|t| json!({"tab_id":t["targetId"], "title":t["title"], "url":t["url"], "active":t["targetId"] == self.target}))
+                    .collect();
+                let summary = tabs.iter().map(|t| format!("{} {} {} {}", if t["active"] == true {"*"} else {"-"},
+                    t["tab_id"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""), t["url"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+                Ok(json!({"text":summary, "structured":{"status":"ok", "tab_id":self.target, "tabs":tabs}}))
+            }
+            "browser_select_tab" => {
+                let tab = a["tab_id"].as_str().filter(|tab| !tab.is_empty())
+                    .ok_or_else(|| BrowserError::new("invalid_input", "Set tab_id from browser_tabs."))?;
+                if self.target != tab {
+                    self.attach(tab).map_err(|e| BrowserError::new("tab_unavailable", e))?;
+                }
+                Ok(self.after_action(caller))
+            }
+            "browser_open" => {
+                let url = a["url"].as_str().ok_or_else(|| BrowserError::new("invalid_input", "url is required."))?;
+                self.navigate(url).map_err(|e| BrowserError::new("navigation_failed", e))?;
+                Ok(self.after_action(caller))
+            }
+            "browser_read" => self.page(caller, true),
+            "browser_click" => {
+                let (x, y) = self.locate(a, caller, false)?;
+                self.tool_click_at(x, y, 1)?;
+                Ok(self.after_action(caller))
             }
             "browser_type" => {
-                let (x, y) = self.locate(a)?;
-                for k in ["mousePressed", "mouseReleased"] {
-                    self.cmd(Cmd::Mouse { kind: k, x, y, button: "left", clicks: 3, mods: 0 })?;
-                }
-                self.cmd(Cmd::Text(a["text"].as_str().unwrap_or("").into()))?;
+                let t = a["text"].as_str().ok_or_else(|| BrowserError::new("invalid_input", "text is required."))?;
+                let (x, y) = self.locate(a, caller, true)?;
+                self.tool_click_at(x, y, 3)?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                self.call_before("Input.insertText", json!({"text":t}), true, deadline)?;
                 if a["submit"].as_bool().unwrap_or(false) {
-                    for down in [true, false] {
-                        self.cmd(Cmd::Key { down, key: "Enter".into(), code: "Enter".into(), vk: 13, mods: 0 })?;
+                    for (kind, text) in [("keyDown", "\r"), ("keyUp", "")] {
+                        self.call_before("Input.dispatchKeyEvent", json!({
+                            "type":kind, "key":"Enter", "code":"Enter", "windowsVirtualKeyCode":13, "text":text
+                        }), true, deadline)?;
                     }
                 }
-                self.settle();
-                self.page_text()
+                Ok(self.after_action(caller))
             }
             "browser_scroll" => {
                 let dy = a["dy"].as_i64().unwrap_or(600);
-                self.eval(&format!("window.scrollBy(0,{dy})"))?;
-                self.page_text()
+                self.eval(&format!("window.scrollBy({{top:{dy}, behavior:'instant'}})"), Instant::now() + Duration::from_secs(3))?;
+                Ok(self.after_action(caller))
             }
             "browser_back" => {
-                self.history(-1)?;
-                self.settle();
-                self.page_text()
+                self.history(-1).map_err(|e| BrowserError::new("navigation_failed", e))?;
+                Ok(self.after_action(caller))
             }
             "browser_screenshot" => {
                 let r = self.call("Page.captureScreenshot", json!({"format":"jpeg","quality":75}), true)?;
-                Ok(json!({"image": r["data"]}))
+                Ok(json!({"image":r["data"], "structured":{"status":"ok", "tab_id":self.target}}))
             }
             "browser_console" => Ok(json!({"text": if self.console.is_empty() { "No messages".to_string() } else { self.console.join("\n") }})),
-            _ => Err("Unknown tool".into()),
+            _ => Err(BrowserError::new("unknown_tool", "Unknown browser tool.")),
         }
     }
 
-    fn locate(&mut self, a: &Value) -> Result<(f32, f32), String> {
-        let n = a["element"].as_u64().ok_or("element is required")?;
-        let v = self.eval(&format!(
-            "(()=>{{const e=(window.__tandem||[])[{n}];if(!e||!e.isConnected)return null;e.scrollIntoView({{block:'center',inline:'center'}});const r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]}})()"
-        ))?;
-        match (v[0].as_f64(), v[1].as_f64()) {
+    fn locate(&mut self, a: &Value, caller: &str, typing: bool) -> Result<(f32, f32), BrowserError> {
+        let stale = || BrowserError::new("stale_element", "That element reference expired or changed. Call browser_read or browser_wait again.");
+        let (tab, id, index) = if let Some(reference) = a["element_ref"].as_str() {
+            element_ref(reference).ok_or_else(|| BrowserError::new("invalid_input", "Use an element_ref returned by browser_read or browser_wait."))?
+        } else {
+            let index = a["element"].as_u64().ok_or_else(|| BrowserError::new("invalid_input", "element_ref or element is required."))?;
+            let (tab, id) = self.latest.get(caller).ok_or_else(stale)?;
+            (tab.as_str(), id.as_str(), index)
+        };
+        self.check_tab(Some(tab))?;
+        let options = json!({"id":id, "index":index, "typing":typing});
+        let v = self.eval(&format!("(options => {{{DOM_HELPERS}{LOCATE_JS}}})({options})"), Instant::now() + Duration::from_secs(3))?;
+        match (v["x"].as_f64(), v["y"].as_f64()) {
             (Some(x), Some(y)) => Ok((x as f32, y as f32)),
-            _ => Err("That element is gone. Call browser_read again.".into()),
+            _ if v["status"] == "blocked" => Err(BrowserError::new("blocked_element",
+                v["reason"].as_str().unwrap_or("The element is not interactable."))),
+            _ => Err(stale()),
         }
     }
 }
 
-const READ_JS: &str = r#"(()=>{
-const vis=e=>{const r=e.getBoundingClientRect();const s=getComputedStyle(e);return r.width>1&&r.height>1&&s.visibility!=='hidden'&&s.display!=='none'};
-const els=[...document.querySelectorAll('a[href],button,input,textarea,select,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[contenteditable=true]')].filter(vis).slice(0,150);
-window.__tandem=els;
-const lab=e=>{const pw=e.type==='password';return (e.getAttribute('aria-label')||e.innerText||e.placeholder||(pw?'':e.value)||e.name||e.title||'').trim().replace(/\s+/g,' ').slice(0,80)};
-const list=els.map((e,i)=>`[${i}] ${e.tagName.toLowerCase()}${e.type?':'+e.type:''} ${lab(e)}`).join('\n');
-return `Title: ${document.title}\nURL: ${location.href}\n\n${(document.body?.innerText||'').slice(0,12000)}\n\nElements:\n${list}`})()"#;
+fn element_ref(value: &str) -> Option<(&str, &str, u64)> {
+    let mut parts = value.split('/');
+    let (tab, id, index) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+    if tab.is_empty() || id.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some((tab, id, index))
+}
+
+fn snapshot_reply(mut page: Value, full: bool) -> Value {
+    let text = page["page_text"].as_str().unwrap_or("");
+    let mut summary = format!(
+        "{}\n{}\nTab: {}\nSnapshot: {}\n\n{}",
+        page["title"].as_str().unwrap_or(""), page["url"].as_str().unwrap_or(""),
+        page["tab_id"].as_str().unwrap_or(""), page["snapshot_id"].as_str().unwrap_or(""), text,
+    );
+    if let Some(elements) = page["elements"].as_array().filter(|list| !list.is_empty()) {
+        summary.push_str("\n\nElements (element_ref = tab/snapshot/index):");
+        for element in elements {
+            summary.push_str(&format!("\n[{}] {} {}{}",
+                element["index"], element["role"].as_str().unwrap_or(""), element["label"].as_str().unwrap_or(""),
+                if element["disabled"] == true { " (disabled)" } else { "" },
+            ));
+        }
+    }
+    if page["text_truncated"] == true || page["elements_truncated"] == true {
+        summary.push_str(if full { "\nSnapshot truncated. Use browser_wait to find another element." }
+            else { "\nUpdate truncated. Use browser_read for more detail." });
+    }
+    page["status"] = json!("ok");
+    page["view"] = json!(if full {"snapshot"} else {"update"});
+    json!({"text":summary, "structured":page})
+}
+
+// References are stored in a DevTools isolated world. Page scripts cannot replace them.
+const DOM_HELPERS: &str = r#"
+const clip = (text, size) => text.slice(0, size).replace(/[\uD800-\uDBFF]$/, '');
+const clean = text => clip(text.trim().replace(/\s+/g, ' '), 120);
+const roleOf = e => {
+    const role = e.getAttribute('role')?.trim().split(/\s+/)[0];
+    if (role) return role;
+    switch (e.localName) {
+        case 'a': return 'link';
+        case 'button': case 'summary': return 'button';
+        case 'textarea': return 'textbox';
+        case 'select': return e.multiple || e.size > 1 ? 'listbox' : 'combobox';
+        case 'img': return 'img';
+        case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': return 'heading';
+        case 'input':
+            if (['checkbox','radio'].includes(e.type)) return e.type;
+            if (e.type === 'search') return 'searchbox';
+            if (['submit','reset','button','image','file'].includes(e.type)) return 'button';
+            if (e.type === 'range') return 'slider';
+            if (e.type === 'number') return 'spinbutton';
+            return 'textbox';
+        default: return e.isContentEditable ? 'textbox' : e.localName;
+    }
+};
+const labelOf = e => {
+    const labelled = (e.getAttribute('aria-labelledby') || '').split(/\s+/)
+        .map(id => document.getElementById(id)?.innerText || '').join(' ').trim();
+    const labels = Array.from(e.labels || [], label => label.innerText).join(' ').trim();
+    const buttonValue = e.localName === 'input' && ['button','submit','reset'].includes(e.type) ? e.value : '';
+    return clean(labelled || e.getAttribute('aria-label') || labels || (e.isContentEditable ? '' : e.innerText) ||
+        e.getAttribute('alt') || e.getAttribute('placeholder') || e.getAttribute('title') || buttonValue || e.getAttribute('name') || '');
+};
+const visible = e => e.isConnected && !e.closest('[inert],[aria-hidden="true"]') &&
+    (e.checkVisibility?.({visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true}) ?? !!e.getClientRects().length);
+const disabled = e => e.matches(':disabled') || !!e.closest('[aria-disabled="true"]');
+const inViewport = e => {
+    const r = e.getBoundingClientRect();
+    return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+};
+"#;
+
+const SNAPSHOT_JS: &str = r#"
+const {id, tab, filter, elementLimit, textLimit} = options;
+const interactive = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[tabindex],[contenteditable=true],' +
+    '[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=menuitem],[role=combobox],[role=switch]';
+const selector = filter ? interactive + ',[role],h1,h2,h3,h4,h5,h6,dialog,main,img' : interactive;
+const entries = [];
+for (const e of document.querySelectorAll(selector)) {
+    if (!visible(e)) continue;
+    const role = roleOf(e);
+    if (filter?.role && role.toLowerCase() !== filter.role.toLowerCase()) continue;
+    const label = labelOf(e);
+    if (filter?.label) {
+        const expected = filter.label.toLowerCase();
+        const actual = label.toLowerCase();
+        if (filter.exact ? actual !== expected : !actual.includes(expected)) continue;
+    }
+    entries.push({e, role, label, in_viewport:inViewport(e)});
+    if ((filter || elementLimit > 12) && entries.length > elementLimit) break;
+}
+if (filter && !entries.length) return null;
+if (elementLimit === 12 && !filter) entries.sort((a,b) => Number(b.in_viewport) - Number(a.in_viewport));
+const kept = entries.slice(0, elementLimit);
+const refs = globalThis.tandemSnapshots ??= new Map();
+refs.set(id, {url:location.href, entries:kept});
+if (refs.size > 16) refs.delete(refs.keys().next().value);
+const text = document.body?.innerText || '';
+return {
+    tab_id:tab, snapshot_id:id, url:location.href, title:clip(document.title, 250),
+    ready_state:document.readyState, page_text:clip(text,textLimit),
+    text_truncated:text.length > textLimit, elements_truncated:entries.length > elementLimit,
+    elements:kept.map(({e, role, label, in_viewport}, index) => ({
+        ref:tab + '/' + id + '/' + index, index, role, label, in_viewport, disabled:disabled(e),
+        ...(e.matches('input[type=checkbox],input[type=radio]') ? {checked:e.checked} : {}),
+    }))
+};
+"#;
+
+const LOCATE_JS: &str = r#"
+const snap = globalThis.tandemSnapshots?.get(options.id);
+const entry = snap?.entries[options.index];
+const e = entry?.e;
+if (!e || snap.url !== location.href || !visible(e) || roleOf(e) !== entry.role || labelOf(e) !== entry.label) {
+    return {status:'stale'};
+}
+if (disabled(e)) return {status:'blocked', reason:'The element is disabled.'};
+if (options.typing && (!((e.localName === 'input' && ['text','email','search','tel','url','number','password'].includes(e.type)) ||
+    e.localName === 'textarea' || e.isContentEditable) || e.readOnly)) {
+    return {status:'blocked', reason:'The element does not accept text.'};
+}
+e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+const rect = e.getBoundingClientRect();
+const x = (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
+const y = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
+const hit = document.elementFromPoint(x,y);
+if (!hit || !e.contains(hit)) return {status:'blocked', reason:'The element is covered or outside the viewport.'};
+return {x,y};
+"#;
 
 pub fn normalize(u: &str) -> String {
     let u = u.trim();
@@ -548,18 +851,9 @@ pub fn normalize(u: &str) -> String {
     format!("https://www.google.com/search?q={q}")
 }
 
-/// Is a dev server answering on this port?
-pub fn port_open(port: u16) -> bool {
-    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(80)) else { return false };
-    let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = s.write_all(b"HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n");
-    let mut b = [0u8; 5];
-    s.read(&mut b).is_ok_and(|n| n >= 4 && &b[..4] == b"HTTP")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::*;
     #[test]
     fn addresses() {
         assert_eq!(normalize("example.com/a"), "https://example.com/a");
@@ -567,5 +861,88 @@ mod tests {
         assert_eq!(normalize("rust egui"), "https://www.google.com/search?q=rust%20egui");
         assert_eq!(normalize("https://x.y"), "https://x.y");
         assert_eq!(normalize("javascript:alert(1)"), "https://www.google.com/search?q=javascript%3Aalert%281%29");
+    }
+
+    #[test]
+    fn element_reference_requires_tab_snapshot_and_index() {
+        assert_eq!(element_ref("tab/snapshot/12"), Some(("tab", "snapshot", 12)));
+        for invalid in ["12", "tab//12", "/snapshot/12", "tab/snapshot/-1", "tab/snapshot/12/extra"] {
+            assert!(element_ref(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn browser_snapshots_actions_and_waits_on_a_local_fixture() {
+        let chrome = crate::util::find_chrome("").expect("test requires a Chromium browser");
+        let dir = std::env::temp_dir().join(format!("tandem-browser-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local_page = dir.join("fixture.html");
+        let html = r#"<!doctype html><title>Browser fixture</title>
+            <button id="first" onclick="statusBox.textContent='Clicked first'">First</button>
+            <button onclick="document.getElementById('first').remove(); setTimeout(() => {
+                const b = document.createElement('button'); b.textContent = 'Delayed button'; document.body.prepend(b);
+            }, 350)">Replace</button>
+            <label for="message">Message</label><input id="message" type="text">
+            <p role="status" id="status-box">Waiting</p>
+            <script>const statusBox = document.getElementById('status-box');</script>"#;
+        std::fs::write(&local_page, format!("{html}<p>{}</p>", "Body text ".repeat(500))).unwrap();
+        let local_url = format!("file:///{}", local_page.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+        let (tx, rx) = channel();
+        let profile = dir.join("profile");
+        let browser = std::thread::spawn(move || {
+            let mut worker = Worker::launch(chrome, Default::default(), profile).unwrap();
+            worker.run(rx, "about:blank".into(), &|| {}).unwrap();
+        });
+        let request = |name: &str, args: Value, caller: &str| {
+            let (reply, result) = channel();
+            assert!(tx.send(Cmd::Tool(name.into(), args, caller.into(), reply)).is_ok());
+            result
+        };
+        let call = |name: &str, args: Value, caller: &str| {
+            request(name, args, caller).recv_timeout(Duration::from_secs(12)).unwrap()
+        };
+        let opened = call("browser_open", json!({"url":local_url}), "first");
+        assert_eq!(opened["structured"]["view"], "update", "{opened}");
+        let ready = call("browser_wait", json!({"role":"button","label":"First"}), "first");
+        assert_eq!(ready["structured"]["elements"][0]["label"], "First", "{ready}");
+        let initial = call("browser_read", json!({}), "first");
+        let page = &initial["structured"];
+        assert_eq!(page["view"], "snapshot", "{initial}");
+        assert!(page["page_text"].as_str().unwrap().len() > 1000);
+        let first = page["elements"][0]["ref"].as_str().unwrap();
+        let replace = page["elements"][1]["ref"].as_str().unwrap();
+        let refresh = call("browser_read", json!({}), "second");
+        assert_ne!(page["snapshot_id"], refresh["structured"]["snapshot_id"]);
+        let clicked = call("browser_click", json!({"element_ref":first}), "first");
+        assert_eq!(clicked["structured"]["view"], "update", "{clicked}");
+        assert!(clicked["structured"]["page_text"].as_str().unwrap().contains("Clicked first"), "{clicked}");
+        assert_eq!(clicked["structured"]["text_truncated"], true);
+        // A second agent's legacy element index still refers to that agent's last snapshot.
+        let typed = call("browser_type", json!({"element":2,"text":"hello"}), "second");
+        assert_eq!(typed["structured"]["status"], "ok", "{typed}");
+        let _ = call("browser_click", json!({"element_ref":replace}), "first");
+        let gone = call("browser_click", json!({"element_ref":first}), "first");
+        assert_eq!(gone["structured"]["status"], "stale_element", "{gone}");
+        let waiting = request("browser_wait", json!({"role":"button","label":"does not exist","timeout_ms":1500}), "first");
+        let found = call("browser_wait", json!({"role":"button","label":"delayed","exact":false}), "second");
+        assert_eq!(found["structured"]["elements"][0]["label"], "Delayed button", "{found}");
+        assert!(waiting.try_recv().is_err(), "A different caller can keep using the browser during a wait");
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(4)).unwrap()["structured"]["status"], "timeout");
+        let new_ref = found["structured"]["elements"][0]["ref"].as_str().unwrap();
+        let original_tab = page["tab_id"].as_str().unwrap();
+        assert!(tx.send(Cmd::NewTab("about:blank".into())).is_ok());
+        let tabs = call("browser_tabs", json!({}), "first");
+        assert_eq!(tabs["structured"]["tabs"].as_array().unwrap().len(), 2, "{tabs}");
+        let wrong_tab = call("browser_click", json!({"element_ref":new_ref}), "second");
+        assert_eq!(wrong_tab["structured"]["status"], "tab_changed", "{wrong_tab}");
+        let chosen = call("browser_select_tab", json!({"tab_id":original_tab}), "first");
+        assert_eq!(chosen["structured"]["tab_id"], original_tab, "{chosen}");
+        let _ = call("browser_open", json!({"url":"about:blank"}), "first");
+        let new_page = call("browser_click", json!({"element_ref":new_ref}), "second");
+        assert_eq!(new_page["structured"]["status"], "stale_element", "{new_page}");
+        drop(tx);
+        browser.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -38,8 +38,13 @@ impl Claude {
     pub fn spawn(s: Spawn, session: &str, run: u64, tx: Sender<Msg>) -> Result<Self, String> {
         let mut c = Command::new(s.exe);
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json"]);
-        c.args(["--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]);
-        c.args(["--permission-mode", &s.cfg.perm]);
+        c.args(["--verbose", "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio"]);
+        let talk = s.cfg.perm == "talk";
+        c.args(["--permission-mode", if talk { "default" } else { &s.cfg.perm }]);
+        // A conversation: Claude Code's own coding instructions and file tools give way to a plain chat.
+        if talk {
+            c.args(["--tools", "WebSearch,WebFetch"]);
+        }
         if s.cfg.perm == "bypassPermissions" {
             c.arg("--allow-dangerously-skip-permissions");
         }
@@ -53,7 +58,7 @@ impl Claude {
             c.args(["--resume", r]);
         }
         if !s.system.is_empty() {
-            c.args(["--append-system-prompt", &s.system]);
+            c.args([if talk { "--system-prompt" } else { "--append-system-prompt" }, &s.system]);
         }
         if !s.skills_off.is_empty() {
             let m: serde_json::Map<String, Value> = s.skills_off.iter().map(|k| (k.clone(), json!("off"))).collect();
@@ -64,11 +69,21 @@ impl Claude {
             let p = util::data_dir().join(format!("bridge-{}.json", uuid::Uuid::new_v4()));
             std::fs::write(&p, m.to_string()).map_err(|e| e.to_string())?;
             c.arg("--mcp-config").arg(&p);
+            c.args(["--allowedTools", &crate::hub::PEER_TOOLS.map(|t| format!("mcp__tandem__{t}")).join(",")]);
             tmp = Some(TempFile(p));
         }
         util::quiet(&mut c);
         // Asking the other agent can take as long as a whole turn.
         c.env("MCP_TOOL_TIMEOUT", "3600000");
+        let n = crate::engine::MAX_SUBAGENTS.to_string();
+        c.env("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", &n).env("CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS", &n);
+        // Subagents do not start their own, so the limit is the total.
+        c.env("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1");
+        c.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+        // With --mcp-config, Claude waits for every configured server, dead ones too, before it
+        // starts. Wait for ours only; the rest join as they connect.
+        c.env("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "1");
+        c.env("CLAUDE_CODE_MCP_PREWAIT_SERVERS", "tandem").env("CLAUDE_CODE_MCP_PREWAIT_SERVERS_MS", "5000");
         c.current_dir(s.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| format!("Could not start Claude: {e}"))?;
         util::adopt(&child);
@@ -137,8 +152,11 @@ impl Claude {
         content.push(json!({"type":"text","text":text}));
         self.write(&json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null,"session_id":""}))
     }
-    pub fn interrupt(&mut self) {
+    pub fn interrupt(&mut self, subagents: &[String]) {
         self.control(json!({"subtype":"interrupt"}));
+        for id in subagents {
+            self.control(json!({"subtype":"stop_task","task_id":id}));
+        }
     }
     pub fn set_perm(&mut self, mode: &str) {
         self.control(json!({"subtype":"set_permission_mode","mode":mode}));
@@ -151,7 +169,11 @@ impl Claude {
         let r = match d {
             Decision::Allow => json!({"behavior":"allow","updatedInput":input}),
             Decision::AllowSession => {
-                let sug = a.raw["permission_suggestions"].as_array().cloned().unwrap_or_default();
+                let mut sug = a.raw["permission_suggestions"].as_array().cloned().unwrap_or_default();
+                // "For this chat" must not write rules into the user's settings files.
+                for s in &mut sug {
+                    s["destination"] = json!("session");
+                }
                 json!({"behavior":"allow","updatedInput":input,"updatedPermissions":sug})
             }
             Decision::Deny => json!({"behavior":"deny","message":"The user declined this action."}),
@@ -200,7 +222,10 @@ pub struct Parser {
     blocks: HashMap<u64, String>,
     streamed: HashSet<String>,
     ctx_max: u64,
-    interrupted: bool,
+    /// Subagents were used, so the turn lasts until Claude reports being idle.
+    subagents: bool,
+    /// This CLI reports its state.
+    states: bool,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -209,7 +234,7 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 impl Parser {
     pub fn new(cwd: String) -> Self {
-        Self { cwd, msg: String::new(), blocks: HashMap::new(), streamed: HashSet::new(), ctx_max: 0, interrupted: false }
+        Self { cwd, msg: String::new(), blocks: HashMap::new(), streamed: HashSet::new(), ctx_max: 0, subagents: false, states: false }
     }
 
     pub fn feed(&mut self, v: &Value, out: &mut Vec<Ev>) {
@@ -232,6 +257,17 @@ impl Parser {
                         out.push(Ev::Perm(p.into()));
                     }
                 }
+                "session_state_changed" => {
+                    self.states = true;
+                    if s(v, "state") == "idle" && std::mem::take(&mut self.subagents) {
+                        out.push(Ev::TurnDone { error: None });
+                    }
+                }
+                "task_started" if s(v, "task_type") == "local_agent" => {
+                    self.subagents = true;
+                    out.push(Ev::Subagent(s(v, "task_id").into(), true));
+                }
+                "task_notification" => out.push(Ev::Subagent(s(v, "task_id").into(), false)),
                 "compact_boundary" => out.push(Ev::Notice("Older context was summarised to make room.".into(), false)),
                 _ => {}
             },
@@ -239,6 +275,9 @@ impl Parser {
             "assistant" => {
                 let m = &v["message"];
                 let mid = s(m, "id");
+                if nested.is_none() && s(m, "model").starts_with("claude") {
+                    out.push(Ev::Served(s(m, "model").into()));
+                }
                 for (i, b) in m["content"].as_array().into_iter().flatten().enumerate() {
                     match s(b, "type") {
                         "tool_use" => {
@@ -269,6 +308,13 @@ impl Parser {
                     out.push(Ev::Context { used, max: self.ctx_max });
                 }
             }
+            "user" if v["isReplay"] == true => {
+                let text = match &v["message"]["content"] {
+                    Value::String(t) => t.clone(),
+                    c => c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                };
+                out.push(Ev::Read(text));
+            }
             "user" if nested.is_none() => {
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
                     if s(b, "type") == "tool_result" {
@@ -288,13 +334,12 @@ impl Parser {
             }
             "result" => {
                 let mut best = 0;
-                for (model, u) in v["modelUsage"].as_object().into_iter().flatten() {
+                for u in v["modelUsage"].as_object().into_iter().flat_map(|m| m.values()) {
                     let n = |k: &str| u[k].as_u64().unwrap_or(0);
                     if n("outputTokens") >= best {
                         best = n("outputTokens");
                         self.ctx_max = n("contextWindow");
                     }
-                    let _ = model;
                 }
                 // modelUsage is cumulative for the process; `usage` is this turn.
                 let u = &v["usage"];
@@ -309,13 +354,15 @@ impl Parser {
                     out.push(Ev::Context { used: 0, max: self.ctx_max });
                 }
                 let err = v["is_error"].as_bool().unwrap_or(false) || s(v, "subtype").starts_with("error");
-                let reason = s(v, "terminal_reason");
-                let stopped = self.interrupted || reason.contains("abort") || reason.contains("interrupt");
-                self.interrupted = false;
                 let msg = v["result"].as_str().filter(|t| !t.is_empty()).map(str::to_string).or_else(|| {
                     v["errors"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join("\n"))
                 });
-                out.push(Ev::TurnDone { error: (err && !stopped).then(|| msg.filter(|m| !m.is_empty()).unwrap_or_else(|| "The turn failed.".into())) });
+                // Its subagents may still be working, and their results start it again.
+                if !err && self.states && self.subagents {
+                    return;
+                }
+                self.subagents = false;
+                out.push(Ev::TurnDone { error: err.then(|| msg.filter(|m| !m.is_empty()).unwrap_or_else(|| "The turn failed.".into())) });
             }
             "control_request" => self.control(v, out),
             "control_cancel_request" => out.push(Ev::ApprovalGone(v["request_id"].clone())),
@@ -338,6 +385,9 @@ impl Parser {
         match s(e, "type") {
             "message_start" => {
                 self.msg = s(&e["message"], "id").into();
+                if s(&e["message"], "model").starts_with("claude") {
+                    out.push(Ev::Served(s(&e["message"], "model").into()));
+                }
                 self.streamed.insert(self.msg.clone());
                 self.blocks.clear();
             }
@@ -379,7 +429,6 @@ impl Parser {
             for q in input["questions"].as_array().into_iter().flatten() {
                 questions.push(Question {
                     id: s(q, "question").into(),
-                    header: s(q, "header").into(),
                     text: s(q, "question").into(),
                     options: q["options"].as_array().into_iter().flatten().map(|o| (s(o, "label").into(), s(o, "description").into())).collect(),
                     multi: q["multiSelect"].as_bool().unwrap_or(false),
@@ -513,6 +562,17 @@ fn limits_from_usage(v: &Value) -> Vec<LimitWindow> {
         .collect()
 }
 
+/// The pinned id for a listed model, keeping the 1M-context variant.
+fn exact_id(value: &str, resolved: &str) -> String {
+    if resolved.is_empty() {
+        value.into()
+    } else if value.ends_with("[1m]") && !resolved.ends_with("[1m]") {
+        format!("{resolved}[1m]")
+    } else {
+        resolved.into()
+    }
+}
+
 /// A prompt-less process used for account facts: models, plan, limits, commands.
 pub struct Info {
     child: Child,
@@ -538,16 +598,21 @@ impl Info {
                 let Ok(line) = line else { break };
                 let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
                 let r = &v["response"]["response"];
+                if let (Some(id), Some(t)) = (s(&v["response"], "request_id").strip_prefix("title:"), r["title"].as_str()) {
+                    g(Global::Title(id.into(), t.into()));
+                }
                 if let Some(ms) = r["models"].as_array() {
                     g(Global::Models(
                         Agent::Claude,
                         ms.iter()
+                            .filter(|m| s(m, "value") != "default")
                             .map(|m| ModelInfo {
-                                id: s(m, "value").into(),
-                                name: s(m, "displayName").into(),
-                                desc: s(m, "description").into(),
+                                id: exact_id(s(m, "value"), s(m, "resolvedModel")),
+                                alias: s(m, "value").into(),
+                                // "Opus 5.5 · Best for..." names the version; displayName does not.
+                                name: s(m, "description").split(" · ").next().filter(|n| n.contains(|c: char| c.is_ascii_digit())).unwrap_or(s(m, "displayName")).into(),
+                                desc: s(m, "description").split_once(" · ").map_or(s(m, "description"), |x| x.1).into(),
                                 efforts: m["supportedEffortLevels"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(Into::into)).collect(),
-                                auto_ok: m["supportsAutoMode"].as_bool().unwrap_or(false),
                             })
                             .collect(),
                     ));
@@ -560,6 +625,10 @@ impl Info {
                         r["commands"].as_array().into_iter().flatten().map(|c| (s(c, "name").into(), util::one_line(s(c, "description"), 110))).collect(),
                     ));
                 }
+                // Only these two values: the rest of the settings can hold secrets.
+                if r["effective"].is_object() {
+                    g(Global::Default(Agent::Claude, s(&r["effective"], "model").into(), s(&r["effective"], "effortLevel").into()));
+                }
                 let l = limits_from_usage(r);
                 if !l.is_empty() {
                     g(Global::Limits(Agent::Claude, l));
@@ -568,11 +637,18 @@ impl Info {
         });
         let mut me = Self { child, stdin };
         me.req("initialize");
+        me.req("get_settings");
         me.req("get_usage");
         Ok(me)
     }
     pub fn req(&mut self, sub: &str) {
         let _ = writeln!(self.stdin, "{}", json!({"type":"control_request","request_id":sub,"request":{"subtype":sub}}));
+        let _ = self.stdin.flush();
+    }
+    /// Have a small model name a chat.
+    pub fn title(&mut self, session: &str, text: &str) {
+        let r = json!({"subtype":"generate_session_title","description":text,"persist":false});
+        let _ = writeln!(self.stdin, "{}", json!({"type":"control_request","request_id":format!("title:{session}"),"request":r}));
         let _ = self.stdin.flush();
     }
     pub fn alive(&mut self) -> bool {
@@ -687,6 +763,12 @@ mod tests {
         assert!(!full.iter().any(|e| matches!(e, Ev::TextDone { .. })));
         let done = run(&mut p, se(json!({"type":"content_block_stop","index":0})));
         assert!(matches!(&done[0], Ev::TextDone { id, text } if id == "m1:0" && text == "OK"));
+    }
+    #[test]
+    fn pinned_ids() {
+        assert_eq!(exact_id("opus", "claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(exact_id("fable[1m]", "claude-fable-5-2"), "claude-fable-5-2[1m]");
+        assert_eq!(exact_id("opus[1m]", "claude-opus-5[1m]"), "claude-opus-5[1m]");
     }
     #[test]
     fn unstreamed_text_still_shows() {

@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tandem">
+<meta name="theme-color" content="#151515">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>Tandem</title>
+<style>
+:root{--bg:#151515;--panel:#101010;--raised:#222;--line:#383838;--text:#eee;--muted:#a3a3a3;--accent:#d3703f;--good:#4caf7a;--bad:#e05a5a;--r:12px;
+--top:env(safe-area-inset-top);--bot:env(safe-area-inset-bottom)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-text-size-adjust:100%}
+button{font:inherit;color:inherit;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:9px 14px;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.ghost{background:none;border-color:transparent}
+button:disabled{opacity:.45}
+input,textarea{font:inherit;color:var(--text);background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:10px 12px;width:100%;outline:none}
+input:focus,textarea:focus{border-color:var(--accent)}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column}
+.hidden{display:none!important}
+header{padding:calc(var(--top) + 10px) 14px 10px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
+header h1{font-size:17px;margin:0;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header .sub{font-size:12px;color:var(--muted);font-weight:400;display:block}
+.back{font-size:22px;padding:2px 10px 4px;border:none;background:none}
+.scroll{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+/* pairing */
+.pair{padding:calc(var(--top) + 48px) 24px 24px;max-width:420px;margin:0 auto;width:100%}
+.pair h2{margin:18px 0 6px;font-size:24px}
+.pair p{color:var(--muted);margin:0 0 20px}
+.pair input{font-size:28px;letter-spacing:8px;text-align:center;margin-bottom:12px}
+.pair .err{color:var(--bad);min-height:1.4em;margin-bottom:8px}
+.logo{width:64px;height:64px;border-radius:16px}
+/* chat list */
+.group{padding:16px 16px 6px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.chat{display:flex;gap:12px;align-items:center;padding:11px 16px;border-bottom:1px solid #1f1f1f}
+.chat:active{background:var(--raised)}
+.chat .main{flex:1;min-width:0}
+.chat .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat.unread .t{font-weight:700}
+.chat .p{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--accent);color:#fff;flex:none}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--good);flex:none;animation:pulse 1.4s infinite}
+@keyframes pulse{50%{opacity:.35}}
+.fab{position:fixed;right:18px;bottom:calc(var(--bot) + 18px);border-radius:99px;padding:13px 20px;box-shadow:0 6px 20px #0008}
+.offline{background:#5a2a1a;color:#fff;text-align:center;font-size:13px;padding:5px;flex:none}
+/* transcript */
+.msgs{padding:12px 12px 4px}
+.m{margin:0 0 12px;max-width:100%}
+.m .who{font-size:12px;font-weight:600;margin:0 0 3px 2px;display:flex;gap:6px;align-items:center}
+.m .who small{color:var(--muted);font-weight:400}
+.m .body{background:var(--raised);border-radius:var(--r);padding:9px 12px;overflow-wrap:anywhere;border-left:3px solid var(--c,var(--line))}
+.m.user{margin-left:14%}
+.m.user .who{justify-content:flex-end}
+.m.user .body{background:#2b2b2b;border-left:none;border-right:3px solid var(--accent)}
+.m.live .body{box-shadow:0 0 0 1px var(--c,var(--line)) inset}
+.body p{margin:0 0 .6em}.body p:last-child{margin:0}
+.body pre{background:#0c0c0c;border-radius:8px;padding:9px;overflow-x:auto;font-size:13px;margin:.5em 0}
+.body code{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.body :not(pre)>code{background:#0c0c0c;padding:1px 5px;border-radius:5px}
+.body ul,.body ol{margin:.3em 0 .6em;padding-left:1.3em}
+.body h1,.body h2,.body h3{font-size:1.05em;margin:.6em 0 .3em}
+.body a{color:var(--accent)}
+.body blockquote{margin:.4em 0;padding-left:10px;border-left:3px solid var(--line);color:var(--muted)}
+.tool{font-size:13px;color:var(--muted);padding:3px 4px 3px 10px;display:flex;gap:8px;align-items:baseline}
+.tool .s{flex:none;width:14px;text-align:center}
+.tool .s.running{color:var(--good)}.tool .s.failed{color:var(--bad)}
+.tool .d{color:var(--good)}.tool .r{color:var(--bad)}
+.tools{margin:0 0 10px}
+.tools summary{list-style:none;font-size:13px;color:var(--muted);padding:3px 4px 3px 10px;cursor:pointer}
+.tools summary::-webkit-details-marker{display:none}
+.notice{font-size:13px;color:var(--muted);text-align:center;margin:8px 10px 14px}
+.notice.err{color:var(--bad)}
+.card{border:1px solid var(--accent);background:#2a1d16;border-radius:var(--r);padding:12px;margin:0 0 12px}
+.card h3{margin:0 0 6px;font-size:15px}
+.card .q{margin:10px 0 6px}
+.card .opts{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.card .opts button{border-radius:99px;padding:6px 12px;font-size:14px}
+.card .opts button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.card .row{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.card pre{white-space:pre-wrap;max-height:180px;overflow:auto;background:#0c0c0c;padding:8px;border-radius:8px;font-size:12px}
+.card .draft{max-height:45vh;overflow:auto;background:var(--bg);border-radius:8px;padding:8px 10px;margin:6px 0}
+.status{font-size:13px;color:var(--muted);padding:2px 14px 6px;display:flex;gap:8px;align-items:center}
+footer{flex:none;border-top:1px solid var(--line);background:var(--panel);padding:8px 10px calc(var(--bot) + 8px)}
+.chips{display:flex;gap:6px;overflow-x:auto;padding:0 0 8px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;border-radius:99px;padding:5px 12px;font-size:13px;background:none;border:1px solid var(--line);color:var(--muted)}
+.chip.on{color:#fff;background:var(--c);border-color:var(--c)}
+.compose{display:flex;gap:8px;align-items:flex-end}
+.compose textarea{resize:none;max-height:40vh;min-height:44px;line-height:1.35}
+.compose button{flex:none;height:44px;min-width:44px;padding:0 14px}
+.sheet{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-end;z-index:5}
+.sheet .in{background:var(--panel);width:100%;border-radius:16px 16px 0 0;padding:14px 0 calc(var(--bot) + 10px);max-height:75vh;overflow:auto}
+.sheet .in h3{margin:0 16px 8px}
+.sheet .opt{padding:13px 16px;border-top:1px solid #1f1f1f}
+.sheet .opt small{display:block;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty{color:var(--muted);text-align:center;padding:40px 20px}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--bot) + 90px);background:#333;padding:9px 14px;border-radius:10px;font-size:14px;z-index:9;max-width:90%}
+</style>
+</head>
+<body>
+
+<div id="pair" class="screen hidden">
+  <div class="pair">
+    <img class="logo" src="/icon.png" alt="">
+    <h2>Pair with Tandem</h2>
+    <p>On your PC, open Tandem's Settings, then Phone, and choose <b>Show a pairing code</b>.</p>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000">
+    <input id="dname" placeholder="Name for this phone" style="font-size:16px;letter-spacing:0;text-align:left;margin-bottom:12px">
+    <div class="err" id="perr"></div>
+    <button class="primary" id="pairgo" style="width:100%">Pair</button>
+  </div>
+</div>
+
+<div id="list" class="screen hidden">
+  <header><h1>Tandem</h1><button class="ghost hidden" id="changepc">Change PC</button><button class="ghost" id="refresh" aria-label="Refresh">↻</button></header>
+  <div id="off1" class="offline hidden">Can't reach Tandem. Retrying…</div>
+  <div class="scroll" id="chats"></div>
+  <button class="primary fab" id="newchat">＋ New chat</button>
+</div>
+
+<div id="chat" class="screen hidden">
+  <header><button class="back" id="back" aria-label="Back">‹</button><h1 id="ctitle"></h1><button class="ghost hidden" id="stop">Stop</button></header>
+  <div id="off2" class="offline hidden">Can't reach Tandem. Retrying…</div>
+  <div class="scroll" id="tscroll"><div class="msgs" id="msgs"></div></div>
+  <div class="status hidden" id="status"></div>
+  <footer>
+    <div class="chips" id="chips"></div>
+    <div class="compose"><textarea id="input" rows="1" placeholder="Message"></textarea><button class="primary" id="send" aria-label="Send">↑</button></div>
+  </footer>
+</div>
+
+<div id="sheet" class="sheet hidden"><div class="in" id="sheetin"></div></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const COLORS = {Claude:"#d3703f",ChatGPT:"#4aa8a0",Grok:"#8f74e8",Cursor:"#d0568f",Antigravity:"#5b8def",Copilot:"#6cc070",OpenCode:"#c9a227",Kiro:"#9c6ade",Vibe:"#e07a5f",Kimi:"#3fb6d3","Gemini CLI":"#5b8def",Tandem:"#777",You:"#d3703f"};
+const color = n => COLORS[n] || "#9a9a9a";
+let token = localStorage.getItem("tandem.token") || "";
+let cur = null, ver = "", data = null, polling = 0, picked = null, answers = {}, scrolledUp = false, lastLen = 0;
+
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function inline(s){
+  return s.replace(/`([^`]+)`/g,(_,c)=>"<code>"+c+"</code>")
+    .replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g,"$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,(_,t,u)=>'<a href="'+u+'" target="_blank" rel="noopener">'+t+"</a>");
+}
+// Text is escaped first; only the markup made here becomes HTML.
+function md(src){
+  const out=[]; const parts=esc(src).split(/```/);
+  parts.forEach((p,i)=>{
+    if(i%2&&/^svg\s*\n/.test(p)){
+      // A picture: drawn as an image, where scripts in it cannot run.
+      const raw=p.replace(/^svg\s*\n/,"").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,"&");
+      out.push('<img style="max-width:100%;border-radius:8px;margin:.4em 0;background:#fff1" alt="Picture" src="data:image/svg+xml;charset=utf-8,'+encodeURIComponent(raw)+'">');return;
+    }
+    if(i%2){const nl=p.indexOf("\n");out.push("<pre><code>"+(nl>=0&&/^[\w+-]*$/.test(p.slice(0,nl))?p.slice(nl+1):p)+"</code></pre>");return}
+    let list=null;
+    for(const raw of p.split(/\n{2,}/)){
+      const lines=raw.split("\n").filter(l=>l.trim()!=="");
+      if(!lines.length)continue;
+      if(lines.every(l=>/^\s*([-*•]|\d+[.)])\s+/.test(l))){
+        const ord=/^\s*\d/.test(lines[0]);
+        out.push((ord?"<ol>":"<ul>")+lines.map(l=>"<li>"+inline(l.replace(/^\s*([-*•]|\d+[.)])\s+/,""))+"</li>").join("")+(ord?"</ol>":"</ul>"));
+      }else if(/^#{1,4}\s/.test(lines[0])&&lines.length==1){
+        out.push("<h3>"+inline(lines[0].replace(/^#+\s/,""))+"</h3>");
+      }else if(lines.every(l=>l.startsWith("&gt;"))){
+        out.push("<blockquote>"+inline(lines.map(l=>l.replace(/^&gt;\s?/,"")).join("<br>"))+"</blockquote>");
+      }else{
+        out.push("<p>"+inline(lines.join("<br>"))+"</p>");
+      }
+    }
+  });
+  return out.join("");
+}
+function ago(ts){const d=Date.now()/1000-ts;if(d<60)return"now";if(d<3600)return Math.floor(d/60)+"m";if(d<86400)return Math.floor(d/3600)+"h";return Math.floor(d/86400)+"d"}
+function toast(t){const d=document.createElement("div");d.className="toast";d.textContent=t;document.body.appendChild(d);setTimeout(()=>d.remove(),2600)}
+
+async function api(path,body){
+  const r=await fetch(path,{method:body?"POST":"GET",headers:{"Authorization":"Bearer "+token,...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined,cache:"no-store"});
+  if(r.status==401){token="";localStorage.removeItem("tandem.token");show("pair");throw new Error("pair")}
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(j.error||("Error "+r.status));
+  return j;
+}
+async function post(path,body){try{await api(path,body);kick()}catch(e){if(e.message!="pair")toast(e.message)}}
+
+function show(name){for(const s of["pair","list","chat"])$(s).classList.toggle("hidden",s!==name)}
+
+// ---- pairing ----
+$("dname").value=localStorage.getItem("tandem.name")||(/iPad/.test(navigator.userAgent)?"iPad":/iPhone/.test(navigator.userAgent)?"iPhone":"Phone");
+$("pairgo").onclick=async()=>{
+  const code=$("code").value.replace(/\D/g,""), name=$("dname").value.trim()||"Phone";
+  $("perr").textContent="";
+  if(code.length!=6){$("perr").textContent="The code has six digits.";return}
+  $("pairgo").disabled=true;
+  try{
+    const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code,name})});
+    const j=await r.json();
+    if(!r.ok)throw new Error(j.error||"Could not pair");
+    token=j.token;localStorage.setItem("tandem.token",token);localStorage.setItem("tandem.name",name);
+    $("code").value="";start();
+  }catch(e){$("perr").textContent=e.message}
+  $("pairgo").disabled=false;
+};
+$("code").addEventListener("keydown",e=>{if(e.key=="Enter")$("pairgo").click()});
+
+// ---- polling ----
+function kick(){ver="";loop()}
+async function loop(){
+  const me=++polling;
+  for(;;){
+    try{
+      const q="/api/state?wait="+(ver?1:0)+"&v="+encodeURIComponent(ver)+"&chat="+encodeURIComponent(cur||"");
+      const j=await api(q);
+      if(me!==polling)return;
+      online(true);ver=j.v;data=j;render();
+    }catch(e){
+      if(me!==polling||e.message=="pair")return;
+      online(false);await new Promise(r=>setTimeout(r,2500));
+    }
+  }
+}
+function online(ok){$("off1").classList.toggle("hidden",ok);$("off2").classList.toggle("hidden",ok)}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&token)kick()});
+
+function render(){
+  if(!data)return;
+  if(cur&&data.chat)renderChat(data.chat);else renderList();
+}
+
+// ---- chat list ----
+function renderList(){
+  const el=$("chats");
+  if(!data.chats.length){el.innerHTML='<div class="empty">No chats yet.</div>';return}
+  const groups=new Map();
+  for(const c of data.chats){const g=c.pinned?"Pinned":c.project;if(!groups.has(g))groups.set(g,[]);groups.get(g).push(c)}
+  let h="";
+  for(const[g,l]of groups){
+    h+='<div class="group">'+esc(g)+"</div>";
+    for(const c of l){
+      h+='<div class="chat'+(c.unread?" unread":"")+'" data-id="'+esc(c.id)+'"><div class="main"><div class="t">'+esc(c.title)+'</div><div class="p">'+esc(c.preview||"")+"</div></div>"
+       +(c.waiting?'<span class="badge">Needs you</span>':c.busy?'<span class="dot"></span>':'<small style="color:var(--muted)">'+ago(c.updated)+"</small>")+"</div>";
+    }
+  }
+  el.innerHTML=h;
+  el.querySelectorAll(".chat").forEach(d=>d.onclick=()=>openChat(d.dataset.id));
+}
+function openChat(id){cur=id;picked=null;answers={};lastLen=0;scrolledUp=false;$("msgs").innerHTML="";$("ctitle").textContent="";show("chat");history.pushState({c:id},"");kick()}
+function closeChat(){cur=null;show("list");kick()}
+$("back").onclick=()=>history.back();
+window.onpopstate=()=>{if(cur)closeChat()};
+$("refresh").onclick=kick;
+// Inside the Tandem iPhone app, which can point at another PC.
+const native=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.tandem;
+if(native){$("changepc").classList.remove("hidden");$("changepc").onclick=()=>native.postMessage("change")}
+
+$("newchat").onclick=()=>{
+  const ps=(data&&data.projects)||[];
+  let h='<h3>New chat</h3><div class="opt" data-talk="1">Talk<small>A conversation, not about a project</small></div>';
+  for(const p of ps)h+='<div class="opt" data-cwd="'+esc(p.cwd)+'">'+esc(p.name)+"<small>"+esc(p.cwd)+"</small></div>";
+  $("sheetin").innerHTML=h;$("sheet").classList.remove("hidden");
+  $("sheetin").querySelectorAll(".opt").forEach(o=>o.onclick=async()=>{
+    $("sheet").classList.add("hidden");
+    try{const r=await api("/api/new",o.dataset.talk?{talk:true}:{cwd:o.dataset.cwd});openChat(r.id)}catch(e){toast(e.message)}
+  });
+};
+$("sheet").onclick=e=>{if(e.target===$("sheet"))$("sheet").classList.add("hidden")};
+
+// ---- one chat ----
+function renderChat(c){
+  $("ctitle").innerHTML=esc(c.title)+'<span class="sub">'+esc(c.project)+" · "+esc(c.flow)+"</span>";
+  $("stop").classList.toggle("hidden",!c.busy&&!c.queued);
+  const box=$("tscroll");
+  const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;
+  let h=c.more?'<div class="notice">Earlier messages are on your PC.</div>':"";
+  let run=[];
+  const flush=()=>{
+    if(!run.length)return;
+    const line=t=>{
+      const s=t.state=="running"?"●":t.state=="failed"?"✕":"✓";
+      const d=(t.diffs||[]).map(x=>' <span class="d">+'+x.add+'</span> <span class="r">−'+x.del+"</span>").join("");
+      return '<div class="tool"><span class="s '+t.state+'">'+s+"</span><span>"+esc(t.title)+d+"</span></div>";
+    };
+    if(run.length<=2)h+='<div class="tools">'+run.map(line).join("")+"</div>";
+    else{const live=run.some(t=>t.state=="running");h+='<details class="tools"><summary>'+(live?"● ":"")+run.length+" steps · "+esc(run[run.length-1].title)+"</summary>"+run.map(line).join("")+"</details>"}
+    run=[];
+  };
+  for(const it of c.items){
+    if(it.kind=="tool"){run.push(it);continue}
+    flush();
+    if(it.kind=="notice"){h+='<div class="notice'+(it.error?" err":"")+'">'+esc(it.text)+"</div>";continue}
+    const user=it.who=="You";
+    const body=it.kind=="artifact"?"📎 <b>"+esc(it.title)+"</b> <small>("+esc(it.text)+") open it on your PC</small>":md(it.text)+(it.files&&it.files.length?'<p><small>📎 '+it.files.map(esc).join(", ")+"</small></p>":"");
+    const to=user&&it.to?" <small>to "+esc(it.to)+"</small>":it.peer?" <small>to the team</small>":"";
+    h+='<div class="m'+(user?" user":"")+(it.live?" live":"")+'" style="--c:'+color(it.who)+'"><div class="who"><span style="color:'+color(it.who)+'">'+esc(it.who)+"</span>"+to+"</div><div class=\"body\">"+body+"</div></div>";
+  }
+  flush();
+  h+=cards(c);
+  $("msgs").innerHTML=h;
+  wireCards(c);
+  const busy=c.agents.filter(a=>a.busy).map(a=>a.name);
+  $("status").classList.toggle("hidden",!busy.length&&!c.queued);
+  $("status").innerHTML=(busy.length?'<span class="dot"></span>'+esc(busy.join(", "))+(busy.length>1?" are":" is")+" working":"")+(c.queued?" · "+c.queued+" queued":"");
+  if(lastLen===0||atBottom)box.scrollTop=box.scrollHeight;
+  lastLen=c.items.length;
+  renderChips(c);
+}
+
+function cards(c){
+  let h="";
+  c.approvals.forEach((p,n)=>{
+    h+='<div class="card" data-ap="'+n+'"><h3 style="color:'+color(p.agent)+'">'+esc(p.agent)+"</h3><div>"+esc(p.title)+"</div>";
+    if(p.questions.length){
+      p.questions.forEach((q,qi)=>{
+        const a=answers[p.key+":"+qi]||{picked:[],other:""};
+        h+='<div class="q"><b>'+esc(q.text)+'</b></div><div class="opts">'+q.options.map((o,oi)=>'<button data-q="'+qi+'" data-o="'+oi+'"'+(a.picked.includes(oi)?' class="on"':"")+">"+esc(o.label)+"</button>").join("")+"</div>"
+          +'<input data-other="'+qi+'" placeholder="Or type an answer" value="'+esc(a.other)+'">';
+      });
+      h+='<div class="row"><button class="primary" data-d="answers">Send answer</button><button data-d="deny">Skip</button></div>';
+    }else{
+      if(p.detail)h+="<pre>"+esc(p.detail)+"</pre>";
+      h+='<div class="row"><button class="primary" data-d="allow">Allow</button><button data-d="session">Allow for this chat</button><button data-d="deny">Deny</button></div>';
+    }
+    h+="</div>";
+  });
+  if(c.plan){
+    const open=c.plan.questions.filter(q=>q.answer==null);
+    for(const q of open){
+      h+='<div class="card" data-pq="'+esc(q.id)+'"><h3>Question from <span style="color:'+color(q.agent)+'">'+esc(q.agent)+"</span></h3><div>"+md(q.question)+"</div>"
+        +(q.options.length?'<div class="opts">'+q.options.map(o=>'<button data-pick="'+esc(o)+'">'+esc(o)+"</button>").join("")+"</div>":"")
+        +'<div class="row" style="flex-wrap:nowrap"><input placeholder="Type your answer"><button class="primary" data-ans>Answer</button></div>'
+        +'<div class="row"><button class="ghost" data-judge>Let the team decide</button></div></div>';
+    }
+    if(c.plan.draft){
+      h+='<div class="card"><h3>The plan is ready</h3><div class="draft body">'+md(c.plan.draft)+'</div><div class="row"><button class="primary" data-build="1">Approve and build</button><button data-build="0">Approve the plan only</button></div><div style="color:var(--muted);font-size:13px;margin-top:6px">Or reply below to change it.</div></div>';
+    }else if(c.plan.questions.length&&!open.length){
+      h+='<div class="notice">Thanks, '+esc(c.plan.writer)+" is writing the plan.</div>";
+    }
+  }
+  return h;
+}
+
+function wireCards(c){
+  document.querySelectorAll("[data-ap]").forEach(card=>{
+    const p=c.approvals[+card.dataset.ap];
+    card.querySelectorAll("[data-o]").forEach(b=>b.onclick=()=>{
+      const qi=+b.dataset.q,oi=+b.dataset.o,k=p.key+":"+qi,a=answers[k]||(answers[k]={picked:[],other:""});
+      if(p.questions[qi].multi)a.picked=a.picked.includes(oi)?a.picked.filter(x=>x!==oi):[...a.picked,oi];else a.picked=a.picked[0]===oi?[]:[oi];
+      card.querySelectorAll('[data-q="'+qi+'"]').forEach(x=>x.classList.toggle("on",a.picked.includes(+x.dataset.o)));
+    });
+    card.querySelectorAll("[data-other]").forEach(i=>i.oninput=()=>{const k=p.key+":"+i.dataset.other;(answers[k]||(answers[k]={picked:[],other:""})).other=i.value});
+    card.querySelectorAll("[data-d]").forEach(b=>b.onclick=()=>{
+      const d=b.dataset.d,body={chat:c.id,key:p.key,decision:d};
+      if(d=="answers")body.answers=p.questions.map((_,qi)=>answers[p.key+":"+qi]||{picked:[],other:""});
+      card.style.opacity=.5;post("/api/approve",body);
+    });
+  });
+  document.querySelectorAll("[data-pq]").forEach(card=>{
+    const id=card.dataset.pq,inp=card.querySelector("input");
+    const send=a=>{if(!a.trim())return;card.style.opacity=.5;post("/api/plan/answer",{chat:c.id,id,answer:a})};
+    card.querySelectorAll("[data-pick]").forEach(b=>b.onclick=()=>send(b.dataset.pick));
+    card.querySelector("[data-ans]").onclick=()=>send(inp.value);
+    inp.onkeydown=e=>{if(e.key=="Enter")send(inp.value)};
+    card.querySelector("[data-judge]").onclick=()=>send("Use your judgment and record the assumption in the plan.");
+  });
+  document.querySelectorAll("[data-build]").forEach(b=>b.onclick=()=>post("/api/plan/approve",{chat:c.id,build:b.dataset.build=="1"}));
+}
+
+function renderChips(c){
+  if(!picked||picked.chat!==c.id)picked={chat:c.id,names:c.agents.filter(a=>a.on).map(a=>a.name)};
+  $("chips").innerHTML=c.agents.map(a=>'<button class="chip'+(picked.names.includes(a.name)?" on":"")+'" style="--c:'+color(a.name)+'" data-a="'+esc(a.name)+'">'+(a.busy?"● ":"")+esc(a.name)+"</button>").join("");
+  $("chips").querySelectorAll(".chip").forEach(b=>b.onclick=()=>{
+    const n=b.dataset.a,l=picked.names;
+    picked.names=l.includes(n)?(l.length>1?l.filter(x=>x!==n):l):[...l,n];
+    renderChips(c);
+  });
+}
+
+const input=$("input");
+input.addEventListener("input",()=>{input.style.height="auto";input.style.height=Math.min(input.scrollHeight,window.innerHeight*.4)+"px"});
+$("send").onclick=async()=>{
+  const text=input.value.trim();
+  if(!text||!cur)return;
+  $("send").disabled=true;
+  try{await api("/api/send",{chat:cur,text,agents:picked?picked.names:undefined});input.value="";input.style.height="auto";$("tscroll").scrollTop=1e9;kick()}catch(e){if(e.message!="pair")toast(e.message)}
+  $("send").disabled=false;
+};
+$("stop").onclick=()=>post("/api/stop",{chat:cur});
+
+function start(){
+  if(!token){show("pair");return}
+  show(cur?"chat":"list");kick();
+}
+history.replaceState({},"");
+start();
+</script>
+</body>
+</html>

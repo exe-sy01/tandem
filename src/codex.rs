@@ -14,13 +14,16 @@ use std::sync::{Arc, Mutex};
 pub enum Tag {
     Init,
     Models,
+    Config,
     Account,
     Limits,
     Daily,
     Skills,
-    McpStatus,
     Thread(String),
     Turn(String),
+    /// A message added to a running turn: session, and the text to send again if it was too late.
+    Steer(String, Option<(Agent, String)>),
+    UserSteer { session: String, id: String, text: String },
     Quiet,
     Report(String),
 }
@@ -88,6 +91,7 @@ impl Codex {
             json!({"clientInfo":{"name":"tandem","title":"Tandem","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
         );
         me.write(&json!({"method":"initialized"}));
+        me.call(Tag::Config, "config/read", json!({}));
         me.call(Tag::Models, "model/list", json!({}));
         me.call(Tag::Account, "account/read", json!({}));
         me.refresh_usage();
@@ -114,11 +118,28 @@ impl Codex {
     pub fn open(&mut self, session: &str, resume: Option<&str>, cwd: &str, cfg: &AgentCfg, system: &str, mcp: Option<Value>) {
         let (approval, sandbox) = policy(&cfg.perm);
         let mut p = json!({"cwd":cwd,"approvalPolicy":approval,"sandbox":sandbox,"developerInstructions":system});
+        // A conversation: its coding instructions give way to a plain chat.
+        if cfg.perm == "talk" {
+            p["baseInstructions"] = json!(system);
+            p["developerInstructions"] = json!("");
+        }
         if !cfg.model.is_empty() {
             p["model"] = json!(cfg.model);
         }
+        p["config"] = json!({ "agents.max_concurrent_threads_per_session": crate::engine::MAX_SUBAGENTS, "agents.max_depth": 1 });
         if let Some(m) = mcp {
-            p["config"] = json!({ "mcp_servers.tandem": m });
+            p["config"]["mcp_servers.tandem"] = m;
+        }
+        // The servers set up for the other agents, so Codex has the same tools.
+        if crate::mcp_share::on() && cfg.perm != "talk" {
+            let has = crate::mcp_share::codex_has();
+            for (name, c) in crate::mcp_share::servers() {
+                if !has.iter().any(|h| h.eq_ignore_ascii_case(&name))
+                    && let Some(v) = crate::mcp_share::to_codex(&c)
+                {
+                    p["config"][format!("mcp_servers.{name}")] = v;
+                }
+            }
         }
         let method = match resume {
             Some(id) => {
@@ -147,6 +168,14 @@ impl Codex {
             p["effort"] = json!(cfg.effort);
         }
         self.call(Tag::Turn(session.into()), "turn/start", p);
+    }
+    /// Add a message to the running turn.
+    pub fn steer(&mut self, tag: Tag, thread: &str, turn: &str, text: &str) {
+        self.call(tag, "turn/steer", json!({"threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]}));
+    }
+    /// What the chat is called in Codex's own list.
+    pub fn name(&mut self, thread: &str, name: &str) {
+        self.call(Tag::Quiet, "thread/name/set", json!({"threadId":thread,"name":name}));
     }
     pub fn interrupt(&mut self, thread: &str, turn: &str) {
         self.call(Tag::Quiet, "turn/interrupt", json!({"threadId":thread,"turnId":turn}));
@@ -194,6 +223,7 @@ impl Drop for Codex {
 pub fn policy(perm: &str) -> (&'static str, &'static str) {
     match perm {
         "read" => ("on-request", "read-only"),
+        "team-plan" | "talk" => ("never", "read-only"),
         "ask" => ("untrusted", "workspace-write"),
         "full" => ("never", "danger-full-access"),
         _ => ("on-request", "workspace-write"),
@@ -226,10 +256,10 @@ pub fn models(r: &Value) -> Vec<ModelInfo> {
         .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
         .map(|m| ModelInfo {
             id: s(m, "model").into(),
-            name: s(m, "displayName").into(),
+            alias: s(m, "id").into(),
+            name: s(m, "displayName").replace('-', " "),
             desc: s(m, "description").into(),
             efforts: m["supportedReasoningEfforts"].as_array().into_iter().flatten().map(|e| s(e, "reasoningEffort").into()).collect(),
-            auto_ok: true,
         })
         .collect()
 }
@@ -299,7 +329,24 @@ fn item_start(i: &Value, out: &mut Vec<Ev>) {
         "webSearch" => ("Search web".into(), s(i, "query").into(), String::new()),
         "imageView" => ("View image".into(), s(i, "path").into(), String::new()),
         "imageGeneration" => ("Make image".into(), s(i, "revisedPrompt").into(), String::new()),
-        "collabAgentToolCall" => ("Subagent".into(), s(i, "prompt").into(), String::new()),
+        "subAgentActivity" => {
+            let on = match s(i, "kind") {
+                "started" => true,
+                "completed" | "interrupted" => false,
+                _ => return,
+            };
+            return out.push(Ev::Subagent(s(i, "agentThreadId").into(), on));
+        }
+        "collabAgentToolCall" => {
+            let n = match s(i, "tool") {
+                "wait" => "Wait for subagents",
+                "closeAgent" => "Close subagent",
+                "listAgents" => "Check subagents",
+                "interruptAgent" => "Stop subagent",
+                _ => "Subagent",
+            };
+            (n.into(), s(i, "prompt").into(), String::new())
+        }
         "dynamicToolCall" => (s(i, "tool").into(), String::new(), String::new()),
         "contextCompaction" => {
             out.push(Ev::Notice("Older context was summarised to make room.".into(), false));
@@ -338,7 +385,13 @@ fn item_done(i: &Value, out: &mut Vec<Ev>) {
         }
         "fileChange" => out.push(end(if ok { String::new() } else { "Not applied".into() }, if ok { diffs(&i["changes"]) } else { vec![] })),
         "mcpToolCall" => out.push(end(mcp_text(i), vec![])),
-        "webSearch" | "imageView" | "collabAgentToolCall" | "dynamicToolCall" => out.push(end(String::new(), vec![])),
+        "collabAgentToolCall" => {
+            if s(i, "tool") == "spawnAgent" {
+                out.extend(i["receiverThreadIds"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| Ev::Subagent(t.into(), true)));
+            }
+            out.push(end(String::new(), vec![]));
+        }
+        "webSearch" | "imageView" | "dynamicToolCall" => out.push(end(String::new(), vec![])),
         "imageGeneration" => out.push(end(s(i, "savedPath").into(), vec![])),
         _ => {}
     }
@@ -381,7 +434,10 @@ fn notification(m: &str, p: &Value, out: &mut Vec<Ev>) {
         }
         "warning" | "guardianWarning" => out.push(Ev::Notice(s(p, "message").into(), false)),
         "serverRequest/resolved" => out.push(Ev::ApprovalGone(p["requestId"].clone())),
-        "model/rerouted" => out.push(Ev::Notice("ChatGPT switched to a different model for this turn.".into(), false)),
+        "model/rerouted" => {
+            out.push(Ev::Served(s(p, "toModel").into()));
+            out.push(Ev::Notice(format!("{} was not available for this turn, so {} answered.", s(p, "fromModel"), s(p, "toModel")), false));
+        }
         _ => {}
     }
 }
@@ -411,7 +467,6 @@ fn request(m: &str, v: &Value, out: &mut Vec<Ev>) {
             for q in p["questions"].as_array().into_iter().flatten() {
                 a.questions.push(Question {
                     id: s(q, "id").into(),
-                    header: s(q, "header").into(),
                     text: s(q, "question").into(),
                     options: q["options"].as_array().into_iter().flatten().map(|o| (s(o, "label").into(), s(o, "description").into())).collect(),
                     multi: false,

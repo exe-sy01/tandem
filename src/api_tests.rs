@@ -1,0 +1,134 @@
+use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+
+// Exercise both wire formats over HTTP, including the next request after a real Tandem tool result.
+fn exchange(agent: Agent) {
+    let anthropic = agent == Agent::Anthropic;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let endpoint = Box::leak(Box::new(Provider { agent, name: "Fixture", base: Box::leak(base.into_boxed_str()), env: "TANDEM_FIXTURE" }));
+    let worker = std::thread::spawn(move || {
+        for step in 0..2 {
+            let (mut socket, _) = server.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut start = String::new();
+            reader.read_line(&mut start).unwrap();
+            assert!(start.contains(if anthropic { "POST /messages " } else { "POST /chat/completions " }));
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                headers.push_str(&line.to_lowercase());
+            }
+            if anthropic {
+                assert!(headers.contains("x-api-key: fixture-token") && headers.contains("anthropic-version:"));
+            } else {
+                assert!(headers.contains("authorization: bearer fixture-token"));
+            }
+            let size = headers.lines().find_map(|h| h.strip_prefix("content-length: ")).unwrap().trim().parse().unwrap();
+            let mut data = vec![0; size];
+            reader.read_exact(&mut data).unwrap();
+            let body: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(body["model"], "fixture-model");
+            let msg = body["messages"].as_array().unwrap().last().unwrap();
+            let response = match (anthropic, step) {
+                (true, 0) => {
+                    assert_eq!(msg["content"],"hello");
+                    assert_eq!(body["system"],"system");
+                    assert_eq!(body["tools"][0]["name"], "workspace_status");
+                    json!({"content":[{"type":"tool_use","name":"workspace_status","id":"call-1","input":{}}]})
+                }
+                (false, 0) => {
+                    assert_eq!(msg["content"],"hello");
+                    assert_eq!(body["messages"][0]["role"],"system");
+                    assert_eq!(body["tools"][0]["function"]["name"],"workspace_status");
+                    json!({"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"workspace_status","arguments":"{}"}}]}}]})
+                }
+                (true, _) => {
+                    assert_eq!(msg["content"][0]["tool_use_id"],"call-1");
+                    assert!(msg["content"][0]["content"].as_str().unwrap().contains("ready"));
+                    json!({"content":[{"type":"text","text":"fixture response"}]})
+                }
+                (false, _) => {
+                    assert_eq!(msg["tool_call_id"],"call-1");
+                    assert!(msg["content"].as_str().unwrap().contains("ready"));
+                    json!({"choices":[{"message":{"role":"assistant","content":"fixture response"}}]})
+                }
+            }.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let tool = crate::hub::tools("w").into_iter().find(|t| t["name"] == "workspace_status").unwrap();
+    let turn = Turn {
+        provider: endpoint,
+        model: "fixture-model".into(),
+        system: "system".into(),
+        history: vec![],
+        prompt: "hello".into(),
+        images: vec![],
+        tools: vec![tool],
+        session: "test".into(),
+        run: 7,
+        tx,
+    };
+    let task = runtime().spawn(async move { turn.run_http("fixture-token").await });
+    loop {
+        match rx.recv_timeout(Duration::from_secs(12)).unwrap() {
+            Msg::ApiTool { run, request } => {
+                assert_eq!(run, 7);
+                assert_eq!(request.agent, agent);
+                assert_eq!(request.tool, "workspace_status");
+                request.reply.send(json!({"state":"ready"})).unwrap();
+            }
+            Msg::Agent { ev: Ev::TextDone { text, .. }, .. } => {
+                assert_eq!(text, "fixture response");
+                break;
+            }
+            _ => {}
+        }
+    }
+    runtime().block_on(task).unwrap().unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn direct_chat_completions_calls_workspace_tool() {
+    exchange(Agent::OpenAI);
+}
+#[test]
+fn direct_anthropic_messages_calls_workspace_tool() {
+    exchange(Agent::Anthropic);
+}
+
+#[cfg(windows)]
+#[test]
+fn vault_round_trip_uses_a_separate_credential() {
+    let id = format!("Test/{}", uuid::Uuid::new_v4());
+    vault::write(&id, "synthetic-test-value").unwrap();
+    let value = vault::read(&id);
+    vault::remove(&id).unwrap();
+    assert_eq!(value.as_deref(), Some("synthetic-test-value"));
+    assert!(vault::read(&id).is_none());
+}
+
+#[test]
+fn routes_are_distinct_and_new_targets_round_trip() {
+    for provider in PROVIDERS {
+        assert!(provider.base.starts_with("https://"));
+        assert_eq!(Agent::named(provider.name), Some(provider.agent));
+        assert_eq!(provider.agent.author().agent(), Some(provider.agent));
+        let t = provider.agent.target();
+        assert_eq!(serde_json::from_str::<Target>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    }
+}

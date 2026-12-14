@@ -4,10 +4,15 @@
 //! running app over a loopback socket, authenticated by a token made fresh on each launch.
 use crate::model::*;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Talking to the partner needs no approval: whoever acts on it does so with their own permissions.
+pub const PEER_TOOLS: [&str; 18] = ["partner_status", "ask_partner", "tell_partner", "read_conversation", "workspace_status", "conversation_read", "review_verdict", "delegate_task", "task_status", "wait_task", "complete_task", "plan_ask", "artifact_create", "artifact_list", "artifact_read", "skills_find", "skill_read", "check_results"];
 
 pub struct HubReq {
     pub session: String,
@@ -19,62 +24,95 @@ pub struct HubReq {
 
 pub struct Hub {
     pub port: u16,
-    pub token: String,
+    grants: Grants,
 }
+
+struct Grant {
+    token: String,
+    tools: String,
+}
+
+type Grants = Arc<Mutex<HashMap<(String, Agent), Grant>>>;
 
 impl Hub {
     pub fn start(tx: Sender<Msg>) -> std::io::Result<Self> {
         let l = TcpListener::bind(("127.0.0.1", 0))?;
         let port = l.local_addr()?.port();
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let t2 = token.clone();
+        let grants: Grants = Default::default();
+        let live_grants = grants.clone();
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
-                let (tx, token) = (tx.clone(), t2.clone());
-                std::thread::spawn(move || serve(c, tx, &token));
+                let (tx, grants) = (tx.clone(), live_grants.clone());
+                std::thread::spawn(move || serve(c, tx, &grants));
             }
         });
-        Ok(Self { port, token })
+        Ok(Self { port, grants })
     }
 
     /// Server entry for one agent in one session.
     pub fn entry(&self, session: &str, agent: Agent, peer: bool, browser: bool) -> Value {
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        #[cfg(test)]
+        let exe = std::env::var("TANDEM_TEST_BRIDGE").unwrap_or(exe);
+        let enabled = format!("w{}{}", if peer {"p"} else {""}, if browser {"b"} else {""});
+        let token = {
+            let mut grants = self.grants.lock().unwrap();
+            let grant = grants.entry((session.to_owned(), agent)).or_insert_with(|| Grant { token: String::new(), tools: String::new() });
+            if grant.tools != enabled {
+                grant.token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+                grant.tools = enabled.clone();
+            }
+            grant.token.clone()
+        };
         json!({
             "command": exe, "args": ["--mcp-bridge"],
             "env": {
-                "TANDEM_PORT": self.port.to_string(), "TANDEM_TOKEN": self.token, "TANDEM_SESSION": session,
-                "TANDEM_AGENT": agent.name(), "TANDEM_TOOLS": format!("{}{}", if peer {"p"} else {""}, if browser {"b"} else {""}),
+                "TANDEM_PORT": self.port.to_string(), "TANDEM_TOKEN": token, "TANDEM_SESSION": session,
+                "TANDEM_AGENT": agent.name(), "TANDEM_TOOLS": enabled,
             }
         })
     }
 }
 
-fn serve(mut c: TcpStream, tx: Sender<Msg>, token: &str) {
+fn serve(mut c: TcpStream, tx: Sender<Msg>, grants: &Grants) {
     let mut line = String::new();
     {
         let Ok(r) = c.try_clone() else { return };
-        let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
         if BufReader::new(r.take(2_000_000)).read_line(&mut line).is_err() {
             return;
         }
     }
     let Ok(v) = serde_json::from_str::<Value>(&line) else { return };
-    if v["token"].as_str() != Some(token) {
-        return;
+    let Some(agent) = v["agent"].as_str().and_then(Agent::named) else { return };
+    let session = v["session"].as_str().unwrap_or("").to_owned();
+    let tool = v["tool"].as_str().unwrap_or("");
+    let key = (session, agent);
+    {
+        let grants = grants.lock().unwrap();
+        let Some(grant) = grants.get(&key).filter(|grant| v["token"].as_str() == Some(&grant.token)) else { return };
+        if !tools(&grant.tools).iter().any(|spec| spec["name"] == tool) {
+            let _ = writeln!(c, "{}", json!({"error":"That tool is disabled for this chat.","code":"tool_disabled"}));
+            return;
+        }
     }
     let (rtx, rrx): (Sender<Value>, Receiver<Value>) = channel();
+    let wait = reply_timeout(tool);
     let req = HubReq {
-        session: v["session"].as_str().unwrap_or("").into(),
-        agent: if v["agent"] == "Claude" { Agent::Claude } else { Agent::Codex },
-        tool: v["tool"].as_str().unwrap_or("").into(),
+        session: key.0,
+        agent,
+        tool: tool.into(),
         args: v["args"].clone(),
         reply: rtx,
     };
     if tx.send(Msg::Hub(req)).is_err() {
         return;
     }
-    let out = rrx.recv().unwrap_or_else(|_| json!({"error":"Cancelled"}));
+    let out = match rrx.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => json!({"error":"Tandem did not finish this tool call before its deadline.","code":"deadline_exceeded"}),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => json!({"error":"The tool call was cancelled.","code":"cancelled"}),
+    };
     let _ = writeln!(c, "{out}");
 }
 
@@ -83,17 +121,45 @@ pub fn tools(which: &str) -> Vec<Value> {
         json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":req},
                "annotations":{"readOnlyHint":ro,"destructiveHint":false}})
     };
+    let to = json!({"type":"string","description":"Who: the teammate's name, as in partner_status. Needed when there is more than one."});
     let mut v = vec![];
     if which.contains('p') {
-        v.push(t("ask_partner", "Ask the other AI agent in this workspace and wait for its reply. Use it for a second opinion, a review, or to hand over a piece of work. Your partner sees the conversation so far.", json!({"message":{"type":"string"}}), &["message"], false));
-        v.push(t("tell_partner", "Leave a note for the other AI agent. It is delivered with their next turn and does not wait for a reply.", json!({"message":{"type":"string"}}), &["message"], false));
-        v.push(t("read_conversation", "Read recent messages in this shared session, from the user and both agents.", json!({"limit":{"type":"integer"}}), &[], true));
+        v.push(t("ask_partner", "Ask another AI agent something and wait for their reply. It reaches them even if they are in the middle of a task. Use it when you need the answer to continue: a second opinion, a decision, a review, or a piece of work they are better suited to. They can see the conversation so far.", json!({"to":to,"message":{"type":"string"}}), &["message"], false));
+        v.push(t("tell_partner", "Send another AI agent a message without waiting. They read it straight away: it wakes them if idle and reaches them mid-task if busy. Anything they send back arrives as a message to you. Use it to hand over work, share findings, warn about files you are editing, or answer them. Set needs_action to false for information they only need to see on their next turn.", json!({"to":to,"message":{"type":"string"},"needs_action":{"type":"boolean","default":true}}), &["message"], false));
+        v.push(t("partner_status", "See what the other AI agents are doing right now: idle or working, the current step, their plan, the files they changed, and their model and permissions. Instant, and disturbs nobody.", json!({}), &[], true));
+        v.push(t("read_conversation", "Read recent messages in this shared session, from the user and every agent.", json!({"limit":{"type":"integer"}}), &[], true));
+        let id = || json!({"type":"string","description":"The task ID returned by delegate_task."});
+        v.push(t("delegate_task", "Assign a concrete task to a teammate and return its durable ID immediately. Include the goal, scope, and expected result. Use task_status or wait_task to check it.", json!({"to":to,"title":{"type":"string"},"message":{"type":"string"}}), &["title","message"], false));
+        v.push(t("task_status", "Return the current state and any result for a delegated task.", json!({"id":id()}), &["id"], true));
+        v.push(t("wait_task", "Wait up to 30 seconds for a delegated task, then return its latest state. The task can keep running after the wait ends.", json!({"id":id(),"timeout_ms":{"type":"integer","minimum":0,"maximum":30000}}), &["id"], true));
+        v.push(t("complete_task", "Record the result of the delegated task assigned to your current turn. Include findings, file paths, and checks where applicable.", json!({"id":id(),"result":{"type":"string"}}), &["id","result"], false));
+    }
+    if which.contains('w') {
+        v.push(t("workspace_status", "Read structured state for this Tandem chat, including agent availability and worktrees, work in flight, pending user decisions, recent changes, and review artifacts.", json!({}), &[], true));
+        v.push(t("conversation_read", "Read finalized messages and notices from this chat. Omit after for the latest page, set after to an empty string to read from the beginning, and pass the returned cursor to read new entries.", json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}}), &[], true));
+        v.push(t("review_verdict", "Record your verdict for the exact active Build & Review artifact. Use the artifact ID from your review instructions and include your findings. Only the current reviewer can submit a verdict.", json!({"artifact_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","request_changes","blocked"]},"summary":{"type":"string"}}), &["artifact_id","verdict","summary"], false));
+        v.push(t("plan_ask", "Ask the user a question during Plan together. To branch from an answered question set parent_id to its ID. Continue planning after submitting; Tandem routes the user's answer back to you.", json!({"question":{"type":"string"},"parent_id":{"type":"string"},"options":{"type":"array","items":{"type":"string"},"maxItems":5}}), &["question"], false));
+        v.push(t("artifact_create", "Publish an artifact into the conversation, where everyone sees it right away. Markdown for reports and plans. For a diagram (architecture, flow, plan steps, data model) use kind mermaid with a Mermaid flowchart (flowchart TD or LR; shapes [box] (round) {decision} [(store)] ((circle)); links --> -.-> with |labels|; subgraph ... end), and Tandem draws it in its own style. For illustrations, mockups or charts use kind svg; it is shown as a picture. Use UTF-8 text for text formats or base64 for PNG/JPEG.", json!({"title":{"type":"string"},"kind":{"type":"string","enum":["markdown","mermaid","diagram","text","json","html","svg","png","jpeg"],"default":"markdown"},"content":{"type":"string"}}), &["title","content"], false));
+        v.push(t("artifact_list", "List published artifacts in this Tandem chat.", json!({}), &[], true));
+        v.push(t("artifact_read", "Read a published artifact. Use next_offset to continue reading long text files.", json!({"id":{"type":"string"},"offset":{"type":"integer","minimum":0}}), &["id"], true));
+        v.push(t("skills_find", "Find installed skills relevant to a task, yours and your teammates'. Any of them can be used by anyone: read one with skill_read and follow it.", json!({"query":{"type":"string"},"include_teammates":{"type":"boolean","default":true}}), &["query"], true));
+        v.push(t("skill_read", "Read a skill's instructions, from any agent's skills, to follow them yourself. Name it as skills_find gave it. Files beside it can be read with offset paths given in the result.", json!({"name":{"type":"string"},"file":{"type":"string","description":"Another file in the skill's folder, relative to it"}}), &["name"], true));
+        v.push(t("check_results", "Read the results of user-configured verification commands executed against immutable review revisions.", json!({"artifact_id":{"type":"string"}}), &[], true));
+    }
+    // Claude would otherwise have to look these up before it can use them.
+    for x in &mut v {
+        x["_meta"] = json!({"anthropic/alwaysLoad": true});
     }
     if which.contains('b') {
+        let tab = || json!({"type":"string","description":"Tab ID from the browser snapshot. Omit to use the active tab."});
+        let reference = || json!({"type":"string","description":"Stable element reference from browser_read. Prefer this over a legacy element number."});
         v.push(t("browser_open", "Open a URL in the built-in browser the user is watching, and return the page text.", json!({"url":{"type":"string"}}), &["url"], false));
-        v.push(t("browser_read", "Read the current page: title, URL, visible text, and numbered interactive elements.", json!({}), &[], true));
-        v.push(t("browser_click", "Click an element by its number from browser_read.", json!({"element":{"type":"integer"}}), &["element"], false));
-        v.push(t("browser_type", "Type into an element by its number from browser_read.", json!({"element":{"type":"integer"},"text":{"type":"string"},"submit":{"type":"boolean"}}), &["element","text"], false));
+        v.push(t("browser_read", "Read the tab's URL, visible text and interactive elements with stable references. Re-read if an action returns stale_element or tab_changed.", json!({"tab_id":tab()}), &[], true));
+        v.push(t("browser_click", "Click a referenced element and return a compact update. Provide element_ref or a legacy element number.", json!({"tab_id":tab(),"element_ref":reference(),"element":{"type":"integer","minimum":0}}), &[], false));
+        v.push(t("browser_type", "Type into a referenced element and return a compact update. Provide element_ref or a legacy element number.", json!({"tab_id":tab(),"element_ref":reference(),"element":{"type":"integer","minimum":0},"text":{"type":"string"},"submit":{"type":"boolean"}}), &["text"], false));
+        v.push(t("browser_wait", "Wait 100 to 10000 ms for a visible element by role or label and return its reference. Match labels exactly by default, or set exact to false for a substring match.", json!({"tab_id":tab(),"role":{"type":"string"},"label":{"type":"string"},"exact":{"type":"boolean","default":true},"timeout_ms":{"type":"integer","minimum":100,"maximum":10000}}), &[], true));
+        v.push(t("browser_tabs", "List open browser tabs and identify the current tab.", json!({}), &[], true));
+        v.push(t("browser_select_tab", "Select an open browser tab by its ID and return the tab's snapshot.", json!({"tab_id":tab()}), &["tab_id"], false));
         v.push(t("browser_scroll", "Scroll the page by pixels. Positive is down.", json!({"dy":{"type":"integer"}}), &["dy"], false));
         v.push(t("browser_back", "Go back one page.", json!({}), &[], false));
         v.push(t("browser_screenshot", "Take a picture of the current page.", json!({}), &[], true));
@@ -139,16 +205,8 @@ pub fn bridge_main() {
                     } else {
                         json!({"error":"Unknown tool"})
                     };
-                    let mut content = vec![];
-                    if let Some(i) = r["image"].as_str() {
-                        content.push(json!({"type":"image","data":i,"mimeType":"image/jpeg"}));
-                    }
-                    let err = r["error"].as_str();
-                    if let Some(t) = err.or(r["text"].as_str()) {
-                        content.push(json!({"type":"text","text":t}));
-                    }
                     let mut o = out.lock().unwrap();
-                    let _ = writeln!(o, "{}", json!({"jsonrpc":"2.0","id":id,"result":{"content":content,"isError":err.is_some()}}));
+                    let _ = writeln!(o, "{}", json!({"jsonrpc":"2.0","id":id,"result":tool_result(r)}));
                     let _ = o.flush();
                 });
             }
@@ -157,15 +215,50 @@ pub fn bridge_main() {
     }
 }
 
+fn tool_result(r: Value) -> Value {
+    let mut content = Vec::new();
+    if let Some(i) = r["image"].as_str() {
+        content.push(json!({"type":"image","data":i,"mimeType":r["mime"].as_str().unwrap_or("image/jpeg")}));
+    }
+    let err = r["error"].as_str();
+    if let Some(text) = err.or(r["text"].as_str()) {
+        content.push(json!({"type":"text","text":text}));
+    } else if let Some(data) = r["structured"].as_object() {
+        content.push(json!({"type":"text","text":Value::Object(data.clone()).to_string()}));
+    }
+    let mut result = json!({"content":content,"isError":err.is_some()});
+    if r["structured"].is_object() {
+        result["structuredContent"] = r["structured"].clone();
+    } else if let (Some(error), Some(code)) = (err, r["code"].as_str()) {
+        result["structuredContent"] = json!({"error":error,"code":code});
+    }
+    result
+}
+
+pub(crate) fn reply_timeout(tool: &str) -> Duration {
+    Duration::from_secs(match tool {
+        "ask_partner" => 3600,
+        "wait_task" => 40,
+        _ if tool.starts_with("browser_") => 75,
+        _ => 15,
+    })
+}
+
 fn forward(port: u16, v: Value) -> Value {
     let go = || -> std::io::Result<Value> {
-        let mut c = TcpStream::connect(("127.0.0.1", port))?;
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut c = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+        c.set_read_timeout(Some(reply_timeout(v["tool"].as_str().unwrap_or("")) + Duration::from_secs(2)))?;
+        c.set_write_timeout(Some(Duration::from_secs(5)))?;
         writeln!(c, "{v}")?;
         let mut l = String::new();
         BufReader::new(c).read_line(&mut l)?;
         Ok(serde_json::from_str(&l).unwrap_or_else(|_| json!({"error":"Tandem closed the connection"})))
     };
-    go().unwrap_or_else(|_| json!({"error":"Tandem is not running"}))
+    go().unwrap_or_else(|error| match error.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => json!({"error":"Tandem did not respond before the tool deadline.","code":"deadline_exceeded"}),
+        _ => json!({"error":"Could not connect to Tandem.","code":"bridge_unavailable"}),
+    })
 }
 
 #[cfg(test)]
@@ -175,8 +268,14 @@ mod tests {
     fn token_is_required_and_calls_round_trip() {
         let (tx, rx) = channel();
         let h = Hub::start(tx).unwrap();
+        let entry = h.entry("s", Agent::Codex, true, false);
+        let token = &entry["env"]["TANDEM_TOKEN"];
         let bad = forward(h.port, json!({"token":"nope","session":"s","agent":"Claude","tool":"tell_partner","args":{}}));
         assert!(bad["error"].is_string());
+        let wrong_chat = forward(h.port, json!({"token":token,"session":"elsewhere","agent":"ChatGPT","tool":"workspace_status","args":{}}));
+        assert!(wrong_chat["error"].is_string());
+        let disabled = forward(h.port, json!({"token":token,"session":"s","agent":"ChatGPT","tool":"browser_read","args":{}}));
+        assert_eq!(disabled["code"], "tool_disabled");
         assert!(rx.try_recv().is_err());
         std::thread::spawn(move || {
             if let Ok(Msg::Hub(r)) = rx.recv() {
@@ -184,7 +283,7 @@ mod tests {
                 r.reply.send(json!({"text": r.args["message"]})).unwrap();
             }
         });
-        let ok = forward(h.port, json!({"token":h.token,"session":"s","agent":"ChatGPT","tool":"tell_partner","args":{"message":"hi"}}));
+        let ok = forward(h.port, json!({"token":token,"session":"s","agent":"ChatGPT","tool":"tell_partner","args":{"message":"hi"}}));
         assert_eq!(ok["text"], "hi");
     }
     #[test]
