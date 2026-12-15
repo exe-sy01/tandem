@@ -749,10 +749,9 @@ impl BrowserUi {
         {
             let mut v = b.view.lock().unwrap();
             if v.frame_no != self.frame_no
-                && let Some((w, h, px)) = v.frame.take()
+                && let Some(img) = v.frame.take()
             {
                 self.frame_no = v.frame_no;
-                let img = ColorImage::from_rgba_unmultiplied([w, h], &px);
                 match &mut self.tex {
                     Some(x) => x.set(img, TextureOptions::LINEAR),
                     None => self.tex = Some(ui.ctx().load_texture("browser", img, TextureOptions::LINEAR)),

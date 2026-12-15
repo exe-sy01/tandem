@@ -393,8 +393,14 @@ fn item_done(i: &Value, out: &mut Vec<Ev>) {
         "fileChange" => out.push(end(if ok { String::new() } else { "Not applied".into() }, if ok { diffs(&i["changes"]) } else { vec![] })),
         "mcpToolCall" => out.push(end(mcp_text(i), vec![])),
         "collabAgentToolCall" => {
-            if s(i, "tool") == "spawnAgent" {
-                out.extend(i["receiverThreadIds"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| Ev::Subagent(t.into(), true)));
+            if ok && matches!(s(i, "tool"), "spawnAgent" | "closeAgent" | "interruptAgent") {
+                let running = s(i, "tool") == "spawnAgent";
+                for id in i["receiverThreadIds"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
+                    out.push(Ev::Subagent(id.into(),running));
+                    if running && let Some(prompt) = i["prompt"].as_str() {
+                        out.push(Ev::HelperLabel(id.into(),util::one_line(prompt,90)));
+                    }
+                }
             }
             out.push(end(String::new(), vec![]));
         }
@@ -517,6 +523,17 @@ pub fn mcp_rows(exe: &Path) -> Vec<McpRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subagent_events_ignore_failed_spawns_and_handle_close() {
+        let mut events = vec![];
+        for (tool, status) in [("spawnAgent","failed"), ("spawnAgent","completed"), ("closeAgent","completed")] {
+            item_done(&json!({"type":"collabAgentToolCall","tool":tool,"status":status,"receiverThreadIds":["child"]}), &mut events);
+        }
+        let states: Vec<_> = events.iter().filter_map(|ev| match ev {
+            Ev::Subagent(_, on) => Some(*on), _ => None,
+        }).collect();
+        assert_eq!(states, [true, false]);
+    }
     #[test]
     fn policies() {
         assert_eq!(policy("full"), ("never", "danger-full-access"));

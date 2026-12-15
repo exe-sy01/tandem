@@ -193,7 +193,22 @@ impl Chat {
         }
         if self.office.open {
             self.jump = false;
-            self.office.show(ui, t, &e.sessions[si], &e.set.chrome_path);
+            self.office.show(ui, t, &mut e.sessions[si], &e.set.chrome_path, &self.team);
+            if let Some(action) = self.office.take_action() {
+                use super::office::Action;
+                let s = &mut e.sessions[si];
+                match action {
+                    Action::Talk(agent) => {
+                        s.cfg.target = agent.target();
+                        s.cfg.flow = Flow::Chat;
+                        self.focus = true;
+                        e.mark(id);
+                    }
+                    Action::Send(target, mode, text) => {
+                        e.send_in_mode(id, Outgoing { target, text, files: vec![] }, Some(mode));
+                    }
+                }
+            }
             return;
         }
         if !self.find.open { self.office.invitation(ui, t, &e.sessions[si], &mut e.set); }
@@ -1040,6 +1055,10 @@ impl Chat {
                     } else {
                         format!("{} agents working  ·  {}", busy.len(), join_names(&busy, "and"))
                     };
+                    let helpers: usize = busy.iter().map(|a| s.run[a.i()].subs.len()).sum();
+                    if helpers > 0 {
+                        ui.label(txt(format!("{} {helpers}", ic::ROBOT), t, -1.0, t.accent)).on_hover_text("Subagents working");
+                    }
                     ui.add(Label::new(txt(label, t, -1.0, t.text)).truncate());
                 });
             });
@@ -1049,7 +1068,7 @@ impl Chat {
             for a in &busy {
                 let l = &s.todos[a.i()];
                 let subs = s.run[a.i()].subs.len();
-                ui.label(strong(format!("{}  ·  {}{}", a.name(), detail(*a), if subs > 0 { format!(" · {subs} helpers") } else { String::new() }), t, -1.0));
+                ui.label(strong(format!("{}  ·  {}{}", a.name(), detail(*a), if subs > 0 { format!(" · {subs}/{} subagents", crate::engine::MAX_SUBAGENTS) } else { String::new() }), t, -1.0));
                 for (x, st) in l {
                     let g = match st.as_str() {
                         "completed" => ic::CHECK_CIRCLE,

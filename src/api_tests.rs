@@ -111,6 +111,78 @@ fn direct_anthropic_messages_calls_workspace_tool() {
     exchange(Agent::Anthropic);
 }
 
+#[test]
+fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
+    for agent in [Agent::OpenAI, Agent::Anthropic] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let provider = Box::leak(Box::new(Provider { agent, name: "fixture", base: Box::leak(base.into_boxed_str()), env: "TEST" }));
+        let (tx, rx) = mpsc::channel();
+        let turn = Turn {
+            provider, model: "fixture".into(), system: "parent only".into(), history: vec![],
+            prompt: "parent only".into(), images: vec![], tools: vec![analysis_tool()], session: "s".into(), run: 7, tx,
+        };
+        assert_eq!(analysis_tool()["inputSchema"]["properties"]["briefs"]["maxItems"], 10);
+        let worker = std::thread::spawn(move || {
+            // Return nothing until all ten requests arrive. Sequential calls cannot pass.
+            let mut pending = vec![];
+            for _ in 0..10 {
+                let (socket, _) = server.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() { break; }
+                    if let Some(len) = line.to_lowercase().strip_prefix("content-length: ") {
+                        size = len.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(body.get("tools").is_none() && !body.to_string().contains("parent only"));
+                let brief = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+                let mut response = if agent == Agent::Anthropic {
+                    json!({"content":[{"type":"text","text":brief}]})
+                } else {
+                    json!({"choices":[{"message":{"role":"assistant","content":brief}}]})
+                };
+                response["usage"] = json!({"input_tokens":12,"output_tokens":3});
+                pending.push((socket, response.to_string()));
+            }
+            for (mut socket, response) in pending.into_iter().rev() {
+                write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",response.len()).unwrap();
+            }
+        });
+        runtime().block_on(async {
+            let client = client().unwrap();
+            let mut left = crate::engine::MAX_SUBAGENTS;
+            let invalid = json!({"briefs":vec!["too many";11]});
+            assert!(turn.analyze(&client,"fixture",&invalid,&mut left).await["error"].is_string());
+            let args = json!({"briefs":(0..10).map(|i| format!("part {i}")).collect::<Vec<_>>()});
+            let results = tokio::time::timeout(Duration::from_secs(10), turn.analyze(&client,"fixture",&args,&mut left)).await.unwrap();
+            for i in 0..10 { assert_eq!(results["results"][i]["result"], args["briefs"][i]); }
+            assert_eq!(left, 0);
+            assert!(turn.analyze(&client,"fixture",&json!({"briefs":["extra"]}),&mut left).await["error"].is_string());
+        });
+        worker.join().unwrap();
+        let (mut active, mut peak, mut usage) = (0, 0, 0);
+        for msg in rx.try_iter() {
+            match msg {
+                Msg::Agent {ev: Ev::Subagent(_, on), ..} => {
+                    active += if on {1} else {-1};
+                    peak = peak.max(active);
+                }
+                Msg::Agent {ev: Ev::Spent {input:12, output:3, ..}, ..} => usage += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((active, peak, usage), (0, 10, 10));
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn vault_round_trip_uses_a_separate_credential() {

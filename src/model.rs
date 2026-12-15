@@ -578,6 +578,8 @@ pub enum Ev {
     /// The model actually answering.
     /// A subagent started (true) or ended.
     Subagent(String, bool),
+    /// Optional short label for a live helper. Never forwarded to the conversation.
+    HelperLabel(String, String),
     /// A message sent mid-turn has been read.
     Read(String),
     /// It could not be taken by that turn.

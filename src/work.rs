@@ -132,6 +132,7 @@ impl PeerTask {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkState {
+    pub office: OfficeData,
     pub queue: VecDeque<Prompt>,
     pub active: Vec<Prompt>,
     pub interrupted: Vec<Prompt>,
@@ -162,5 +163,52 @@ impl WorkState {
             .chain(self.queue.iter().map(|p| p.status("queued"))).collect::<Vec<_>>();
         let tasks = self.tasks.iter().rev().take(50).map(|t| t.status(false)).collect::<Vec<_>>();
         json!({ "prompts": prompts, "tasks": tasks })
+    }
+}
+
+/// Local, per-conversation state. Excluded from provider-facing work.status().
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfficeData {
+    pub coins: u32,
+    pub avatar: u8,
+    pub looks: Vec<u8>,
+    pub rooms: u8,
+    pub items: Vec<Furnishing>,
+    pub cards: Vec<String>,
+}
+
+impl Default for OfficeData {
+    fn default() -> Self {
+        Self { coins: 100, avatar: 0, looks: vec![], rooms: 0, items: vec![], cards: vec![] }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Furnishing {
+    pub kind: u8,
+    pub room: u8,
+    pub x: u8,
+    pub y: u8,
+    pub rotation: u8,
+}
+
+impl OfficeData {
+    pub fn place(&mut self, item: Furnishing, moving: Option<usize>) -> Result<(), &'static str> {
+        if item.room > self.rooms.saturating_add(1) || !(1..15).contains(&item.x) || !(2..11).contains(&item.y) {
+            return Err("Choose a free tile inside a room.");
+        }
+        if self.items.iter().enumerate().any(|(i, p)| Some(i) != moving && (p.room,p.x,p.y) == (item.room,item.x,item.y)) {
+            return Err("That tile is occupied.");
+        }
+        if let Some(i) = moving {
+            let old = self.items.get_mut(i).ok_or("Choose an item to move.")?;
+            *old = Furnishing { kind:old.kind, ..item };
+        } else {
+            if self.items.len() >= 48 { return Err("The office holds 48 decorations."); }
+            self.coins = self.coins.checked_sub(10).ok_or("Earn 10 coins to place an item.")?;
+            self.items.push(item);
+        }
+        Ok(())
     }
 }

@@ -29,7 +29,24 @@ await esbuild.build({
       // Use the renderer's own pathfinder, seats and camera for project handoffs.
       const entry = "select: (sel, opts) =>";
       if (!src.includes(entry)) throw Error("Habblaud world interface changed");
-      return {loader:"ts",contents:src.replace(entry,"sim, camera, markMoved, "+entry)};
+      const click = "click: (hit, at) => (visitMode ? visitClick(hit, at) : setSelection(hit))";
+      const draw = "renderer.pruneHeads();";
+      // Headless Chromium has no guaranteed 60 Hz display. Subtracting a
+      // full refresh interval overshoots the budget on fast displays.
+      const timer = "1000 / cap - 1000 / 60";
+      if (!src.includes(timer)) throw Error("Office pacing changed");
+      const pacing = "const cap = frameCapFor({";
+      if (!src.includes(pacing)) throw Error("Frame loop changed");
+      const before = "renderer.frame(now, dt, options,";
+      if(!src.includes(before)) throw Error("Office frame hook changed");
+      if (!src.includes(click) || !src.includes(draw)) throw Error("Office input or draw hook changed");
+      return {loader:"ts",contents:src.replace(entry,"sim, camera, markMoved, followVisitor, pick, "+entry)
+        .replace(pacing,"const cap = window.officeCap?.(frameCap, cameraMoved || camera.animating) ?? frameCapFor({")
+        .replace(timer,"1000 / cap - 2")
+        .replace("lastInputAt = performance.now();\n    wake();","lastInputAt = performance.now();")
+        .replace(before,"window.officeBefore?.(); "+before)
+        .replace(click,"click: (hit, at) => window.officeClick(hit, at)")
+        .replace(draw,"window.officeDraw?.(view, viewDpr); "+draw)};
     });
     // Procedural decorations only. Never fetch optional images or a manifest.
     build.onLoad({filter:/world[\\/]assets\.ts$/},()=>({contents:"export async function loadWorldAssets(){return null}"}));

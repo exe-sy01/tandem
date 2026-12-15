@@ -21,6 +21,20 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 
 </details>
 
+## Parallel project work
+
+In project chats, Tandem asks each lead agent to split substantial independent work among
+up to 10 subagents, keep file ownership separate and verify the combined result.
+Claude Code, Codex and Grok receive a concurrency limit of 10 and a nesting depth of one.
+Other coding clients control their own native support and limits. The chat status shows
+reported active helpers. Hover for the count per lead.
+
+Tool-enabled direct API models can use `parallel_analysis` for up to 10 additional requests
+per lead turn. Each helper uses the selected model and receives only its own brief, without
+tools or chat history. These requests count toward provider usage and rate limits.
+Stopping the parent cancels pending local requests. Providers may still charge for work
+already submitted. Plain conversations and text-only API connections skip this tool.
+
 ## APIs and developer services
 
 Search **Settings → Add-ons → APIs & services** with a short keyword such as `weather` or `PostgreSQL`.
@@ -55,13 +69,27 @@ If Whisper is missing, the first click downloads the [multilingual Base model](h
 
 Inspired by [VoiceMode](https://github.com/mbailey/voicemode), Tandem runs [whisper.cpp](https://github.com/ggml-org/whisper.cpp) directly. Audio stays in memory on your PC. Dictation works offline after setup and requires no MCP server or API key.
 
-### Watch agents work
+### Play in the team office
 
 Choose **Watch live** when a chat starts working, or click the **eye** in the chat toolbar. The agents in that conversation share a [Habblaud](https://github.com/marmottajr/habblaud) office. When an agent sends a message or hands off a task, its character can walk over to a teammate. Idle characters explore the building and socialise. These activities are visual only and use no model calls.
 
 Click a name to follow an agent and inspect its activity. **Team** keeps the group in view and **Overview** shows the building. The composer, approvals and stop button stay available. **Back to chat** closes the watcher without interrupting work. You can disable the invitation in **Settings → Appearance → Team office**.
 
+| Control | What it does |
+| --- | --- |
+| **Walk** | Enter at reception. Click the floor or use WASD, hold Shift to run and press E near an agent to address the composer to them. Click the map to return keyboard focus after typing. Use **Find me** to follow your avatar again. |
+| **Desk or agent** | Inspect recent replies and tool output below the map. Click a helper’s name to follow it. Messages go to its lead. |
+| **Whiteboard** | Click a wall board or the toolbar button. Pin up to 32 local notes per chat. **Use** copies one into the task field. **Send task** submits it to the selected agent. |
+| **Meeting** | In **Overview**, drag characters into Planning. You can also drag name chips onto Meeting, select attendees or call everyone in the chat. **Start plan** submits the topic to at least two agents using Shared Plan. **Dismiss** returns them to their desks while work continues. |
+| **Design** | Restyle characters and place items on open room tiles. Close Design to use a lamp or walk to a stool and sit. Move an existing item for free, or sell it for 5 coins. |
+
+Each conversation starts with 100 virtual coins and earns 5 per successful agent turn. A decoration costs 10 coins. Each 40-coin expansion adds a room and unlocks a new decoration. Layouts, appearances and pinned notes stay with the conversation. The 48-item limit keeps drawing work bounded.
+
+When a provider reports subagents, they enter the office, work near their lead, take turns visiting the whiteboard and deliver a package when they finish. A label shows the task or latest tool when available. These movements are illustrative. The activity feed and approvals show actual agent actions. Opening the office, moving around and inviting agents incur no model calls.
+
 The animation uses Chrome, Edge or Brave in a private window with a dedicated cache separate from the browser panel. Tandem supplies local activity summaries and teammate events. No Habblaud server, provider hooks or Node installation is needed to watch. With animations disabled, the office shows a text summary.
+
+The office targets 60 fps when you move, adjust the camera or see an agent or subagent walking. Stationary work runs at 30 fps, idle scenes at 5 and background windows at 4. Offscreen characters keep moving without raising the frame rate. Each decoded frame wakes the interface directly. The simulation pauses when the canvas is out of view or the window stops painting for 2.5 seconds. Closing the office releases its renderer. Agent work continues at every setting.
 
 The [bundled client](assets/habblaud/) uses Habblaud’s renderer, pathfinding and social simulation under the [MIT licence](assets/habblaud/LICENSE). To rebuild it after changing the adapter, run `node assets/habblaud/rebuild.mjs` from the repository root with Node 22.12+, npm and Git installed.
 

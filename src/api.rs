@@ -226,6 +226,17 @@ impl Drop for Task {
     }
 }
 
+pub fn analysis_tool() -> Value {
+    json!({
+        "name":"parallel_analysis",
+        "description":"Run independent analysis briefs concurrently on the selected model. Each helper sees only its brief and has no tools. Supply all necessary context. Results follow input order. Each request consumes provider usage.",
+        "inputSchema":{"type":"object","properties":{
+            "briefs":{"type":"array","minItems":1,"maxItems":crate::engine::MAX_SUBAGENTS,
+                "items":{"type":"string","minLength":1,"maxLength":12000}}
+        },"required":["briefs"],"additionalProperties":false}
+    })
+}
+
 pub struct Turn {
     pub provider: &'static Provider,
     pub model: String,
@@ -253,6 +264,52 @@ impl Turn {
     fn event(&self, ev: Ev) {
         let _ = self.tx.send(Msg::Agent { session: self.session.clone(), agent: self.provider.agent, run: self.run, ev });
     }
+    fn usage(&self, u: &Value) {
+        self.event(Ev::Spent {
+            model: self.model.clone(),
+            input: u["input_tokens"].as_u64().or(u["prompt_tokens"].as_u64()).unwrap_or(0),
+            output: u["output_tokens"].as_u64().or(u["completion_tokens"].as_u64()).unwrap_or(0),
+            cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()).unwrap_or(0),
+        });
+    }
+
+    async fn analyze(&self, client: &reqwest::Client, key: &str, args: &Value, remaining: &mut usize) -> Value {
+        let Some(briefs) = args["briefs"].as_array() else { return json!({"error":"Provide an array of briefs"}) };
+        if briefs.is_empty() || briefs.len() > *remaining {
+            return json!({"error":format!("This turn has {remaining} subagent slots left. Send fewer briefs or finish locally.")});
+        }
+        if briefs.iter().any(|b| b.as_str().is_none_or(|s| s.trim().is_empty() || s.chars().count() > 12000)) {
+            return json!({"error":"Each brief must contain 1–12000 characters"});
+        }
+        *remaining -= briefs.len();
+        // Poll requests inside the parent task so Stop drops every in-flight helper.
+        let results = futures_util::future::join_all(briefs.iter().map(|brief| async move {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.event(Ev::Subagent(id.clone(), true));
+            self.event(Ev::HelperLabel(id.clone(), crate::util::one_line(brief.as_str().unwrap_or_default(), 90)));
+            let system = "Analyze only the supplied brief for the lead agent. Return concise findings, evidence and uncertainties. You have no tools or workspace access. Do not claim to have performed actions.";
+            let anthropic = self.provider.anthropic();
+            let user = json!({"role":"user","content":brief});
+            let (path, body) = if anthropic {
+                ("messages", json!({"model":self.model,"system":system,"messages":[user],"max_tokens":2048}))
+            } else {
+                ("chat/completions", json!({"model":self.model,"messages":[{"role":"system","content":system},user]}))
+            };
+            let result = self.provider.request(client, key, path, Some(body)).await.and_then(|v| {
+                self.usage(&v["usage"]);
+                let (text, calls, _) = parse_reply(&v, anthropic)?;
+                if !calls.is_empty() { return Err("Subagents cannot call tools".into()); }
+                Ok(crate::util::clip(&text, 6000))
+            });
+            self.event(Ev::Subagent(id, false));
+            match result {
+                Ok(text) => json!({"result":text}),
+                Err(error) => json!({"error":error}),
+            }
+        })).await;
+        json!({"results":results,"remaining":*remaining})
+    }
+
     async fn run_http(&self, key: &str) -> Result<(), String> {
         let client = client()?;
         let anthropic = self.provider.anthropic();
@@ -281,6 +338,7 @@ impl Turn {
                 }
             })
             .collect();
+        let mut remaining = crate::engine::MAX_SUBAGENTS;
         for _ in 0..24 {
             let mut body = json!({"model":self.model,"messages":messages});
             if !tools.is_empty() {
@@ -292,13 +350,7 @@ impl Turn {
             }
             let v = self.provider.request(&client, key, if anthropic { "messages" } else { "chat/completions" }, Some(body)).await?;
             let (text, calls, assistant) = parse_reply(&v, anthropic)?;
-            let u = &v["usage"];
-            self.event(Ev::Spent {
-                model: self.model.clone(),
-                input: u["input_tokens"].as_u64().or(u["prompt_tokens"].as_u64()).unwrap_or(0),
-                output: u["output_tokens"].as_u64().or(u["completion_tokens"].as_u64()).unwrap_or(0),
-                cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()).unwrap_or(0),
-            });
+            self.usage(&v["usage"]);
             if !text.is_empty() {
                 self.event(Ev::TextDone { id: uuid::Uuid::new_v4().to_string(), text });
             }
@@ -313,23 +365,20 @@ impl Turn {
                 }
                 let item_id = format!("api-{}-{}-{id}", self.run, uuid::Uuid::new_v4());
                 self.event(Ev::ToolStart { id: item_id.clone(), name: name.clone(), title: name.clone(), input: args.to_string() });
-                let (reply, rx) = mpsc::channel();
-                self.tx
-                    .send(Msg::ApiTool {
+                let value = if name == "parallel_analysis" {
+                    self.analyze(&client, key, &args, &mut remaining).await
+                } else {
+                    let (reply, rx) = mpsc::channel();
+                    self.tx.send(Msg::ApiTool {
                         run: self.run,
                         request: crate::hub::HubReq {
-                            session: self.session.clone(),
-                            agent: self.provider.agent,
-                            tool: name.clone(),
-                            args,
-                            reply,
+                            session: self.session.clone(), agent: self.provider.agent,
+                            tool: name.clone(), args, reply,
                         },
-                    })
-                    .map_err(|_| "Tandem closed")?;
-                let value = tokio::task::spawn_blocking(move || rx.recv_timeout(crate::hub::reply_timeout(&name)))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|_| "Tandem tool timed out")?;
+                    }).map_err(|_| "Tandem closed")?;
+                    tokio::task::spawn_blocking(move || rx.recv_timeout(crate::hub::reply_timeout(&name)))
+                        .await.map_err(|e| e.to_string())?.map_err(|_| "Tandem tool timed out")?
+                };
                 let result = value.to_string();
                 self.event(Ev::ToolEnd { id: item_id, output: result.clone(), ok: value.get("error").is_none(), diffs: vec![] });
                 if anthropic {

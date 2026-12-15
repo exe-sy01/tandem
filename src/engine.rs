@@ -71,6 +71,7 @@ pub struct Run {
     peer_task: Option<String>,
     /// Running subagents: id, and the turn if it has its own.
     pub subs: Vec<(String, String)>,
+    pub helper_labels: HashMap<String, String>,
     /// Sent into the running turn and not read yet.
     steered: Vec<String>,
     /// Waiting for the project to be saved before it starts.
@@ -323,6 +324,9 @@ impl Session {
             grouping_revision: 0, handoffs: Default::default(), live_ids: HashMap::new(), dirty: BTreeSet::new(), row_dirty: false, unread: false, draft: String::new(), attach: vec![], checkpoints: vec![], copy_changes: Default::default(), merge: None,
         }
     }
+    pub fn office_changed(&mut self) {
+        self.work_dirty = true;
+    }
     pub fn work_status(&self) -> Value {
         self.work.status()
     }
@@ -534,7 +538,7 @@ impl Session {
 }
 
 /// How many subagents each agent may run at the same time.
-pub const MAX_SUBAGENTS: usize = 3;
+pub const MAX_SUBAGENTS: usize = 10;
 pub const AGREED: &str = "[[AGREED]]";
 pub const APPROVED: &str = "[[APPROVED]]";
 pub fn clean_tags(t: &str) -> String {
@@ -1030,6 +1034,11 @@ impl Engine {
     // ---- sending ----
 
     pub fn send(&mut self, id: &str, out: Outgoing) {
+        self.send_in_mode(id, out, None);
+    }
+
+    // Office requests use an explicit workflow without changing the composer.
+    pub(crate) fn send_in_mode(&mut self, id: &str, out: Outgoing, mode: Option<Flow>) {
         self.load(id);
         let Some(i) = self.idx(id) else { return };
         if crate::util::design_preview() {
@@ -1045,7 +1054,7 @@ impl Engine {
             return;
         }
         let mut prompt = Prompt::new(out);
-        prompt.mode = Some(self.sessions[i].cfg.flow);
+        prompt.mode = mode.or(Some(self.sessions[i].cfg.flow));
         self.sessions[i].work.queue.push_back(prompt);
         if self.persist_work(i) {
             self.pump(i);
@@ -1296,12 +1305,22 @@ impl Engine {
                 s = if mates.len() > 1 { "s" } else { "" }
             )
         };
-        if talk {
-        } else if a.api().is_none() { t += &format!(
-            "\n\nYou can run up to {MAX_SUBAGENTS} of your own subagents at a time; do not start a further one until one finishes. \
-             The user is happy for you to use them without asking, when independent parts of the work can go in parallel or a wide search would fill your context. Do small things yourself. \
-             Give each a clear brief, do not let two edit the same file, and check what they return. A teammate is not a subagent, and subagents must not use the tandem tools."
-        ); } else { t += "\nYou are connected through a direct model API. Use only the supplied tools. Code changes can be proposed as artifacts."; }
+        if !talk {
+            if a.api().is_some() {
+                t += "\nYou are connected through a direct model API. Use only the supplied tools. Code changes can be proposed as artifacts.";
+                if !self.set.api_text_only.contains(&a) {
+                    t += &format!(" For substantial independent analysis or reviews, use parallel_analysis to run up to {MAX_SUBAGENTS} subagents in one batch. They see only their briefs and cannot use tools. Include relevant context, check their results and synthesize the answer. Keep simple work local.");
+                }
+            } else {
+                t += &format!(
+                    "\n\nUse native subagents proactively when substantial work splits into independent parts, such as code exploration, separate modules, tests or review. \
+                     Start independent work together, keep working on your own part and integrate and verify the results. Handle small or tightly dependent tasks yourself. \
+                     Use only as many helpers as useful, up to {MAX_SUBAGENTS} concurrent subagents per lead. Wait for a slot before starting another. \
+                     Give each a narrow brief, non-overlapping file ownership and the user's constraints. Subagents must not spawn helpers or use Tandem tools. \
+                     If native subagents are unavailable, use available teammates for independent work."
+                );
+            }
+        }
         if self.set.peer_tools && !mates.is_empty() {
             let o = if mates.len() == 1 { mates[0].name() } else { "Name" };
             let who = if mates.len() == 1 { String::new() } else { format!(" Set \"to\" to the one you mean: {}.", join_names(&mates, "or")) };
@@ -1862,8 +1881,12 @@ impl Engine {
             self.run_seq += 1;
             let run = self.run_seq;
             let tools = format!("{}{}{}", if talk { "s" } else { "w" }, if self.set.peer_tools { "p" } else { "" }, if self.set.browser_tools && !in_plan { "b" } else { "" });
+            let mut tools = if self.set.api_text_only.contains(&a) { vec![] } else { crate::hub::tools(&tools) };
+            if !talk && !tools.is_empty() {
+                tools.push(crate::api::analysis_tool());
+            }
             let turn = crate::api::Turn { provider, model: model.clone(), system, history, prompt, images,
-                tools: if self.set.api_text_only.contains(&a) { vec![] } else { crate::hub::tools(&tools) }, session: s.id.clone(), run, tx: self.tx.clone() };
+                tools, session: s.id.clone(), run, tx: self.tx.clone() };
             match turn.start() {
                 Ok(task) => {
                     let r = &mut s.run[a.i()];
@@ -2187,6 +2210,12 @@ impl Engine {
                     (None, Ev::TurnDone { .. }) => {
                         for s in &mut self.sessions {
                             s.run[1].subs.retain(|x| x.0 != thread);
+                            s.run[1].helper_labels.remove(&thread);
+                        }
+                    }
+                    (None, Ev::ToolStart { name, title, .. }) => {
+                        if let Some(r) = self.sessions.iter_mut().map(|s| &mut s.run[1]).find(|r| r.subs.iter().any(|x| x.0 == thread)) {
+                            r.helper_labels.insert(thread, util::one_line(&format!("{name}  {title}"), 90));
                         }
                     }
                     (None, Ev::Approval(p)) => match self.sessions.iter().position(|s| s.run[1].subs.iter().any(|x| x.0 == thread)).or_else(|| self.sessions.iter().position(|s| s.busy(Agent::Codex))) {
@@ -2456,10 +2485,17 @@ impl Engine {
                 }
                 self.steer_waiting(i, a);
             }
+            Ev::HelperLabel(id, title) => {
+                let r = &mut s.run[a.i()];
+                if !title.is_empty() && r.subs.iter().any(|x| x.0 == id) {
+                    r.helper_labels.insert(id, util::one_line(&title,90));
+                }
+            }
             Ev::Subagent(id, on) => {
+                if !on { s.run[a.i()].helper_labels.remove(&id); }
                 let subs = &mut s.run[a.i()].subs;
                 subs.retain(|x| on || x.0 != id);
-                if on && !subs.iter().any(|x| x.0 == id) {
+                if on && !id.is_empty() && !subs.iter().any(|x| x.0 == id) {
                     subs.push((id, String::new()));
                 }
             }
@@ -2660,6 +2696,7 @@ impl Engine {
                 (s.run[k].claude, s.run[k].acp) = (None, None);
                 s.run[k].steered.clear();
                 s.run[k].subs.clear();
+                s.run[k].helper_labels.clear();
                 s.approvals.retain(|p| p.agent != a);
                 if s.busy(a) {
                     let lost = err.as_deref().is_some_and(|e| e.contains("No conversation found"));
@@ -2680,6 +2717,10 @@ impl Engine {
         let s = &mut self.sessions[i];
         let was_busy = s.busy(a);
         let stopped = s.run[a.i()].stopping;
+        if was_busy && !stopped && error.is_none() {
+            s.work.office.coins = s.work.office.coins.saturating_add(5);
+            s.work_dirty = true;
+        }
         // Agents report an interrupted turn as a failure; the user asked for it.
         let error = error.filter(|_| !stopped);
         for n in 0..s.items.len() {
@@ -2724,6 +2765,7 @@ impl Engine {
             r.steered.clear();
         }
         r.subs.clear();
+        r.helper_labels.clear();
         r.warned.clear();
         r.state = State::Idle;
         r.asking = None;
@@ -4014,6 +4056,29 @@ pub(in crate::engine) mod tests {
     }
 
     #[test]
+    fn office_plan_keeps_composer_and_saves_the_room() {
+        let (mut e, _rx, id) = engine();
+        work(&mut e, Agent::Codex);
+        let s = &mut e.sessions[0];
+        s.cfg.flow = Flow::Chat;
+        s.cfg.target = Agent::Claude.target();
+        s.draft = "unsent draft".into();
+        s.work.office.cards.push("local only".into());
+        s.work.office.rooms = 2;
+        s.office_changed();
+        e.send_in_mode(&id, Outgoing {text:"agenda".into(), files:vec![], target: Target::PAIR}, Some(Flow::Plan));
+        let s=&e.sessions[0];
+        assert_eq!(s.cfg.flow,Flow::Chat);
+        assert_eq!(s.cfg.target,Agent::Claude.target());
+        assert_eq!(s.draft,"unsent draft");
+        assert_eq!(s.work.queue[0].mode,Some(Flow::Plan));
+        assert_eq!(s.work.queue[0].outgoing.target,Target::PAIR);
+        assert!(!s.work_status().to_string().contains("local only"));
+        let saved=e.store.sessions().unwrap().remove(0).work.unwrap().office;
+        assert_eq!(saved.cards,["local only"]);
+        assert_eq!(saved.rooms,2);
+    }
+    #[test]
     fn busy_target_queues_and_free_one_does_not() {
         let (mut e, _rx, id) = engine();
         work(&mut e, Agent::Codex);
@@ -4574,6 +4639,17 @@ pub(in crate::engine) mod tests {
         assert!(!e.sessions[0].presence_of(Agent::Claude, Agent::Codex).contains("src/a.rs"));
     }
     #[test]
+    fn project_delegation_respects_provider_and_mode() {
+        let (mut e, _rx, _) = engine();
+        for a in [Agent::Claude, Agent::Codex, Agent::Grok] {
+            assert!(e.system_prompt(a, false).contains("10 concurrent subagents"));
+            assert!(!e.system_prompt(a, true).contains("subagents"));
+        }
+        assert!(e.system_prompt(Agent::OpenAI, false).contains("parallel_analysis"));
+        e.set.api_text_only.push(Agent::OpenAI);
+        assert!(!e.system_prompt(Agent::OpenAI, false).contains("parallel_analysis"));
+    }
+    #[test]
     fn subagents_are_counted_while_they_run() {
         let (mut e, _rx, _) = engine();
         work(&mut e, Agent::Codex);
@@ -4581,8 +4657,11 @@ pub(in crate::engine) mod tests {
             e.event(0, Agent::Codex, Ev::Subagent(id.into(), true));
         }
         assert_eq!(e.sessions[0].run[1].subs.len(), 2);
+        e.event(0, Agent::Codex, Ev::HelperLabel("k1".into(),"Check layout".into()));
+        assert_eq!(e.sessions[0].run[1].helper_labels["k1"],"Check layout");
         e.handle(Msg::Thread { thread: "k1".into(), ev: Ev::TurnDone { error: None } });
         assert_eq!(e.sessions[0].run[1].subs.len(), 1);
+        assert!(e.sessions[0].run[1].helper_labels.is_empty());
         assert!(e.sessions[0].busy(Agent::Codex), "a subagent finishing does not end the turn");
         assert!(e.sessions[0].presence_of(Agent::Claude, Agent::Codex).contains("Subagents running: 1"));
         e.turn_done(0, Agent::Codex, None);

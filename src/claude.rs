@@ -268,6 +268,9 @@ impl Parser {
                 "task_started" if s(v, "task_type") == "local_agent" => {
                     self.subagents = true;
                     out.push(Ev::Subagent(s(v, "task_id").into(), true));
+                    if let Some(desc) = v["description"].as_str() {
+                        out.push(Ev::HelperLabel(s(v, "task_id").into(),util::one_line(desc,90)));
+                    }
                 }
                 "task_notification" => out.push(Ev::Subagent(s(v, "task_id").into(), false)),
                 "compact_boundary" => out.push(Ev::Notice("Older context was summarised to make room.".into(), false)),

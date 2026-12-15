@@ -681,7 +681,12 @@ impl Parser {
                 }
             }
             "x.ai/session/update" | "x.ai/session_notification" if s(p, "sessionId") == session => match s(u, "sessionUpdate") {
-                "subagent_spawned" => out.push(Ev::Subagent(s(u, "subagent_id").into(), true)),
+                "subagent_spawned" => {
+                    out.push(Ev::Subagent(s(u, "subagent_id").into(), true));
+                    if let Some(desc) = u["description"].as_str().or_else(||u["name"].as_str()) {
+                        out.push(Ev::HelperLabel(s(u, "subagent_id").into(),util::one_line(desc,90)));
+                    }
+                }
                 "subagent_finished" => out.push(Ev::Subagent(s(u, "subagent_id").into(), false)),
                 "served_model" | "model_changed" | "model_auto_switched" => {
                     let id = ["model", "model_id", "new_model_id"].iter().find_map(|k| u[*k].as_str()).unwrap_or("").to_string();

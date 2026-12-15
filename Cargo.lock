@@ -4091,6 +4091,7 @@ dependencies = [
  "egui 0.37.0",
  "egui-phosphor",
  "fontdb",
+ "futures-util",
  "ignore",
  "image",
  "open",

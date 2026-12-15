@@ -1,15 +1,18 @@
-//! A read-only view of the current chat. No extra model calls or log readers.
+//! Playable view of the current chat. Only explicit sends reach the agent engine.
 use super::*;
 use crate::engine::{Session, State};
 use crate::work::TaskState;
 use std::collections::HashSet;
 
 mod studio;
+mod play;
+pub(super) use play::Action;
 
 #[derive(Default)]
 pub(super) struct Office {
     pub open: bool,
     studio: studio::Studio,
+    play: play::Play,
     seen: HashSet<String>,
     offer: Option<f64>,
     chosen: Option<Agent>,
@@ -39,6 +42,7 @@ impl Office {
         self.open = false;
         self.chosen = None;
         self.revision = None;
+        self.play = play::Play::default();
         self.offer = None;
     }
     pub fn toggle(&mut self, id: &str) {
@@ -115,7 +119,7 @@ impl Office {
     pub(super) fn roster(&self, s: &Session) -> Vec<Agent> {
         let mut here = [false; N];
         for a in Agent::ALL {
-            here[a.i()] = s.cfg.target.includes(a) || s.busy(a) || self.last[a.i()].is_some();
+            here[a.i()] = self.play.invited(a) || s.cfg.target.includes(a) || s.busy(a) || self.last[a.i()].is_some();
         }
         for r in &s.run {
             if let Some(a) = r.asking {
@@ -188,14 +192,14 @@ impl Office {
         (Mode::Busy, action)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Theme, s: &Session, chrome: &str) {
+    pub fn show(&mut self, ui: &mut Ui, t: &Theme, s: &mut Session, chrome: &str, enabled: &[Agent]) {
         self.index(s);
+        self.handle_input(s, enabled);
         let team = self.roster(s);
         let active = team.iter().filter(|a| s.busy(**a)).count();
         if self.chosen.is_some_and(|a| !team.contains(&a)) {
             self.chosen = None;
         }
-        ui.ctx().request_repaint_after_secs(0.25);
         let statuses: Vec<_> = team
             .iter()
             .map(|&a| {
@@ -227,6 +231,7 @@ impl Office {
                 });
             });
             ui.add_space(4.);
+            self.controls(ui, t, s, enabled, &team);
             // Leave enough room for the status strip and at least one activity.
             let rows = (team.len() as f32 * 108. / ui.available_width().max(1.)).ceil().clamp(1., 3.);
             let h = (ui.available_height() - 87. - 29. * rows).clamp(156., 600.);
@@ -234,7 +239,8 @@ impl Office {
                 self.hide();
             }
             ScrollArea::vertical().id_salt(("office", &s.id)).auto_shrink([false, false]).show(ui, |ui| {
-                self.studio.render(ui, t, chrome, &mut self.chosen, h);
+                self.studio.render(ui, t, chrome, h, active > 0, &self.play);
+                self.studio.configure(s, &self.play);
                 if self.studio.due() {
                     self.studio.sync(s, studio::agents(s, &statuses));
                 }
@@ -261,7 +267,9 @@ impl Office {
                         } else {
                             format!("{name}  ·  {action}")
                         };
-                        if ui.add(Button::new(txt(label, t, -1., col)).selected(selected)).on_hover_text(info).clicked() {
+                        let chip = ui.add(Button::new(txt(label, t, -1., col)).selected(selected).sense(Sense::click_and_drag())).on_hover_text(info);
+                        chip.dnd_set_drag_payload(*a);
+                        if chip.clicked() {
                             self.chosen = (!selected).then_some(*a);
                             self.studio.focus(&self.chosen.map_or("team".into(), |v| v.i().to_string()));
                         }
@@ -282,6 +290,7 @@ impl Office {
                     }
                 });
                 if let Some(a) = self.chosen {
+                    self.monitor(ui, t, s, a, enabled);
                     ui.label(txt(self.activity(s, a).1, t, 0., t.text));
                     for task in s.work.tasks.iter().rev().filter(|x| x.to == a || x.from == a).take(3) {
                         ui.label(txt(

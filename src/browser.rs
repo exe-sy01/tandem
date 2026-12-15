@@ -34,8 +34,9 @@ pub struct View {
     pub url: String,
     pub title: String,
     pub loading: bool,
-    pub frame: Option<(usize, usize, Vec<u8>)>,
+    pub frame: Option<egui::ColorImage>,
     pub frame_no: u64,
+    pub office_events: std::collections::VecDeque<Value>,
     pub error: String,
     pub running: bool,
     pub tabs: Vec<(String, String)>,
@@ -67,10 +68,8 @@ impl Browser {
     pub fn start(chrome: PathBuf, home: String, wake: impl Fn() + Send + 'static) -> Self {
         Self::spawn(chrome, home, false, wake)
     }
-    pub fn office(chrome: PathBuf) -> Self {
-        // The canvas polls at its frame cap. A renderer waiting for the UI
-        // event loop during application shutdown could not release its profile.
-        Self::spawn(chrome, "about:blank".into(), true, || {})
+    pub fn office(chrome: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
+        Self::spawn(chrome, "about:blank".into(), true, wake)
     }
     fn spawn(chrome: PathBuf, home: String, office: bool, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = channel();
@@ -141,6 +140,7 @@ struct Worker {
     size: (u32, u32, f32),
     visible: bool,
     office: bool,
+    interactive: bool,
 }
 
 struct BrowserError {
@@ -230,7 +230,7 @@ impl Worker {
         let mut w = Self {
             child, ws, view, id: 0, session: String::new(), target: String::new(), sessions: HashMap::new(),
             worlds: HashMap::new(), latest: HashMap::new(), waits: vec![],
-            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, office,
+            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, office, interactive: false,
         };
         let _ = w.call("Target.setDiscoverTargets", json!({"discover":true}), false);
         Ok(w)
@@ -364,6 +364,7 @@ impl Worker {
         self.attach(&first)?;
         self.view.lock().unwrap().running = true;
         if self.office {
+            self.call("Runtime.addBinding", json!({"name":"tandemEvent"}), true)?;
             self.call("Network.enable", json!({}), true)?;
             self.call("Network.setBlockedURLs", json!({"urls":["*"]}), true)?;
             let source = concat!("/* ", include_str!("../assets/habblaud/LICENSE"), " */\n", include_str!("../assets/habblaud/office.min.js"));
@@ -398,7 +399,7 @@ impl Worker {
                 self.event(e, wake)?;
             }
             self.poll_wait();
-            if let Some(v) = self.read(if busy { 1 } else { 8 })?
+            if let Some(v) = self.read(if busy { 1 } else if self.office && !self.interactive { 24 } else { 8 })?
                 && v["method"].is_string()
             {
                 self.event(v, wake)?;
@@ -410,18 +411,35 @@ impl Worker {
         let p = &v["params"];
         let here = v["sessionId"].as_str().is_none_or(|s| s == self.session);
         match v["method"].as_str().unwrap_or("") {
+            "Runtime.bindingCalled" if self.office && here && p["name"] == "tandemEvent" => {
+                if let Some(payload) = p["payload"].as_str().filter(|x|x.len()<256)
+                    && let Ok(event) = serde_json::from_str::<Value>(payload)
+                {
+                    let mut v = self.view.lock().unwrap();
+                    if v.office_events.len() >= 16 { v.office_events.pop_front(); }
+                    v.office_events.push_back(event);
+                    drop(v);
+                    wake();
+                }
+            }
             "Page.screencastFrame" => {
                 let sid = v["sessionId"].clone();
                 self.id += 1;
                 let m = json!({"id":self.id,"method":"Page.screencastFrameAck","params":{"sessionId":p["sessionId"]},"sessionId":sid});
                 self.ws.send(Message::text(m.to_string())).map_err(|e| e.to_string())?;
+                // Always acknowledge Chromium. Skip expensive decoding while the
+                // office UI still has a frame waiting for its next paint.
                 if here
+                    && (!self.office || self.view.lock().unwrap().frame.is_none())
                     && let Ok(b) = base64::engine::general_purpose::STANDARD.decode(p["data"].as_str().unwrap_or(""))
                     && let Ok(i) = image::load_from_memory_with_format(&b, image::ImageFormat::Jpeg)
                 {
-                    let i = i.to_rgba8();
+                    // JPEG is opaque. Convert directly on the worker without an
+                    // intermediate RGBA copy or holding the UI lock.
+                    let rgb = i.into_rgb8();
+                    let frame = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], &rgb);
                     let mut view = self.view.lock().unwrap();
-                    view.frame = Some((i.width() as usize, i.height() as usize, i.into_raw()));
+                    view.frame = Some(frame);
                     view.frame_no += 1;
                     drop(view);
                     wake();
@@ -464,9 +482,6 @@ impl Worker {
                 if t["type"] == "page" {
                     let (id, title) = (t["targetId"].as_str().unwrap_or("").to_string(), t["title"].as_str().unwrap_or("").to_string());
                     let opener = t["openerId"].as_str().is_some_and(|o| o == self.target);
-                    if self.office && id == self.target {
-                        self.view.lock().unwrap().title = title.clone();
-                    }
                     let is_new = {
                         let mut view = self.view.lock().unwrap();
                         match view.tabs.iter_mut().find(|x| x.0 == id) {
@@ -526,6 +541,9 @@ impl Worker {
         match c {
             Cmd::Office(data) => {
                 if self.office {
+                    if let Some(fps) = data["fps"].as_u64() {
+                        self.interactive = fps >= 30;
+                    }
                     self.office_eval(&format!("window.tandemOffice({data})"))?;
                 }
             }
@@ -959,6 +977,66 @@ pub fn normalize(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an installed Chromium browser"]
+    fn office_sleeps_and_resumes_without_relaunching() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let browser = Browser::office(crate::util::find_chrome("").expect("Chromium"), move || { let _ = tx.try_send(()); });
+        browser.send(Cmd::Resize(1080, 480, 1.));
+        browser.send(Cmd::Office(json!({
+            "agents":[{"id":"0","name":"Test","status":"working","kind":"think","label":"Thinking"}],
+            "visits":[], "fps":10, "walk":true,
+            "layout":{"rooms":1,"items":[{"room":0,"kind":1,"x":2,"y":3,"rotation":1}],
+                "meeting":1,"avatar":1,"looks":[1]}
+        })));
+        let sample = |ms| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            let mut count = 0;
+            while Instant::now() < until {
+                let _ = rx.recv_timeout(Duration::from_millis(12));
+                let mut v = browser.view.lock().unwrap();
+                assert!(v.error.is_empty(), "{}", v.error);
+                if v.frame.take().is_some_and(|frame| frame.size == [1080, 480]) {
+                    count += 1;
+                }
+            }
+            count
+        };
+        let start = Instant::now();
+        while sample(200) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(15), "no office frame");
+        }
+        browser.send(Cmd::Office(json!({"artist":true,"fps":60})));
+        for kind in ["mousePressed", "mouseReleased"] {
+            browser.send(Cmd::Mouse {kind,x:1.,y:1.,button:"left",clicks:1,mods:0});
+        }
+        sample(900);
+        let event=browser.view.lock().unwrap().office_events.pop_front();
+        assert_eq!(event.unwrap()[1],"floor");
+        browser.send(Cmd::Office(json!({"artist":false,"intent":{"dx":0,"dy":1,"run":false}})));
+        for fps in [60, 30, 5, 4] {
+            if fps == 30 {
+                browser.send(Cmd::Office(json!({"walk":false,"view":"overview"})));
+                sample(800);
+            }
+            // Keep the agent seated. Removing it triggers a walk to the exit.
+            browser.send(Cmd::Office(json!({"fps":fps})));
+            sample(200);
+            let frames = sample(1000);
+            eprintln!("office cap {fps}: {frames} frames in one second");
+            assert!(frames > 0 && frames <= fps + 2);
+            if fps == 60 { assert!(frames > 18, "interaction still at the old cap"); }
+        }
+        sample(2000);
+        assert_eq!(sample(700), 0, "renderer kept running without a heartbeat");
+        browser.send(Cmd::Office(json!({"fps":10, "view":"overview"})));
+        assert!(sample(1200) > 0);
+        browser.send(Cmd::Office(json!({"fps":0})));
+        sample(400);
+        assert_eq!(sample(700), 0);
+        browser.close_on_exit();
+    }
+
     #[cfg(windows)]
     #[test]
     fn pending_receive_preserves_partial_office_frame() {

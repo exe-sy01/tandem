@@ -12,13 +12,27 @@ pub(super) struct Studio {
     error: Option<String>,
     size: (u32, u32),
     last: Vec<Value>,
-    selected: String,
+    pub(super) event: Option<Value>,
+    config: Option<(u64, u32, bool, bool)>,
+    intent: (i8, i8, bool),
     pressed: bool,
+    boost_until: Option<Instant>,
+    pacing: Option<(u8, Instant)>,
     sent_at: Option<Instant>,
     checks: Option<Instant>,
     restart_at: Option<Instant>,
     restarts: u8,
     healthy_since: Option<Instant>,
+}
+
+fn frame_cap(visible: bool, focused: bool, interacting: bool, working: bool) -> u8 {
+    match (visible, focused, interacting, working) {
+        (false, ..) => 0,
+        (_, false, ..) => 4,
+        (_, _, true, _) => 60,
+        (_, _, _, true) => 30,
+        _ => 5,
+    }
 }
 
 impl Studio {
@@ -31,8 +45,10 @@ impl Studio {
         self.browser = None;
         self.size = (0, 0);
         self.last.clear();
-        self.selected.clear();
+        self.config = None;
+        self.intent = (0,0,false);
         self.pressed = false;
+        self.pacing = None;
         self.checks = None;
         self.healthy_since = None;
         self.restarts += 1;
@@ -46,17 +62,40 @@ impl Studio {
         }
     }
 
-    pub fn focus(&self, id: &str) {
+    pub fn focus(&mut self, id: &str) {
+        self.boost_until = Some(Instant::now() + Duration::from_secs(1));
         if let Some(browser) = &self.browser {
             browser.send(Cmd::Office(json!({"view":id})));
         }
     }
 
-    pub fn due(&self) -> bool {
-        self.checks.is_none_or(|last| last.elapsed() >= Duration::from_millis(200))
+    pub fn command(&mut self, data: Value) {
+        self.boost_until = Some(Instant::now() + Duration::from_secs(1));
+        if let Some(b) = &self.browser {
+            b.send(Cmd::Office(data));
+        }
     }
 
-    pub fn render(&mut self, ui: &mut Ui, t: &Theme, chrome: &str, chosen: &mut Option<Agent>, height: f32) {
+    pub fn configure(&mut self, s: &Session, play: &play::Play) {
+        let Some(b) = &self.browser else { return };
+        let key = (play.revision, play.meeting, play.walk, play.designing());
+        if self.config == Some(key) { return; }
+        let office = &s.work.office;
+        b.send(Cmd::Office(json!({
+            "walk":play.walk, "artist":play.designing(),
+            "layout":{"looks":office.looks,"avatar":office.avatar,"items":office.items,
+                "rooms":office.rooms,"meeting":play.meeting}
+        })));
+        self.last.clear();
+        self.checks = None;
+        self.config = Some(key);
+    }
+
+    pub fn due(&self) -> bool {
+        self.browser.is_some() && !matches!(self.pacing, Some((0, _))) && self.checks.is_none_or(|last| last.elapsed() >= Duration::from_millis(200))
+    }
+
+    pub fn render(&mut self, ui: &mut Ui, t: &Theme, chrome: &str, height: f32, working: bool, play: &play::Play) {
         if !t.anim || cfg!(test) {
             if !cfg!(test) {
                 ui.label(txt("Turn on animations in Appearance to see the shared office.", t, -1., t.muted));
@@ -73,16 +112,17 @@ impl Studio {
         }
         if self.browser.is_none() && self.error.is_none() {
             if let Some(exe) = util::find_chrome(chrome) {
-                self.browser = Some(Browser::office(exe));
+                let ctx = ui.ctx().clone();
+                self.browser = Some(Browser::office(exe, move || ctx.request_repaint()));
                 self.checks = None;
             } else {
                 self.error = Some("Choose a Chrome, Edge or Brave executable in Settings to see the office.".into());
             }
         }
         if let Some(browser) = &self.browser {
-            let (frame, error, title, running) = {
+            let (frame, error, event, running) = {
                 let mut v = browser.view.lock().unwrap();
-                (v.frame.take(), v.error.clone(), v.title.clone(), v.running)
+                (v.frame.take(), v.error.clone(), v.office_events.pop_front(), v.running)
             };
             if !error.is_empty() {
                 if !running && self.reconnect(Instant::now()) {
@@ -91,19 +131,14 @@ impl Studio {
                 }
                 self.error = Some(error);
             }
-            if title != self.selected {
-                self.selected = title;
-                if let Ok(i) = self.selected.parse::<usize>() {
-                    *chosen = Agent::ALL.get(i).copied();
-                } else if self.selected.is_empty() {
-                    *chosen = None;
-                }
+            if event.is_some() {
+                self.event = event;
+                ui.ctx().request_repaint();
             }
-            if let Some((w, h, data)) = frame {
+            if let Some(img) = frame {
                 if self.healthy_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(30) {
                     self.restarts = 0;
                 }
-                let img = ColorImage::from_rgba_unmultiplied([w, h], &data);
                 match &mut self.texture {
                     Some(x) => x.set(img, TextureOptions::LINEAR),
                     None => self.texture = Some(ui.ctx().load_texture("team-office", img, TextureOptions::LINEAR)),
@@ -119,9 +154,44 @@ impl Studio {
             return;
         }
         let Some(b) = &self.browser else { return };
-        ui.ctx().request_repaint_after_secs(1. / 18.);
         let size = vec2(ui.available_width(), height);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let now = Instant::now();
+        let (focused, minimized) = ui.input(|i| (i.focused, i.viewport().minimized == Some(true)));
+        let visible = ui.is_rect_visible(rect) && !minimized;
+        if play.walk && (response.clicked() || self.config.is_some_and(|(_,_,walk,_)| !walk)) {
+            response.request_focus();
+        }
+        let keyboard = play.walk && visible && focused && response.has_focus();
+        let intent = if keyboard {
+            ui.input(|i| {
+                if i.modifiers.command || i.modifiers.alt { return (0,0,false); }
+                let down = |k| i8::from(i.key_down(k));
+                (down(Key::D)-down(Key::A), down(Key::S)-down(Key::W), i.modifiers.shift)
+            })
+        } else { (0,0,false) };
+        if intent != self.intent {
+            self.intent = intent;
+            b.send(Cmd::Office(json!({"intent":{"dx":intent.0,"dy":intent.1,"run":intent.2}})));
+        }
+        if keyboard && ui.input(|i| i.key_pressed(Key::E) && !i.modifiers.command && !i.modifiers.alt) {
+            b.send(Cmd::Office(json!({"interact":true})));
+        }
+        if response.is_pointer_button_down_on() || self.pressed || intent.0 != 0 || intent.1 != 0 {
+            self.boost_until = Some(now + Duration::from_secs(1));
+        }
+        let fps = frame_cap(visible, focused, self.boost_until.is_some_and(|end| now < end), working);
+        if self.pacing.is_none_or(|(old, at)| old != fps || (fps > 0 && at.elapsed() >= Duration::from_secs(1))) {
+            b.send(Cmd::Office(json!({"fps":fps})));
+            self.pacing = Some((fps, now));
+        }
+        if fps > 0 {
+            // Frames wake egui directly. This is only a fallback heartbeat
+            // for a stationary canvas where Chromium sends no new frames.
+            ui.ctx().request_repaint_after_secs(0.5);
+        } else if !self.pressed {
+            return;
+        }
         let viewport = (size.x.max(100.) as u32, height as u32);
         if viewport != self.size && !ui.input(|i| i.pointer.primary_down()) {
             self.size = viewport;
@@ -136,7 +206,12 @@ impl Studio {
         if response.hovered() || self.pressed {
             let over = response.hovered();
             ui.input(|i| {
-                for event in &i.events {
+                // Only the last move before each button transition matters.
+                let mut events = i.events.iter().peekable();
+                while let Some(event) = events.next() {
+                    if matches!(event, Event::PointerMoved(_)) && matches!(events.peek(), Some(Event::PointerMoved(_))) {
+                        continue;
+                    }
                     let (kind, pos, clicks) = match event {
                         Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } if over => {
                             self.pressed = true;
@@ -146,7 +221,7 @@ impl Studio {
                             self.pressed = false;
                             ("mouseReleased", *pos, 1)
                         }
-                        Event::PointerMoved(pos) => ("mouseMoved", *pos, 0),
+                        Event::PointerMoved(pos) if self.pressed => ("mouseMoved", *pos, 0),
                         _ => continue,
                     };
                     let q = pos - rect.min;
@@ -179,6 +254,24 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helpers_are_stable_and_scoped_to_their_lead() {
+        let a = identity(Agent::Claude,"private-thread-id");
+        assert!(!a.0.contains("private"));
+        assert_ne!(a.0,identity(Agent::Codex,"private-thread-id").0);
+        assert_ne!(a.0,identity(Agent::Claude,"other").0);
+        assert_eq!(a,identity(Agent::Claude,"private-thread-id"));
+    }
+
+    #[test]
+    fn activity_budget_prioritizes_visibility_and_input() {
+        assert_eq!(frame_cap(false, true, true, true), 0);
+        assert_eq!(frame_cap(true, false, true, true), 4);
+        assert_eq!(frame_cap(true, true, false, false), 5);
+        assert_eq!(frame_cap(true, true, false, true), 30);
+        assert_eq!(frame_cap(true, true, true, false), 60);
+    }
 
     #[test]
     fn renderer_recovery_resends_state_once_and_bounds_retries() {
@@ -230,13 +323,24 @@ pub(super) fn agents(s: &Session, status: &[(Agent, Mode, String)]) -> Vec<Value
             ),
         };
         rows.push(json!({"name":a.name(),"id":id,"status":state,"kind":kind,"label":util::one_line(label,46)}));
-        for (n, (key, _)) in s.run[a.i()].subs.iter().enumerate() {
-            use std::hash::{Hash, Hasher};
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            key.hash(&mut hash);
-            rows.push(json!({"name":format!("{} · {}",a.name(),n+1),"id":format!("{id}.{}",hash.finish()),
-                "parent":id,"status":"working","label":"Helping","kind":"other"}));
+        let r = &s.run[a.i()];
+        for (key, _) in &r.subs {
+            let (helper, name) = identity(*a, key);
+            let label = r.helper_labels.get(key).map(String::as_str).unwrap_or("Helping");
+            let kind = match label.split_whitespace().next() {
+                Some("Run") => "run", Some("Read") => "read", Some("Edit" | "Write") => "edit", _ => "other",
+            };
+            rows.push(json!({"name":name,"id":helper,"parent":id,"status":"working","label":util::one_line(label,46),"kind":kind}));
         }
     }
     rows
+}
+
+// Never expose provider thread IDs. Sibling completion must not renumber a helper.
+pub(super) fn identity(parent: Agent, key: &str) -> (String, String) {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hash);
+    let code = hash.finish();
+    (format!("{}.{code}",parent.i()),format!("{} · {:03X}",parent.name(),code & 0xfff))
 }
