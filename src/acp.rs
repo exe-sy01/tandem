@@ -1297,7 +1297,7 @@ mod tests {
     }
     #[test]
     fn command_lines() {
-        let cfg = |m: &str, e: &str, p: &str| AgentCfg { model: m.into(), effort: e.into(), perm: p.into() };
+        let cfg = |m: &str, e: &str, p: &str| AgentCfg { model: m.into(), effort: e.into(), perm: p.into(), ..Default::default() };
         assert_eq!(chat_args(Agent::Grok, &cfg("grok-4.6", "high", "auto")).join(" "), "agent --no-leader -m grok-4.6 --reasoning-effort high stdio");
         assert_eq!(chat_args(Agent::Cursor, &cfg("gpt-5", "high", "full")).join(" "), "--model gpt-5 --force acp");
         assert_eq!(chat_args(Agent::Antigravity, &cfg("", "", "full")).join(" "), "acp --dangerously-skip-permissions");
@@ -1318,7 +1318,7 @@ mod tests {
     }
     #[test]
     fn gemini_command_lines() {
-        let cfg = |m: &str, p: &str| AgentCfg { model: m.into(), effort: String::new(), perm: p.into() };
+        let cfg = |m: &str, p: &str| AgentCfg { model: m.into(), effort: String::new(), perm: p.into(), ..Default::default() };
         assert_eq!(chat_args(Agent::GeminiCli, &cfg("gemini-3-pro", "auto")).join(" "), "--acp -m gemini-3-pro --approval-mode auto_edit");
         // A conversation changes nothing.
         assert_eq!(chat_args(Agent::GeminiCli, &cfg("", "talk")).join(" "), "--acp --approval-mode plan");

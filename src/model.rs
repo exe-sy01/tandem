@@ -330,6 +330,9 @@ pub struct Item {
     /// Machine-readable details for a persisted review handoff or verdict notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<serde_json::Value>,
+    /// Successful skill loads for this reply, independent of the live skill list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_skills: Vec<String>,
     #[serde(skip)]
     pub live: bool,
     /// Bumped on every change, so views can cache by it.
@@ -338,13 +341,47 @@ pub struct Item {
 }
 impl Item {
     pub fn new(author: Author, body: Body) -> Self {
-        Self { id: uuid::Uuid::new_v4().to_string(), author, ts: crate::util::now(), body, turn: 0, model: String::new(), review: None, live: false, rev: 0 }
+        Self { id: uuid::Uuid::new_v4().to_string(), author, ts: crate::util::now(), body, turn: 0, model: String::new(), review: None, used_skills: vec![], live: false, rev: 0 }
     }
+
+    /// Older transcripts may only have the completed tool event. Avoid inferring
+    /// a load from a request, which could have failed or disabled a skill.
+    pub fn recorded_skill(&self) -> Option<String> {
+        let Body::Tool { name, title, output, state: ToolState::Done, .. } = &self.body else { return None };
+        if name == "Skill" && self.author == Agent::Claude.author() && !title.trim().is_empty() {
+            return Some(title.clone());
+        }
+        if !matches!(name.as_str(), "tandem · skill read" | "tandem · skill toggle") { return None; }
+        let result: serde_json::Value = serde_json::from_str(output).ok()?;
+        if result["active"] == false || !result["content"].is_string() { return None; }
+        result["name"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SkillMode {
+    #[default]
+    Auto,
+    Provider,
+    Off,
+}
+
+/// Keep the display name with the activation so switching projects or refreshing
+/// the catalogue cannot change what a running agent loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSkill {
+    pub name: String,
+    pub path: String,
+    pub source: Agent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct AgentCfg {
+    pub skills: SkillMode,
+    /// Selected by this agent in this chat. Never persist in defaults or presets.
+    #[serde(skip)]
+    pub active_skills: Vec<ActiveSkill>,
     /// Empty means "whatever the CLI is configured to use".
     pub model: String,
     pub effort: String,

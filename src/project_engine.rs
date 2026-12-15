@@ -45,6 +45,7 @@ impl Engine {
         let session = &self.sessions[i];
         if capture_defaults {
             let mut cfg = session.cfg.clone();
+            for a in Agent::ALL { cfg.of_mut(a).active_skills.clear(); }
             cfg.copies.clear();
             cfg.pinned.clear();
             cfg.forked = false;
@@ -71,6 +72,20 @@ impl Engine {
                 text += &format!("<project_memory>\nNotes you and your teammates saved for this project, by ID and title. Read the ones that bear on this task with memory_recall before relying on them, and correct any you find out of date with memory_save.\n{index}</project_memory>\n\n");
             }
         }
+        let cfg = session.cfg.of(agent);
+        if cfg.skills == SkillMode::Off { return text; }
+        if cfg.skills == SkillMode::Auto {
+            if !cfg.active_skills.is_empty() {
+                let team = self.skill_sources(agent, true);
+                for skill in &cfg.active_skills {
+                    if team.contains(&skill.source) && let Some(row) = self.skills[skill.source.i()].iter()
+                        .find(|r| r.path == skill.path && self.skill_allowed(i, r)) {
+                        text += &format!("Active skill: {} from {}. Use skill_read for its instructions.\n", row.name, row.agent.name());
+                    }
+                }
+            }
+            return text;
+        }
         let skills = self.relevant_skills(i, agent, prompt, 3);
         if !skills.is_empty() {
             text += "Installed skills that may fit this task. Read the skill instructions when they apply:\n";
@@ -88,13 +103,24 @@ impl Engine {
         (!s.cfg.talk && !s.cwd.trim().is_empty() && !util::is_talk_dir(&s.cwd)).then(|| super::memory::Book::open(&crate::project::key(&s.cwd)))
     }
 
+    fn skill_sources(&self, agent: Agent, shared: bool) -> Vec<Agent> {
+        let mut team = vec![agent];
+        if shared && self.set.share_mcp { team.extend(self.mates(agent)); }
+        team
+    }
+
+    fn skill_allowed(&self, i: usize, row: &SkillRow) -> bool {
+        if !row.enabled || row.path.is_empty() { return false; }
+        if row.scope != "project" { return true; }
+        let project = crate::project::key(&self.sessions[i].cwd);
+        !project.is_empty() && crate::project::key(&row.path).strip_prefix(&project).is_some_and(|s| s.starts_with('/'))
+    }
+
     pub fn relevant_skills(&self, i: usize, agent: Agent, query: &str, max: usize) -> Vec<&SkillRow> {
         let words = skill_words(query);
-        if words.is_empty() { return Vec::new(); }
-        let project = crate::project::key(&self.sessions[i].cwd);
-        let mut matches = self.skills[agent.i()].iter().filter(|row| row.enabled && !row.path.is_empty()).filter(|row| {
-            row.scope != "project" || crate::project::key(&row.path).strip_prefix(&project).is_some_and(|suffix| suffix.starts_with('/'))
-        }).filter_map(|row| {
+        if query.trim().is_empty() { return Vec::new(); }
+        let mut matches = self.skills[agent.i()].iter().filter(|row| self.skill_allowed(i, row)).filter_map(|row| {
+            if row.name.eq_ignore_ascii_case(query.trim()) { return Some((usize::MAX, row)); }
             let names = skill_words(&row.name);
             let descriptions = skill_words(&row.desc);
             let name_hits = names.intersection(&words).count();
@@ -224,6 +250,9 @@ impl Engine {
     }
 
     pub(super) fn project_tool(&mut self, i: usize, agent: Agent, tool: &str, args: &Value) -> Result<Value, String> {
+        if matches!(tool, "skill_read" | "skills_find" | "skill_toggle") && self.sessions[i].cfg.of(agent).skills == SkillMode::Off {
+            return Err("Skills are off for this agent in this chat.".into());
+        }
         let structured = match tool {
             "artifact_create" => {
                 let kind = args["kind"].as_str().unwrap_or("markdown");
@@ -250,16 +279,26 @@ impl Engine {
                 json!({"artifact":a,"text":&text[start..end],"next_offset":(end < text.len()).then_some(end)})
             }
             "skills_find" => {
-                let mut team = vec![agent];
-                if args["include_teammates"] != false && self.set.share_mcp { team.extend(self.mates(agent)); }
+                let team = self.skill_sources(agent, args["include_teammates"] != false);
                 let query = args["query"].as_str().unwrap_or("");
-                json!({"skills":team.iter().flat_map(|&a| self.relevant_skills(i, a, query, 4)).map(|s| {
-                    json!({"agent":s.agent.name(),"name":s.name,"description":s.desc,"path":s.path,"scope":s.scope})
+                let active = &self.sessions[i].cfg.of(agent).active_skills;
+                json!({"skills":team.iter().flat_map(|&a| self.relevant_skills(i, a, query, 4)).take(8).map(|s| {
+                    json!({"agent":s.agent.name(),"name":s.name,"description":util::clip(&s.desc,240),"active":active.iter().any(|k| k.path == s.path),"scope":s.scope})
                 }).collect::<Vec<_>>()})
             }
-            "skill_read" => {
+            "skill_read" | "skill_toggle" => {
                 let name = args["name"].as_str().unwrap_or("").trim();
-                let row = self.skills.iter().flatten().find(|s| s.enabled && s.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("No enabled skill is called {name}."))?;
+                let source = args["source"].as_str();
+                let row = self.skill_sources(agent, true).into_iter()
+                    .filter(|a| source.is_none_or(|s| a.name().eq_ignore_ascii_case(s)))
+                    .flat_map(|a| &self.skills[a.i()])
+                    .find(|s| s.name.eq_ignore_ascii_case(name) && self.skill_allowed(i, s))
+                    .cloned().ok_or_else(|| format!("No available skill is called {name}."))?;
+                let active = &mut self.sessions[i].cfg.of_mut(agent).active_skills;
+                if tool == "skill_toggle" && !args["enabled"].as_bool().ok_or("enabled must be a boolean")? {
+                    active.retain(|k| k.path != row.path);
+                    return Ok(json!({"structured":{"name":row.name,"active":false}}));
+                }
                 let main = std::path::PathBuf::from(&row.path);
                 let dir = if main.is_dir() { main.clone() } else { main.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
                 let path = match args["file"].as_str().filter(|f| !f.is_empty()) {
@@ -274,7 +313,11 @@ impl Engine {
                 };
                 let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                 let files: Vec<String> = walkdir_files(&dir, 40);
-                json!({"name":row.name,"from":row.agent.name(),"folder":dir.to_string_lossy(),"content":util::clip(&text, 40_000),"files":files})
+                if !active.iter().any(|k| k.path == row.path) {
+                    active.push(ActiveSkill { name: row.name.clone(), path: row.path.clone(), source: row.agent });
+                }
+                self.sessions[i].run[agent.i()].record_skill(&row.name);
+                json!({"name":row.name,"active":true,"from":row.agent.name(),"folder":dir.to_string_lossy(),"content":util::clip(&text, 40_000),"files":files})
             }
             "check_results" => {
                 let runs = self.sessions[i].work.checks.iter().rev().filter(|c| {

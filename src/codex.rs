@@ -19,6 +19,7 @@ pub enum Tag {
     Limits,
     Daily,
     Skills,
+    ThreadSkills { session: String, method: &'static str, params: Box<Value> },
     Thread(String),
     Turn(String),
     /// A message added to a running turn: session, and the text to send again if it was too late.
@@ -148,7 +149,13 @@ impl Codex {
             }
             None => "thread/start",
         };
-        self.call(Tag::Thread(session.into()), method, p);
+        if cfg.skills == SkillMode::Provider {
+            self.call(Tag::Thread(session.into()), method, p);
+        } else {
+            // The UI catalogue may still be loading or belong to another project.
+            self.call(Tag::ThreadSkills { session: session.into(), method, params: Box::new(p) },
+                "skills/list", json!({"cwds":[cwd]}));
+        }
     }
 
     pub fn turn(&mut self, session: &str, thread: &str, cwd: &str, cfg: &AgentCfg, text: &str, images: &[String]) {

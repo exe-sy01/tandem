@@ -1,0 +1,285 @@
+//! The rolling GitHub release keeps the same tag and Cargo version across builds.
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, path::Path, sync::mpsc, time::Duration};
+
+const RELEASE: &str = "https://api.github.com/repos/exe-sy01/tandem/releases/tags/current";
+const DOWNLOAD: &str = "https://github.com/exe-sy01/tandem/releases/download/current/Tandem.exe";
+const LIMIT: u64 = 150 * 1024 * 1024;
+
+pub fn enabled() -> bool {
+    !cfg!(any(debug_assertions, feature = "harness", test))
+        && !crate::util::design_preview()
+        && std::env::var_os("TANDEM_OFFLINE").is_none()
+        && std::env::current_exe().is_ok_and(|p| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Tandem.exe"))
+        })
+}
+
+#[derive(Deserialize)]
+struct Release {
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    updated_at: String,
+    digest: Option<String>,
+}
+
+impl Asset {
+    fn hash(&self) -> Result<&str> {
+        self.digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .context("Missing GitHub SHA-256 digest")
+    }
+
+    fn newer(&self, built: i64, local: &str) -> Result<bool> {
+        let uploaded = chrono::DateTime::parse_from_rfc3339(&self.updated_at)?.timestamp();
+        Ok(uploaded > built && self.hash()? != local)
+    }
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Checking,
+    Installing,
+    Current,
+    Available(Asset, String),
+    Installed,
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct Updater {
+    state: State,
+    pending: Option<mpsc::Receiver<Result<State>>>,
+}
+
+impl Updater {
+    pub fn status(&self) -> (&str, Option<&'static str>) {
+        let check = Some("Check now");
+        match &self.state {
+            State::Idle => ("Check the current GitHub release", check),
+            State::Checking => ("Checking GitHub…", None),
+            State::Installing => ("Downloading and verifying…", None),
+            State::Current => ("Tandem is up to date", check),
+            State::Available(..) => ("An update is available", Some("Install update")),
+            State::Installed => ("Installed · Reopen Tandem to finish", None),
+            State::Failed(error) => (error, Some("Retry check")),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        matches!(self.state, State::Available(..))
+    }
+
+    pub fn start(&mut self, ctx: &egui::Context, install: bool) {
+        if self.pending.is_some() || !enabled() {
+            return;
+        }
+        let previous = std::mem::replace(
+            &mut self.state,
+            if install {
+                State::Installing
+            } else {
+                State::Checking
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| {
+                    rt.block_on(update(
+                        previous,
+                        install,
+                        std::env::current_exe()?,
+                        env!("TANDEM_BUILT").parse()?,
+                    ))
+                });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn poll(&mut self) -> Option<&'static str> {
+        let result = match self.pending.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(_) => Err(anyhow::anyhow!("Update worker stopped")),
+        };
+        self.pending = None;
+        self.state = result.unwrap_or_else(|err| State::Failed(format!("Update failed · {err}")));
+        match self.state {
+            State::Available(..) => Some("Tandem update available in Settings → General"),
+            State::Installed => Some("Update installed. Reopen Tandem when ready."),
+            _ => None,
+        }
+    }
+}
+
+fn fingerprint(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+async fn update(
+    previous: State,
+    install: bool,
+    exe: std::path::PathBuf,
+    built: i64,
+) -> Result<State> {
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent("Tandem-Updater")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let (asset, local) = match previous {
+        State::Available(asset, local) => (asset, local),
+        _ => {
+            let release = client
+                .get(RELEASE)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Release>()
+                .await?;
+            let asset = release
+                .assets
+                .into_iter()
+                .find(|a| a.name == "Tandem.exe")
+                .context("No Tandem.exe on the current release")?;
+            let local = fingerprint(&exe)?;
+            if !asset.newer(built, &local)? {
+                return Ok(State::Current);
+            }
+            (asset, local)
+        }
+    };
+    if !install {
+        return Ok(State::Available(asset, local));
+    }
+    ensure!((1..=LIMIT).contains(&asset.size), "Invalid update size");
+    let mut response = client.get(DOWNLOAD).send().await?.error_for_status()?;
+    let mut staged = tempfile::NamedTempFile::new_in(exe.parent().unwrap())?;
+    let mut received = 0;
+    while let Some(chunk) = response.chunk().await? {
+        received += chunk.len() as u64;
+        ensure!(received <= asset.size, "Update exceeds expected size");
+        staged.write_all(&chunk)?;
+    }
+    replace(&exe, staged, &asset, &local)?;
+    Ok(State::Installed)
+}
+
+fn replace(exe: &Path, staged: tempfile::NamedTempFile, asset: &Asset, local: &str) -> Result<()> {
+    staged.as_file().sync_all()?;
+    let staged = staged.into_temp_path();
+    ensure!(
+        fs::metadata(&staged)?.len() == asset.size && fingerprint(&staged)? == asset.hash()?,
+        "Download verification failed"
+    );
+    ensure!(
+        fingerprint(exe)? == local,
+        "Tandem changed during the update. Reopen it and try again"
+    );
+    // Windows permits renaming a running program. Keep the old image for recovery.
+    let backup = exe.with_file_name(format!("Tandem.old.{}.exe", uuid::Uuid::new_v4()));
+    fs::rename(exe, &backup).context("Cannot rename Tandem.exe. Check folder permissions")?;
+    if let Err(err) = staged.persist_noclobber(exe) {
+        if !exe.exists() {
+            fs::rename(&backup, exe)
+                .with_context(|| format!("Restore Tandem.exe from {}", backup.display()))?;
+        }
+        anyhow::bail!("Could not install update: {err}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Asset {
+        Asset {
+            name: "Tandem.exe".into(),
+            size: 3,
+            updated_at: "2026-12-15T18:32:05Z".into(),
+            digest: Some(format!("sha256:{:x}", Sha256::digest(b"new"))),
+        }
+    }
+
+    #[test]
+    fn rolling_release_requires_newer_upload_and_different_digest() -> Result<()> {
+        let mut asset = fixture();
+        assert!(asset.newer(0, "old")?);
+        assert!(!asset.newer(i64::MAX, "old")?);
+        assert!(!asset.newer(0, asset.hash()?)?);
+        asset.digest = None;
+        assert!(asset.newer(0, "old").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_before_swap_and_keep_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("Tandem.exe");
+        fs::write(&exe, b"old")?;
+        let local = fingerprint(&exe)?;
+        for (data, expected) in [("bad", local.as_str()), ("ne", &local), ("new", "changed")] {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
+            file.write_all(data.as_bytes())?;
+            assert!(replace(&exe, file, &fixture(), expected).is_err());
+            assert_eq!(fs::read(&exe)?, b"old");
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
+        file.write_all(b"new")?;
+        replace(&exe, file, &fixture(), &local)?;
+        assert_eq!(fs::read(&exe)?, b"new");
+        let backup = fs::read_dir(dir.path())?
+            .flatten()
+            .find(|e| e.path() != exe)
+            .unwrap();
+        assert_eq!(fs::read(backup.path())?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads the public Windows release into a temporary directory"]
+    fn github_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("Tandem.exe");
+        fs::write(&exe, b"old")?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let available = rt.block_on(update(State::Idle, false, exe.clone(), 0))?;
+        assert!(matches!(available, State::Available(..)));
+        assert!(matches!(
+            rt.block_on(update(available, true, exe.clone(), 0))?,
+            State::Installed
+        ));
+        assert!(matches!(
+            rt.block_on(update(State::Idle, true, exe, 0))?,
+            State::Current
+        ));
+        Ok(())
+    }
+}

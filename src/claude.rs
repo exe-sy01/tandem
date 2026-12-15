@@ -60,7 +60,9 @@ impl Claude {
         if !s.system.is_empty() {
             c.args([if talk { "--system-prompt" } else { "--append-system-prompt" }, &s.system]);
         }
-        if !s.skills_off.is_empty() {
+        if s.cfg.skills != SkillMode::Provider {
+            c.arg("--disable-slash-commands");
+        } else if !s.skills_off.is_empty() {
             let m: serde_json::Map<String, Value> = s.skills_off.iter().map(|k| (k.clone(), json!("off"))).collect();
             c.args(["--settings", &json!({ "skillOverrides": m }).to_string()]);
         }

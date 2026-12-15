@@ -4106,6 +4106,7 @@ dependencies = [
  "sha2",
  "similar",
  "syntect",
+ "tempfile",
  "tokio",
  "tungstenite",
  "uuid",

@@ -110,6 +110,10 @@ impl App {
             }
         }
         if !util::design_preview() && hook("TANDEM_OFFLINE").is_none() {
+            #[cfg(windows)]
+            if e.set.check_updates && crate::updater::enabled() {
+                e.updater.start(&ctx, e.set.install_updates);
+            }
             for a in Agent::ALL {
                 e.start(a);
             }
@@ -535,6 +539,10 @@ impl eframe::App for App {
         let arc = self.eng.clone();
         let mut g = arc.lock().unwrap();
         let e: &mut Engine = &mut g;
+        #[cfg(windows)]
+        if let Some(message) = e.updater.poll() {
+            e.toast(message, false);
+        }
         crate::remote::sync(&arc, e.set.remote_on && !util::design_preview(), e.set.remote_port);
         #[cfg(windows)]
         if let Some(request) = workflow::native::take(frame, &ctx) {
@@ -800,5 +808,39 @@ fn workspace_interactions() {
     assert!(app.page == Page::Prefs);
     click(&mut app, 28., 28.);
     assert!(app.page == Page::Chat);
+    {
+        let mut e = app.eng.lock().unwrap();
+        let i = e.idx(&first).unwrap();
+        for n in 0..100 {
+            e.sessions[i].items.push(Item::new(Author::User, Body::Text {
+                text: format!("Message {n} {}", "wrapped text ".repeat(n % 11)),
+                to: None, files: vec![], peer: false,
+            }));
+        }
+    }
+    let wheel = |delta| Event::MouseWheel {
+        unit: MouseWheelUnit::Point, delta: vec2(0., delta), modifiers: Modifiers::NONE,
+        phase: TouchPhase::Move, source: MouseWheelSource::Unknown,
+    };
+    for _ in 0..5 { draw(&mut app, vec![]); }
+    let (rect, height, _) = app.chat.test_scroll.unwrap();
+    assert!(height > 5000.);
+    draw(&mut app, vec![Event::PointerMoved(rect.center())]);
+    draw(&mut app, vec![wheel(750.)]);
+    for _ in 0..60 { draw(&mut app, vec![]); }
+    let bottom = height - rect.height();
+    assert!(app.chat.test_scroll.unwrap().2 < bottom - 100.);
+    let pos = rect.center_bottom() - vec2(0., 30.);
+    draw(&mut app, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        draw(&mut app, vec![Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..10 { draw(&mut app, vec![]); }
+    let (_, after, offset) = app.chat.test_scroll.unwrap();
+    assert!((after - height).abs() < 2. && (offset - bottom).abs() < 2., "{height} -> {after}, {offset} vs {bottom}");
+    draw(&mut app, vec![Event::PointerMoved(rect.center()), wheel(60.)]);
+    for _ in 0..30 { draw(&mut app, vec![]); }
+    let moved = bottom - app.chat.test_scroll.unwrap().2;
+    assert!((5.0..120.0).contains(&moved), "scrolled {moved} points");
     app.eng.lock().unwrap().shutdown();
 }

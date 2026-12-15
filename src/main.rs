@@ -14,6 +14,7 @@ mod model;
 mod mcp_share;
 mod project;
 mod remote;
+mod services;
 mod settings;
 mod snap;
 mod store;
@@ -23,6 +24,8 @@ mod term;
 mod work;
 mod ui;
 mod util;
+#[cfg(windows)]
+mod updater;
 #[cfg(windows)]
 mod voice;
 mod workspace;

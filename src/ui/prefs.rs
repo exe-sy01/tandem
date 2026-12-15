@@ -68,6 +68,9 @@ pub struct Prefs {
 /// Skills fetched from a GitHub link, waiting for the user to pick and install them.
 #[derive(Default)]
 struct Addons {
+    services: ServiceBrowser,
+    category: Category,
+    search: String,
     link: String,
     job: Option<(String, Arc<Mutex<Option<Result<Vec<crate::catalog::Found>, String>>>>)>,
     found: Option<(String, Vec<crate::catalog::Found>, Vec<bool>)>,
@@ -78,6 +81,79 @@ struct Addons {
     preview_files: Option<(usize, String)>,
     filter: String,
     installing: Option<Arc<Mutex<Option<(String, bool)>>>>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Category {
+    #[default]
+    General,
+    Animation,
+    GameStudio,
+    Services,
+    Tools,
+}
+
+#[derive(Default)]
+struct ServiceBrowser {
+    query: String,
+    pending: Option<std::sync::mpsc::Receiver<Result<crate::services::Results, String>>>,
+    result: Option<Result<crate::services::Results, String>>,
+}
+
+impl ServiceBrowser {
+    fn show(&mut self, ui: &mut Ui, t: &Theme) {
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to("Public APIs", "https://github.com/public-apis/public-apis");
+            ui.hyperlink_to("Free for Dev", "https://github.com/ripienaar/free-for-dev");
+        });
+        ui.label(txt("Agents can search these directories on demand. Check provider terms and free limits before use.", t, -1.5, t.muted));
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                reply => {
+                    self.result = Some(reply.unwrap_or_else(|_| Err("Search interrupted".into())));
+                    self.pending = None;
+                }
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let field = ui.add_enabled(self.pending.is_none(), TextEdit::singleline(&mut self.query)
+                .hint_text("Try weather no key, maps or PostgreSQL").desired_width(300.0));
+            if field.changed() { self.result = None; }
+            if self.pending.is_some() {
+                ui.label("Searching…");
+            } else if plain(ui, t, "Search").clicked() || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let query = self.query.clone();
+                let ctx = ui.ctx().clone();
+                self.pending = Some(rx);
+                self.result = None;
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::services::search(&query, "all", 12));
+                    ctx.request_repaint();
+                });
+            }
+        });
+        match &self.result {
+            None => {}
+            Some(Err(msg)) => { ui.label(txt(msg, t, -1.0, t.bad)); }
+            Some(Ok(data)) => {
+                for warning in &data.warnings { ui.label(txt(warning, t, -1.0, t.muted)); }
+                if data.matches.is_empty() { ui.label("No matches. Try a broader keyword."); }
+                for entry in &data.matches {
+                    ui.add_space(4.0);
+                    card(ui, t, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.hyperlink_to(strong(&entry.name, t, 0.0), &entry.url);
+                        let auth = entry.auth.as_ref().map(|a| format!(" · Auth {a}")).unwrap_or_default();
+                        ui.label(txt(format!("{} · {}{auth}", entry.source, entry.category), t, -2.0, t.muted));
+                        ui.add(Label::new(txt(&entry.description, t, -1.0, t.text)).wrap());
+                    });
+                }
+            }
+        }
+    }
 }
 
 struct AddMcp {
@@ -648,13 +724,128 @@ impl Prefs {
     }
 
     fn addons(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, cwd: &str) {
-        use crate::catalog::{self, MCP, SKILLS};
-        title(ui, t, "Add-ons", "Skills and tools that every agent can use, picked from the ClaudeMod directory. They come from their authors on GitHub, so read what one does before adding it.");
+        use crate::catalog;
+        title(ui, t, "Add-ons", "Browse skills, services and tools for your agents.");
+        ui.horizontal_wrapped(|ui| {
+            for (category, label) in [(Category::General, "General"), (Category::Animation, "Animation"), (Category::GameStudio, "Game Studio"), (Category::Services, "APIs & services"), (Category::Tools, "Tools & voice")] {
+                if ui.selectable_value(&mut self.addons.category, category, label).changed() {
+                    self.addons.search.clear();
+                }
+            }
+        });
+        ui.add_space(8.0);
         let team = e.team();
-        // Skills live in Claude's, Codex's, Grok's and Cursor's own folders.
         let skill_agents: Vec<Agent> = team.iter().copied().filter(|a| a.i() < 4).collect();
-        let mcp_agents: Vec<Agent> = team.iter().copied().filter(|a| !a.connection()).collect();
+        let sources = match self.addons.category {
+            Category::General => catalog::SKILLS,
+            Category::Animation => catalog::ANIMATION,
+            Category::GameStudio => catalog::GAME_STUDIO,
+            Category::Services => {
+                self.browse_window(ui, t, e, cwd, &skill_agents);
+                self.addons.services.show(ui, t);
+                return;
+            }
+            Category::Tools => {
+                self.browse_window(ui, t, e, cwd, &skill_agents);
+                self.addon_tools(ui, t, e);
+                return;
+            }
+        };
+        if self.addons.category != Category::General {
+            ui.add(Label::new(txt("Browse opens skills from GitHub. Tandem guides install instructions only. Engines, libraries and MCP servers need separate setup.", t, -1.5, t.muted)).wrap());
+        }
+        ui.add_space(6.0);
+        ui.add(TextEdit::singleline(&mut self.addons.search).hint_text("Search this category").desired_width(360.0));
+        let mut start = None;
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add(TextEdit::singleline(&mut self.addons.link).hint_text("Or paste a GitHub link to a skill or a collection").desired_width(360.0));
+            let go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (plain(ui, t, "Look").clicked() || go) && !self.addons.link.trim().is_empty() {
+                start = Some(self.addons.link.trim().to_string());
+            }
+            ui.hyperlink_to(txt(format!("More on ClaudeMod {}", ic::ARROW_SQUARE_OUT), t, -1.5, t.accent), catalog::DIRECTORY);
+        });
+        // A fetch in progress, then what it found.
+        if let Some((link, job)) = &self.addons.job {
+            let done = job.lock().unwrap().take();
+            match done {
+                None => {
+                    ui.horizontal(|ui| {
+                        if t.anim { ui.spinner(); }
+                        ui.label(txt(format!("Downloading {}", link.trim_start_matches("https://github.com/")), t, -1.0, t.muted));
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Some(r) => {
+                    let link = link.clone();
+                    self.addons.job = None;
+                    match r {
+                        Ok(v) => {
+                            let n = v.len();
+                            self.addons.found = Some((link, v, vec![n == 1; n]));
+                            self.addons.err.clear();
+                        }
+                        Err(x) => self.addons.err = x,
+                    }
+                }
+            }
+        }
+        if !self.addons.err.is_empty() {
+            ui.label(txt(&self.addons.err, t, -1.0, t.bad));
+        }
+        self.browse_window(ui, t, e, cwd, &skill_agents);
+        ui.add_space(8.0);
+        let q = self.addons.search.trim().to_lowercase();
+        let mut matches = sources.iter().filter(|s| q.is_empty() || [s.title, s.about, s.repo].iter().any(|v| v.to_lowercase().contains(&q))).peekable();
+        if matches.peek().is_none() {
+            ui.label(txt("No matches in this category", t, -1.0, t.muted));
+        }
+        for s in matches {
+            card(ui, t, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 144.0);
+                        ui.label(strong(s.title, t, 0.0));
+                        ui.add(Label::new(txt(s.about, t, -1.5, t.muted)).wrap());
+                        ui.hyperlink_to(txt(format!("{} {}", ic::GITHUB_LOGO, s.repo.trim_start_matches("https://github.com/")), t, -2.0, t.accent), s.repo);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let busy = self.addons.job.is_some();
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if plain(ui, t, if s.guide.is_some() { "Tandem guide" } else { "Browse" }).clicked() {
+                                if let Some(guide) = s.preview() {
+                                    self.addons.err.clear();
+                                    self.addons.found = Some((s.repo.into(), vec![guide], vec![true]));
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    start = Some(s.repo.to_string());
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        }
+        if let Some(link) = start.filter(|_| self.addons.job.is_none()) {
+            let slot = Arc::new(Mutex::new(None));
+            let (s2, l2, ctx) = (slot.clone(), link.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let r = catalog::fetch(&l2);
+                *s2.lock().unwrap() = Some(r);
+                ctx.request_repaint();
+            });
+            self.addons.job = Some((link, slot));
+            self.addons.found = None;
+            self.addons.err.clear();
+            self.addons.sel = 0;
+        }
+    }
 
+    fn addon_tools(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
+        use crate::catalog::MCP;
+        let mcp_agents: Vec<Agent> = e.team().into_iter().filter(|a| !a.connection()).collect();
         #[cfg(windows)]
         {
             section(ui, t, "VoiceMode · Local dictation");
@@ -722,83 +913,6 @@ impl Prefs {
             ui.add_space(2.0);
         }
 
-        section(ui, t, "Skills");
-        ui.add(Label::new(txt("Skills are instructions the agents follow, and some include scripts they run. Pick a collection to see what's in it, preview any skill, then install the ones you want.", t, -1.5, t.muted)).wrap());
-        ui.add_space(6.0);
-        let mut start = None;
-        ui.horizontal_wrapped(|ui| {
-            let r = ui.add(TextEdit::singleline(&mut self.addons.link).hint_text("Or paste a GitHub link to a skill or a collection").desired_width(360.0));
-            let go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (plain(ui, t, "Look").clicked() || go) && !self.addons.link.trim().is_empty() {
-                start = Some(self.addons.link.trim().to_string());
-            }
-            ui.hyperlink_to(txt(format!("More on ClaudeMod {}", ic::ARROW_SQUARE_OUT), t, -1.5, t.accent), catalog::DIRECTORY);
-        });
-        // A fetch in progress, then what it found.
-        if let Some((link, job)) = &self.addons.job {
-            let done = job.lock().unwrap().take();
-            match done {
-                None => {
-                    ui.horizontal(|ui| {
-                        if t.anim { ui.spinner(); }
-                        ui.label(txt(format!("Downloading {}", link.trim_start_matches("https://github.com/")), t, -1.0, t.muted));
-                    });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-                }
-                Some(r) => {
-                    let link = link.clone();
-                    self.addons.job = None;
-                    match r {
-                        Ok(v) => {
-                            let n = v.len();
-                            self.addons.found = Some((link, v, vec![n == 1; n]));
-                            self.addons.err.clear();
-                        }
-                        Err(x) => self.addons.err = x,
-                    }
-                }
-            }
-        }
-        if !self.addons.err.is_empty() {
-            ui.label(txt(&self.addons.err, t, -1.0, t.bad));
-        }
-        self.browse_window(ui, t, e, cwd, &skill_agents);
-        ui.add_space(8.0);
-        for s in SKILLS {
-            card(ui, t, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width() - 120.0);
-                        ui.label(strong(s.title, t, 0.0));
-                        ui.add(Label::new(txt(s.about, t, -1.5, t.muted)).wrap());
-                        ui.hyperlink_to(txt(format!("{} {}", ic::GITHUB_LOGO, s.repo.trim_start_matches("https://github.com/")), t, -2.0, t.accent), s.repo);
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let busy = self.addons.job.is_some();
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if plain(ui, t, "Browse").clicked() {
-                                start = Some(s.repo.to_string());
-                            }
-                        });
-                    });
-                });
-            });
-            ui.add_space(2.0);
-        }
-        if let Some(link) = start.filter(|_| self.addons.job.is_none()) {
-            let slot = Arc::new(Mutex::new(None));
-            let (s2, l2, ctx) = (slot.clone(), link.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let r = catalog::fetch(&l2);
-                *s2.lock().unwrap() = Some(r);
-                ctx.request_repaint();
-            });
-            self.addons.job = Some((link, slot));
-            self.addons.found = None;
-            self.addons.err.clear();
-            self.addons.sel = 0;
-        }
     }
 
     /// Opens the browse window on a folder of skills, for screenshots.
@@ -945,7 +1059,7 @@ impl Prefs {
                                     ui.add(Label::new(txt(&f.desc, t, -0.5, t.muted)).wrap());
                                 }
                                 if preview_files.as_ref().is_none_or(|(index, _)| *index != *sel) {
-                                    let files = std::fs::read_dir(&f.dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                                    let files = f.dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "SKILL.md · Tandem guide".into());
                                     *preview_files = Some((*sel, format!("{} {files}", ic::FOLDER)));
                                 }
                                 if let Some((_, files)) = preview_files.as_ref() {
@@ -964,14 +1078,14 @@ impl Prefs {
             });
         });
         if install && installing.is_none() {
-            let jobs: Vec<(Agent, String, std::path::PathBuf)> = found.iter().zip(picked.iter()).filter(|(_, p)| **p).flat_map(|(f, _)| to.agents().into_iter().filter(|x| skill_agents.contains(x)).map(move |x| (x, f.name.clone(), f.dir.clone()))).collect();
+            let jobs: Vec<_> = found.iter().zip(picked.iter()).filter(|(_, p)| **p).flat_map(|(f, _)| to.agents().into_iter().filter(|x| skill_agents.contains(x)).map(move |x| (x, f.name.clone(), f.dir.clone(), f.dir.is_none().then(|| f.body.clone())))).collect();
             let slot = Arc::new(Mutex::new(None));
             let (s2, ctx) = (slot.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
                 let (mut ok, mut there) = (0, 0);
                 let mut failed = vec![];
-                for (x, name, dir) in jobs {
-                    match write_skill(x, &name, "", Some(&dir)) {
+                for (x, name, dir, body) in jobs {
+                    match write_skill(x, &name, body.as_deref().unwrap_or_default(), dir.as_deref()) {
                         Ok(_) => ok += 1,
                         Err(m) if m.ends_with("already exists") => there += 1,
                         Err(m) => failed.push(m),
@@ -1021,6 +1135,10 @@ impl Prefs {
         title(ui, t, "Skills", "Claude switches apply in Tandem. ChatGPT switches also update Codex. Grok and Cursor skills stay on.");
         ui.horizontal_wrapped(|ui| {
             ui.add(TextEdit::singleline(&mut self.skill_q).hint_text("Find a skill").desired_width(240.0));
+            if plain(ui, t, "Browse skills").clicked() {
+                self.addons.category = Category::General;
+                self.tab = Tab::Addons;
+            }
             let agent = e.team().into_iter().find(|a| a.i() < 4);
             if ui.add_enabled_ui(agent.is_some(), |ui| primary(ui, t, "New skill")).inner
                 .on_disabled_hover_text("Connect Claude, ChatGPT, Grok or Cursor to add a skill.").clicked()
@@ -1401,6 +1519,21 @@ fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
 fn general(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     title(ui, t, "General", "");
     let s = &mut e.set;
+    #[cfg(windows)]
+    if crate::updater::enabled() {
+        section(ui, t, "Updates");
+        row(ui, t, "Check on startup", "GitHub · exe-sy01/tandem", |ui| toggle(ui, t, &mut s.check_updates, "Check on startup"));
+        if s.check_updates {
+            row(ui, t, "Install automatically", "Updates take effect next time you open Tandem", |ui| toggle(ui, t, &mut s.install_updates, "Install automatically"));
+        }
+        let (status, action) = e.updater.status();
+        let clicked = row(ui, t, "Windows app", status, |ui| {
+            action.is_some_and(|label| plain(ui, t, label).clicked())
+        });
+        if clicked {
+            e.updater.start(ui.ctx(), e.updater.available());
+        }
+    }
     section(ui, t, "Chat");
     row(ui, t, "Enter sends the message", "Off: Ctrl+Enter sends and Enter starts a new line", |ui| toggle(ui, t, &mut s.send_on_enter, "Enter sends the message"));
     row(ui, t, "Show thinking", "", |ui| toggle(ui, t, &mut s.show_thinking, "Show thinking"));

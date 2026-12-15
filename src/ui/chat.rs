@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Chat {
+    #[cfg(all(test, feature = "harness"))]
+    pub(super) test_scroll: Option<(Rect, f32, f32)>,
     pub(super) office: super::office::Office,
     // Offscreen rows provide scroll estimates. Visible rows always measure at the current width.
     heights: HashMap<String, (f32, u64)>,
@@ -231,11 +233,16 @@ impl Chat {
         if arrival.is_none() {
             self.arriving = None;
         }
-        let mut area = ScrollArea::vertical().id_salt(("chat", &s.id)).auto_shrink([false, false]).stick_to_bottom(!self.find.open);
+        let salt = ("chat", &s.id);
+        let jump = !self.top && std::mem::take(&mut self.jump);
+        let mut area = ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).stick_to_bottom(jump || !self.find.open);
         if self.top {
             area = area.vertical_scroll_offset(0.0);
-        } else if std::mem::take(&mut self.jump) {
-            area = area.vertical_scroll_offset(1e9);
+        } else if jump {
+            // Fresh state starts pinned to the measured end and drops any old scroll
+            // momentum. An oversized offset rubber-bands and corrupts row measurements.
+            scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(IdSalt::new(salt)));
+            ui.ctx().request_discard("Lay out the transcript at its measured bottom");
         }
         let scrolled = area.show(ui, |ui| {
             let full = ui.available_width();
@@ -333,6 +340,10 @@ impl Chat {
             }
             ui.add_space(8.0);
         });
+        #[cfg(all(test, feature = "harness"))]
+        {
+            self.test_scroll = Some((scrolled.inner_rect, scrolled.content_size.y, scrolled.state.unclamped_offset().y));
+        }
         self.latest(ui, t, scrolled);
         for a in acts {
             match a {
@@ -756,6 +767,15 @@ impl Chat {
                 }
             }
         }
+        if !live {
+            let names = reply_skills(&s.items, v);
+            if !names.is_empty() {
+                let mut line = text::LayoutJob::default();
+                line.append(&format!("{}  Skills used   ", ic::LIGHTNING), 0.0, text::TextFormat::simple(t.f(-1.5), t.agent(a)));
+                line.append(&names.join("  ·  "), 0.0, text::TextFormat::simple(t.f(-1.5), t.muted));
+                ui.add(Label::new(line).wrap());
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -941,6 +961,7 @@ impl Chat {
                 self.queue(ui, t, e, si);
                 self.copies(ui, t, e, si);
                 self.status(ui, t, e, si);
+                active_skills(ui, t, &e.sessions[si].cfg, &e.sessions[si].id);
                 self.input(ui, t, e, si);
             });
         });
@@ -1546,7 +1567,7 @@ impl Chat {
                     let s = &e.sessions[si];
                     let can = !s.draft.trim().is_empty() || !s.attach.is_empty();
                     let recipients = s.cfg.target.agents();
-                    let mut tip = "Models, permissions and connections".to_owned();
+                    let mut tip = "Models, skills, permissions and connections".to_owned();
                     let mut elevated = false;
                     for &agent in &recipients {
                         let (permission, risky, _) = permission_display(s, agent);
@@ -1927,6 +1948,44 @@ fn permission_display(session: &crate::engine::Session, a: Agent) -> (&'static s
 }
 
 /// Model, effort and permission for one agent.
+/// The same load can appear on both a tool event and the final text.
+fn reply_skills<'a>(items: &'a [Item], group: &[usize]) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    for name in group.iter().flat_map(|&i| &items[i].used_skills) {
+        if !names.iter().any(|s: &&str| s.eq_ignore_ascii_case(name)) {
+            names.push(name.as_str());
+        }
+    }
+    names
+}
+
+/// Follow the agent that loaded each skill, including teammates outside the current target.
+fn active_skills(ui: &mut Ui, t: &Theme, cfg: &SessionCfg, session: &str) {
+    let mut agents = Agent::ALL.into_iter().filter(|&a| !cfg.of(a).active_skills.is_empty()).peekable();
+    if agents.peek().is_none() { return; }
+    ScrollArea::vertical().id_salt(("active-skills", session)).max_height(76.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for agent in agents {
+            let skills = &cfg.of(agent).active_skills;
+            let mut line = text::LayoutJob::default();
+            line.append(&format!("{}  {}   ", ic::LIGHTNING, agent.name()), 0.0, text::TextFormat::simple(t.f(-1.5), t.agent(agent)));
+            for (n, skill) in skills.iter().rev().enumerate() {
+                if n > 0 {
+                    line.append("  ·  ", 0.0, text::TextFormat::simple(t.f(-1.5), t.muted));
+                }
+                line.append(&skill.name, 0.0, text::TextFormat::simple(t.f(-1.5), t.text));
+            }
+            ui.add(Label::new(line).wrap()).on_hover_ui(|ui| {
+                ui.label(strong(format!("{} · Active skills", agent.name()), t, -1.0));
+                for skill in skills.iter().rev() {
+                    ui.label(txt(format!("{}   ·   from {}", skill.name, skill.source.name()), t, -1.0, t.muted));
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+}
+
 fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
     let id = e.sessions[si].id.clone();
     let cfg = e.sessions[si].cfg.of(a).clone();
@@ -1964,6 +2023,32 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
                 });
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(txt("Skills", t, -1.5, t.muted));
+            for (mode, label, tip) in [
+                (SkillMode::Auto, "On demand", "Search and load relevant skills as needed for this chat"),
+                (SkillMode::Provider, "Provider defaults", "Use the provider’s normal skills and Tandem suggestions"),
+                (SkillMode::Off, "Off", "Block Tandem skill discovery and loading for this model"),
+            ] {
+                if ui.selectable_label(new.skills == mode, label).on_hover_text(tip).clicked() && new.skills != mode {
+                    new.skills = mode;
+                    new.active_skills.clear();
+                }
+            }
+        });
+        if a == Agent::Claude && new.skills != SkillMode::Provider {
+            ui.label(txt("Claude’s native slash commands require Provider defaults.", t, -2.0, t.muted));
+        } else if a.is_acp() {
+            ui.label(txt("This controls Tandem skills. The connected CLI manages its own skills.", t, -2.0, t.muted));
+        }
+        if !new.active_skills.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(txt("Active", t, -2.0, t.muted));
+                new.active_skills.retain(|skill| {
+                    !ui.small_button(format!("{}  {}", skill.name, ic::X)).on_hover_text("Remove from active skills").clicked()
+                });
+            });
+        }
         ui.add_space(4.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -2225,10 +2310,60 @@ fn pre(ui: &mut Ui, t: &Theme, s: &str, salt: impl std::hash::Hash + std::fmt::D
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_skills_follow_the_user_of_each_skill_and_disappear_when_disabled() {
+        let ctx = Context::default();
+        let theme = Theme::new(&crate::settings::Settings::default());
+        let render = |cfg: &SessionCfg| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(340.);
+                active_skills(ui, &theme, cfg, "chat");
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|s| match s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut cfg = SessionCfg::default();
+        cfg.target = Agent::Claude.target();
+        assert!(render(&cfg).is_empty());
+        for (a, name) in [(Agent::Claude, "review"), (Agent::Codex, "rust"), (Agent::Codex, "test")] {
+            cfg.of_mut(a).active_skills.push(ActiveSkill { name: name.into(), path: format!("hidden/{name}"), source: Agent::Claude });
+        }
+        let lines = render(&cfg);
+        assert!(lines.iter().any(|s| s.contains("Claude") && s.contains("review")));
+        assert!(lines.iter().any(|s| s.contains("ChatGPT") && s.contains("test  ·  rust")));
+        assert!(!lines.iter().any(|s| s.contains("hidden")));
+        cfg.codex.active_skills.clear();
+        assert!(render(&cfg).iter().all(|s| !s.contains("ChatGPT")));
+        cfg.claude.active_skills.clear();
+        assert!(render(&cfg).is_empty());
+    }
+
     fn it(a: Author, turn: u64) -> Item {
         let mut i = Item::new(a, Body::Thinking { text: "x".into() });
         i.turn = turn;
         i
+    }
+    #[test]
+    fn reply_skills_are_unique_and_only_include_confirmed_loads() {
+        let mut tool = Item::new(Agent::Codex.author(), Body::Tool {
+            call: "id".into(), name: "tandem · skill toggle".into(), title: "sample".into(),
+            input: String::new(), output: r#"{"name":"sample","active":true,"content":"instructions"}"#.into(),
+            state: ToolState::Done, diffs: vec![],
+        });
+        tool.used_skills.push(tool.recorded_skill().unwrap());
+        let mut reply = it(Agent::Codex.author(), 1);
+        reply.used_skills = vec!["Sample".into(), "review".into()];
+        assert_eq!(reply_skills(&[tool.clone(), reply], &[0, 1]), ["sample", "review"]);
+        if let Body::Tool { state, .. } = &mut tool.body { *state = ToolState::Failed; }
+        assert!(tool.recorded_skill().is_none());
+        if let Body::Tool { state, output, .. } = &mut tool.body {
+            *state = ToolState::Done;
+            *output = r#"{"name":"sample","active":false}"#.into();
+        }
+        assert!(tool.recorded_skill().is_none());
     }
     #[test]
     fn interleaved_turns_keep_each_author_together() {

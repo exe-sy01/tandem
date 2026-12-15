@@ -55,20 +55,70 @@ pub struct SkillSource {
     pub title: &'static str,
     pub about: &'static str,
     pub repo: &'static str,
+    pub guide: Option<(&'static str, &'static str)>,
 }
 
 pub const SKILLS: &[SkillSource] = &[
-    SkillSource { title: "Anthropic skills", about: "The official library: documents, spreadsheets, slides, PDFs, front-end design, testing web apps and more.", repo: "https://github.com/anthropics/skills" },
-    SkillSource { title: "Superpowers", about: "A disciplined workflow: brainstorm, plan, test first, debug systematically, then review.", repo: "https://github.com/obra/superpowers" },
-    SkillSource { title: "Everything Claude Code", about: "Patterns for front end, back end, end-to-end tests, test-driven work and security reviews.", repo: "https://github.com/affaan-m/everything-claude-code/tree/main/skills" },
-    SkillSource { title: "Taste", about: "Steers front-end work away from generic-looking interfaces.", repo: "https://github.com/Leonxlnx/taste-skill" },
-    SkillSource { title: "Trail of Bits", about: "Security auditing and vulnerability research skills from a security firm.", repo: "https://github.com/trailofbits/skills" },
-    SkillSource { title: "Context engineering kit", about: "Techniques for keeping an agent's context focused on long tasks.", repo: "https://github.com/NeoLabHQ/context-engineering-kit" },
-    SkillSource { title: "DevOps", about: "Docker, Kubernetes, Terraform, CI pipelines and cloud infrastructure.", repo: "https://github.com/akin-ozer/cc-devops-skills" },
-    SkillSource { title: "Scientific skills", about: "Data analysis, bioinformatics, chemistry and scientific writing.", repo: "https://github.com/K-Dense-AI/scientific-agent-skills" },
-    SkillSource { title: "Marketing skills", about: "Copywriting, SEO, conversion, analytics and pricing.", repo: "https://github.com/coreyhaines31/marketingskills" },
-    SkillSource { title: "Video toolkit", about: "Make and edit videos from code.", repo: "https://github.com/digitalsamba/claude-code-video-toolkit" },
+    SkillSource { guide: None, title: "Anthropic skills", about: "The official library: documents, spreadsheets, slides, PDFs, front-end design, testing web apps and more.", repo: "https://github.com/anthropics/skills" },
+    SkillSource { guide: None, title: "Superpowers", about: "A disciplined workflow: brainstorm, plan, test first, debug systematically, then review.", repo: "https://github.com/obra/superpowers" },
+    SkillSource { guide: None, title: "Everything Claude Code", about: "Patterns for front end, back end, end-to-end tests, test-driven work and security reviews.", repo: "https://github.com/affaan-m/everything-claude-code/tree/main/skills" },
+    SkillSource { guide: None, title: "Taste", about: "Steers front-end work away from generic-looking interfaces.", repo: "https://github.com/Leonxlnx/taste-skill" },
+    SkillSource { guide: None, title: "Trail of Bits", about: "Security auditing and vulnerability research skills from a security firm.", repo: "https://github.com/trailofbits/skills" },
+    SkillSource { guide: None, title: "Context engineering kit", about: "Techniques for keeping an agent's context focused on long tasks.", repo: "https://github.com/NeoLabHQ/context-engineering-kit" },
+    SkillSource { guide: None, title: "DevOps", about: "Docker, Kubernetes, Terraform, CI pipelines and cloud infrastructure.", repo: "https://github.com/akin-ozer/cc-devops-skills" },
+    SkillSource { guide: None, title: "Scientific skills", about: "Data analysis, bioinformatics, chemistry and scientific writing.", repo: "https://github.com/K-Dense-AI/scientific-agent-skills" },
+    SkillSource { guide: None, title: "Marketing skills", about: "Copywriting, SEO, conversion, analytics and pricing.", repo: "https://github.com/coreyhaines31/marketingskills" },
+    SkillSource { guide: None, title: "Video toolkit", about: "Make and edit videos from code.", repo: "https://github.com/digitalsamba/claude-code-video-toolkit" },
 ];
+
+pub const ANIMATION: &[SkillSource] = &[
+    SkillSource { title: "Motion Canvas", about: "Animate diagrams and narrated sequences with Motion Canvas.", repo: "https://github.com/motion-canvas/motion-canvas", guide: Some(("motion-canvas", "Split the scene into named cues. Keep references to animated nodes, sequence dependent transitions and run independent moves together. Check scrubbing across cues and render a short segment at delivery resolution to catch clipped labels or audio drift.")) },
+    SkillSource { title: "Motion", about: "Browse Motion’s repository maintenance skills for fixing and improving its code.", repo: "https://github.com/motiondivision/motion", guide: None },
+    SkillSource { title: "Ola", about: "Smooth changing numeric targets with Ola.", repo: "https://github.com/franciscop/ola", guide: Some(("ola", "Keep one interpolator alive across input events. Update its target on input and sample it during painting. Test rapid reversals and idle settling, and stop requesting frames once the visible value has settled.")) },
+    SkillSource { title: "Anime.js", about: "Build DOM and SVG timelines with Anime.js.", repo: "https://github.com/juliangarnier/anime", guide: Some(("anime-js", "Check the installed major version before choosing imports and timeline syntax. Give each animated property one owner. Test interruption and replay from the middle, and restore transformed elements on teardown.")) },
+    SkillSource { title: "Manim", about: "Render mathematical explanations with Manim Community Edition.", repo: "https://github.com/ManimCommunity/manim", guide: Some(("manim", "Plan transitions around stable mathematical objects. Keep matching terms separate when transforming formulas. Render a low-quality preview to check LaTeX dependencies, label collisions and reading time before the final export.")) },
+    SkillSource { title: "Shifty", about: "Tween JavaScript values with Shifty.", repo: "https://github.com/jeremyckahn/shifty", guide: Some(("shifty", "Separate the interpolated state from rendering. Track each tween so a replacement can start at its current value. Exercise cancellation and completion separately and verify stale callbacks cannot reset newer state.")) },
+    SkillSource { title: "Two.js", about: "Create and animate vector scenes with Two.js.", repo: "https://github.com/jonobr1/two.js", guide: Some(("two-js", "Choose the renderer around the target output. Group shapes in local coordinates and update existing objects on each tick. Check resize, pixel density and disposal by mounting the scene twice.")) },
+    SkillSource { title: "Lottie Web", about: "Play and control exported Lottie animations in the browser.", repo: "https://github.com/airbnb/lottie-web", guide: Some(("lottie-web", "Check the JSON asset paths and renderer support for masks and effects. Wait for readiness before seeking. Test a paused frame and loop boundary, respect reduced motion and destroy players on unmount.")) },
+    SkillSource { title: "TweenJS", about: "Sequence property animations with CreateJS TweenJS.", repo: "https://github.com/CreateJS/TweenJS", guide: Some(("tweenjs", "Identify who drives the ticker before adding an update loop. Keep overlapping tweens from writing the same property. Test pause, resume and scene removal for duplicate callbacks.")) },
+    SkillSource { title: "LUME", about: "Build interactive 3D web scenes with LUME.", repo: "https://github.com/lume/lume", guide: Some(("lume", "Map the scene hierarchy and distinguish element sizing from world transforms. Verify camera framing after resize and asset loading. Remove input listeners and render tasks when elements leave the page.")) },
+    SkillSource { title: "gifenc", about: "Encode animated GIFs from RGBA frames using gifenc.", repo: "https://github.com/mattdesl/gifenc", guide: Some(("gifenc", "Choose a shared palette for stable colors or per-frame palettes for changing scenes. Map pixels to palette indices and reserve transparency deliberately. Decode the result and check frame delays, disposal and loop seams.")) },
+    SkillSource { title: "Konva", about: "Build editable canvas scenes with Konva.", repo: "https://github.com/konvajs/konva", guide: Some(("konva", "Separate static and interactive layers. Convert pointer coordinates through the inverse scene transform for zoomed editing. Test drag, resize and undo after panning and verify export at the requested pixel ratio.")) },
+    SkillSource { title: "Remotion skills", about: "Build React videos, captions and compositions with Remotion.", repo: "https://github.com/remotion-dev/skills", guide: None },
+];
+
+pub const GAME_STUDIO: &[SkillSource] = &[
+    SkillSource { title: "Claude Code Game Studios", about: "Browse game production workflows for planning, design, engineering and review.", repo: "https://github.com/Donchitos/Claude-Code-Game-Studios", guide: None },
+    SkillSource { title: "Game development agent skills", about: "Explore game development skills by discipline, engine and production task.", repo: "https://github.com/gamedev-skills/awesome-gamedev-agent-skills", guide: None },
+    SkillSource { title: "Unity MCP", about: "Browse skills for working with Unity through MCP and importing Blender assets.", repo: "https://github.com/CoplayDev/unity-mcp", guide: None },
+    SkillSource { title: "Godot MCP", about: "Work with Godot projects through the Godot MCP server.", repo: "https://github.com/Coding-Solo/godot-mcp", guide: Some(("godot-mcp", "Confirm the connected project and Godot version. Inspect available server tools and scene ownership before changing nodes. Run the affected scene and check debugger output and saved resources after reopening.")) },
+    SkillSource { title: "Blender MCP", about: "Edit Blender scenes through an MCP connection.", repo: "https://github.com/ahujasid/mcp-for-blender", guide: Some(("blender-mcp", "Confirm the open blend file and target collection. Record object names, transforms and units before edits. Check the result in a viewport capture and verify modifiers and linked data remain intact.")) },
+    SkillSource { title: "Phaser", about: "Explore Phaser skills for scenes, input, animation and gameplay systems.", repo: "https://github.com/phaserjs/phaser", guide: None },
+    SkillSource { title: "Bevy", about: "Build games with Bevy’s Rust entity component system.", repo: "https://github.com/bevyengine/bevy", guide: Some(("bevy", "Match examples to the locked Bevy version. Decide which systems need fixed steps and express dependencies with explicit ordering. Test state re-entry for duplicate entities and check query conflicts on startup.")) },
+    SkillSource { title: "Three.js", about: "Build and optimize interactive WebGL scenes with Three.js.", repo: "https://github.com/mrdoob/three.js", guide: Some(("three-js", "Keep camera aspect and drawing buffer size synchronized. Check material color spaces and scene lighting separately. Measure draw calls and texture counts before and after scene changes and dispose resources owned by the departing scene.")) },
+    SkillSource { title: "Three.js game skills", about: "Browse Three.js workflows for game mechanics, 3D generation and graphics.", repo: "https://github.com/majidmanzarpour/threejs-game-skills", guide: None },
+    SkillSource { title: "ComfyUI", about: "Prepare reproducible ComfyUI workflows for game assets.", repo: "https://github.com/Comfy-Org/ComfyUI", guide: Some(("comfyui", "Identify the graph format, model filenames and custom node dependencies. Record seed, dimensions and sampling settings. Validate one output for framing and alpha before batching, and preserve the working graph alongside the asset.")) },
+    SkillSource { title: "Blender skills", about: "Explore Blender modeling, animation and add-on development skills.", repo: "https://github.com/EL4CTEO/blender-skills", guide: None },
+    SkillSource { title: "TRELLIS.2", about: "Prepare image-to-3D assets with TRELLIS.2.", repo: "https://github.com/microsoft/TRELLIS.2", guide: Some(("trellis-2", "Check the available runtime and GPU budget before choosing resolution. Test one isolated subject with a readable silhouette. Inspect exported geometry, UVs, texture channels and scale in the target engine before batching.")) },
+    SkillSource { title: "Tiled", about: "Build tile maps and integrate Tiled exports.", repo: "https://github.com/mapeditor/tiled", guide: Some(("tiled", "Match the loader to map orientation, layer encoding and external tilesets. Decode tile flip flags before resolving IDs against firstgid. Verify a flipped tile, a collision object and an offset layer in the game.")) },
+    SkillSource { title: "LDtk", about: "Design levels and import LDtk worlds into a game.", repo: "https://github.com/deepnight/ldtk", guide: Some(("ldtk", "Check whether levels are embedded or external. Preserve stable instance identifiers and apply world and layer offsets once. Validate IntGrid collisions and entity references across a level boundary.")) },
+    SkillSource { title: "AI game devtools", about: "Compare AI tools for a specific game asset pipeline.", repo: "https://github.com/Yuan-ManX/ai-game-devtools", guide: Some(("ai-game-devtools", "Filter candidates by asset type, engine import format and local or hosted execution. Check current licensing and data handling at each original project. Compare a representative export on editability and cleanup effort.")) },
+    SkillSource { title: "MagicTools", about: "Find game development tools and assets for a production task.", repo: "https://github.com/ellisonleao/magictools", guide: Some(("magictools", "Start with the production bottleneck and target platforms. Follow directory entries to maintained upstream projects. Compare supported versions, export formats and licensing, and flag any manual conversion steps.")) },
+    SkillSource { title: "3D resources", about: "Find reusable 3D models, materials and environment resources.", repo: "https://github.com/devanshutak25/3d-resources", guide: Some(("3d-resources", "Filter by target renderer, triangle budget and texture requirements. Verify each asset’s license at its original page and record attribution. Check scale, axes and material channels with one import before recommending a collection.")) },
+    SkillSource { title: "Awesome GameDev", about: "Research engines, libraries and learning resources for a game.", repo: "https://github.com/Calinou/awesome-gamedev", guide: Some(("awesome-gamedev", "Narrow the directory by platform, language and project constraints. Verify compatibility against upstream releases. Distinguish tutorials from reusable code and summarize integration costs for the strongest candidates.")) },
+    SkillSource { title: "jsfxr", about: "Synthesize retro game sound effects with jsfxr.", repo: "https://github.com/chr15m/jsfxr", guide: Some(("jsfxr", "Tune the amplitude envelope and pitch sweep around the gameplay cue. Keep reproducible parameter sets for variants. Compare levels during rapid repeated playback and check exported audio for clipping or abrupt tails.")) },
+];
+
+impl SkillSource {
+    /// Local instructions for projects that don't ship their own skills.
+    pub fn preview(&self) -> Option<Found> {
+        let (slug, steps) = self.guide?;
+        let name = format!("tandem-{slug}");
+        let body = format!("---\nname: {name}\ndescription: {}\n---\n\n# {} · Tandem guide\n\n{steps}\n\nProject reference: {}\n", self.about, self.title, self.repo);
+        Some(Found { name, desc: self.about.into(), dir: None, body })
+    }
+}
+
 
 /// Where to find more, for the user to browse themselves.
 pub const DIRECTORY: &str = "https://www.claudemod.com/browse?category=skill";
@@ -113,7 +163,7 @@ pub fn parse_github(link: &str) -> Option<Source> {
 pub struct Found {
     pub name: String,
     pub desc: String,
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
     pub body: String,
 }
 
@@ -168,7 +218,7 @@ fn find_skills(dir: &Path, depth: u32, out: &mut Vec<Found>) {
         let (name, desc) = front(&body);
         let name = name.filter(|n| crate::ui::prefs::valid_name(n)).unwrap_or(fallback);
         if crate::ui::prefs::valid_name(&name) {
-            out.push(Found { name, desc: desc.unwrap_or_default(), dir: dir.to_path_buf(), body });
+            out.push(Found { name, desc: desc.unwrap_or_default(), dir: Some(dir.to_path_buf()), body });
         }
         return;
     }
@@ -220,6 +270,24 @@ pub fn front(body: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_sources_and_guide_previews() {
+        assert_eq!((ANIMATION.len(), GAME_STUDIO.len()), (13, 19));
+        let mut repos = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for source in ANIMATION.iter().chain(GAME_STUDIO) {
+            assert!(repos.insert(parse_github(source.repo).unwrap().slug));
+            if let Some(skill) = source.preview() {
+                assert!(skill.dir.is_none());
+                assert!(crate::ui::prefs::valid_name(&skill.name));
+                assert!(names.insert(skill.name.clone()));
+                assert!(skill.body.contains(source.repo));
+                assert_eq!(front(&skill.body), (Some(skill.name), Some(skill.desc)));
+            }
+        }
+        assert_eq!(names.len(), 24);
+    }
 
     #[test]
     fn github_links_are_understood() {

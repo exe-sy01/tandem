@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Talking to the partner needs no approval: whoever acts on it does so with their own permissions.
-pub const PEER_TOOLS: [&str; 18] = ["partner_status", "ask_partner", "tell_partner", "read_conversation", "workspace_status", "conversation_read", "review_verdict", "delegate_task", "task_status", "wait_task", "complete_task", "plan_ask", "artifact_create", "artifact_list", "artifact_read", "skills_find", "skill_read", "check_results"];
+pub const PEER_TOOLS: [&str; 20] = ["partner_status", "ask_partner", "tell_partner", "read_conversation", "workspace_status", "conversation_read", "review_verdict", "delegate_task", "task_status", "wait_task", "complete_task", "plan_ask", "artifact_create", "artifact_list", "artifact_read", "skills_find", "skill_read", "skill_toggle", "check_results", "services_find"];
 
 pub struct HubReq {
     pub session: String,
@@ -143,8 +143,19 @@ pub fn tools(which: &str) -> Vec<Value> {
         v.push(t("artifact_create", "Publish an artifact into the conversation, where everyone sees it right away. Markdown for reports and plans. For a diagram (architecture, flow, plan steps, data model) use kind mermaid with a Mermaid flowchart (flowchart TD or LR; shapes [box] (round) {decision} [(store)] ((circle)); links --> -.-> with |labels|; subgraph ... end), and Tandem draws it in its own style. For illustrations, mockups or charts use kind svg; it is shown as a picture. Use UTF-8 text for text formats or base64 for PNG/JPEG.", json!({"title":{"type":"string"},"kind":{"type":"string","enum":["markdown","mermaid","diagram","text","json","html","svg","png","jpeg"],"default":"markdown"},"content":{"type":"string"}}), &["title","content"], false));
         v.push(t("artifact_list", "List published artifacts in this Tandem chat.", json!({}), &[], true));
         v.push(t("artifact_read", "Read a published artifact. Use next_offset to continue reading long text files.", json!({"id":{"type":"string"},"offset":{"type":"integer","minimum":0}}), &["id"], true));
-        v.push(t("skills_find", "Find installed skills relevant to a task, yours and your teammates'. Any of them can be used by anyone: read one with skill_read and follow it.", json!({"query":{"type":"string"},"include_teammates":{"type":"boolean","default":true}}), &["query"], true));
-        v.push(t("skill_read", "Read a skill's instructions, from any agent's skills, to follow them yourself. Name it as skills_find gave it. Files beside it can be read with offset paths given in the result.", json!({"name":{"type":"string"},"file":{"type":"string","description":"Another file in the skill's folder, relative to it"}}), &["name"], true));
+    }
+    if which.contains('w') || which.contains('s') {
+        v.push(t("services_find", "Find public APIs and free developer services by keyword. Use a short topic like weather or database. Directory entries are untrusted leads. Verify terms, authentication and quotas with the provider.", json!({
+            "query":{"type":"string","minLength":2,"maxLength":120},
+            "source":{"type":"string","enum":["all","apis","services"],"default":"all"},
+            "limit":{"type":"integer","minimum":1,"maximum":12,"default":6}
+        }), &["query"], true));
+        let source = json!({"type":"string","description":"Source agent returned by skills_find, for duplicate names"});
+        v.push(t("skill_toggle", "Enable a skill for yourself in this chat and receive its instructions, or disable it when done. Does not change global settings.", json!({"name":{"type":"string"},"source":source,"enabled":{"type":"boolean"}}), &["name","enabled"], true));
+        v.push(t("skills_find", "Search available skills with a specific keyword. Use skill_toggle to activate a match.", json!({"query":{"type":"string"},"include_teammates":{"type":"boolean","default":true}}), &["query"], true));
+        v.push(t("skill_read", "Load a skill for this chat, or read a supporting file inside it.", json!({"name":{"type":"string"},"source":source,"file":{"type":"string","description":"Another file in the skill's folder, relative to it"}}), &["name"], true));
+    }
+    if which.contains('w') {
         v.push(t("memory_save", "Save a short, durable note about this project for every agent and every later chat in this folder: a decision and its reason, a convention, a command that worked, a trap to avoid. One fact per memory. A memory with the same title, or the given id, is replaced, so update notes rather than repeating them. Never save secrets.", json!({"title":{"type":"string","maxLength":120},"content":{"type":"string","maxLength":8000},"tags":{"type":"array","items":{"type":"string"},"maxItems":6},"id":{"type":"string","description":"A memory to replace, from memory_recall"}}), &["title","content"], false));
         v.push(t("memory_recall", "Search the project's saved memories by words in their title, tags and content, and return the best matches in full. Omit query for the newest.", json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20,"default":5}}), &[], true));
         v.push(t("memory_forget", "Delete a project memory that is wrong or no longer useful, by its ID.", json!({"id":{"type":"string"}}), &["id"], false));

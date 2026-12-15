@@ -21,6 +21,18 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 
 </details>
 
+## APIs and developer services
+
+Search **Settings → Add-ons → APIs & services** with a short keyword such as `weather` or `PostgreSQL`.
+Tool-enabled agents can use `services_find` in chats and projects when they need an external provider.
+Use `source` values `apis`, `services` or `all` to narrow the search.
+
+Tandem downloads the [Public APIs](https://github.com/public-apis/public-apis) and
+[Free for Dev](https://github.com/ripienaar/free-for-dev) directories on demand and searches them locally.
+Each directory is cached for 24 hours. Offline mode uses the cache, and older results carry a warning.
+Search does not contact listed services or create accounts. Check the provider's current terms, pricing and
+quota before integrating it.
+
 ## Model connections
 
 In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
@@ -79,7 +91,11 @@ builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). 
 - **Plan together** invites the selected agents to contribute before implementation. Reply to questions in the shared plan, including follow-ups linked to earlier answers. Approve the resulting draft to save it or start implementation.
 - **Project** stores a shared brief, build and launch instructions, and agent defaults per source folder. It shows published artifacts, imported evidence, and results of user-configured checks against pinned review revisions. Enable checks before review in the preset to run them automatically.
 - **Steer** appears when one busy agent is targeted and the composer has a text draft. Tandem confirms delivery or preserves the correction for a later turn.
-- **Skills and reload** suggest matching enabled skills in context and expose them through `skills_find`. Type `/reload` to refresh provider plugins and MCP servers after active turns, or `/reload skills` to refresh the skill catalogue.
+- **Active skills** appear above the message box under the agent using them, newest first. Hover over a row to see whose library each skill came from. The row disappears when the agent releases its last skill.
+- **Skills used** appears beneath each finished reply that loaded skills. The names stay with the reply after the agent disables a skill or you reopen the chat. Older chats show names where successful tool calls were recorded.
+- **Skills** are set per chat and agent. Open the composer sliders and click a model. **On demand** lets the agent search with `skills_find`, activate a matching skill with `skill_toggle` and read supporting files with `skill_read`. You can remove active skills from the same menu. **Provider defaults** restores native discovery and suggestions. **Off** blocks Tandem skill access. Global exclusions and teammate sharing settings still apply.
+- Claude’s native slash commands require **Provider defaults**. Codex gets thread-local skill overrides. External ACP clients can still supply their own skills. Text-only API connections cannot call skill tools. Mode changes apply on the next turn and leave existing history intact.
+- **Reload** refreshes provider plugins and MCP servers after active turns with `/reload`. Use `/reload skills` to refresh the skill catalogue.
 
 ## Layout
 
@@ -96,6 +112,19 @@ builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). 
 | `src/ui/` | Interface |
 
 Chats and settings live in `%APPDATA%\Tandem`.
+
+### Windows updates
+
+Release builds named `Tandem.exe` check the public [current release](https://github.com/exe-sy01/tandem/releases/tag/current)
+on startup. Under **Settings → General → Updates**, you can check manually, switch off startup checks,
+or enable automatic installation. By default Tandem asks you to install an available update.
+Reopen the app when you're ready. A backup named `Tandem.old.<id>.exe` stays beside the updated app.
+
+To publish an update, build with `.\build.ps1` and replace the `Tandem.exe` asset on the `current` release.
+Tandem looks for a different SHA-256 digest and an asset updated after the running build was compiled.
+Keep the build machine's clock accurate and upload only newer builds to this tag.
+Tandem verifies size and SHA-256 against GitHub metadata before installation. It trusts the repository's
+release publishers. Debug builds, harness builds, Design Preview and `TANDEM_OFFLINE` skip updates.
 
 `.\build.ps1 test` runs the tests. `--features harness` adds the screenshot and scripted-message hooks used for
 checking the interface.
