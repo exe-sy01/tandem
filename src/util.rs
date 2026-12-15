@@ -353,7 +353,9 @@ pub fn talk_dir() -> String {
 }
 pub fn is_talk_dir(p: &str) -> bool {
     let n = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
-    n(p) == n(&talk_dir())
+    // Drawing a project name must not create or check directories on every frame.
+    static TALK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    n(p) == *TALK.get_or_init(|| n(&data_dir().join("talk").to_string_lossy()))
 }
 /// What a chat's folder is called in the sidebar and title bar.
 pub fn place(cwd: &str) -> String {

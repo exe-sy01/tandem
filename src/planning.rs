@@ -10,6 +10,42 @@ pub struct PlanRoom {
     asked: usize,
     active: Option<PlanTurn>,
     pub draft: String,
+    /// The plan split into steps that can run as tasks, from the synthesis.
+    pub tasks: Vec<PlanTask>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PlanTask {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    /// Steps that must be done first, by ID.
+    pub after: Vec<String>,
+    pub owner: Option<Agent>,
+}
+
+/// Steps in order, each depending only on earlier ones, so they can never wait on each other.
+fn parse_tasks(args: &Value, team: &[Agent]) -> Result<Vec<PlanTask>, String> {
+    let list = args["tasks"].as_array().filter(|l| !l.is_empty() && l.len() <= 20).ok_or("Give between 1 and 20 tasks.")?;
+    let mut tasks: Vec<PlanTask> = vec![];
+    for t in list {
+        let id = t["id"].as_str().unwrap_or("").trim();
+        let title = t["title"].as_str().unwrap_or("").trim();
+        let detail = t["detail"].as_str().unwrap_or("").trim();
+        if id.is_empty() || id.len() > 16 || title.is_empty() || title.len() > 120 || detail.len() > 4000 {
+            return Err("Each task needs an ID of up to 16 characters, a title of up to 120, and details of up to 4,000.".into());
+        }
+        if tasks.iter().any(|x| x.id.eq_ignore_ascii_case(id)) { return Err(format!("Task ID {id} is used twice.")); }
+        let mut after = vec![];
+        for d in t["depends_on"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let known = tasks.iter().find(|x| x.id.eq_ignore_ascii_case(d)).ok_or_else(|| format!("Task {id} depends on {d}, which must be listed before it."))?;
+            if !after.contains(&known.id) { after.push(known.id.clone()); }
+        }
+        let owner = t["owner"].as_str().and_then(Agent::named).filter(|a| team.contains(a));
+        let detail = if detail.is_empty() { title } else { detail };
+        tasks.push(PlanTask { id: id.into(), title: title.into(), detail: detail.into(), after, owner });
+    }
+    Ok(tasks)
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -30,7 +66,8 @@ pub struct PlanQuestion {
 impl PlanRoom {
     fn status(&self) -> Value {
         json!({"questions":self.questions,"contributions":self.notes,"draft":self.draft,
-            "status":if !self.draft.is_empty() { "awaiting_approval" } else if self.active.is_some() { "planning" } else { "awaiting_answers" }})
+            "tasks":self.tasks,
+        "status":if !self.draft.is_empty() { "awaiting_approval" } else if self.active.is_some() { "planning" } else { "awaiting_answers" }})
     }
 
     fn ask(&mut self, agent: Agent, args: &Value) -> Result<Value, String> {
@@ -78,6 +115,20 @@ impl Engine {
         Ok(json!({"structured":response}))
     }
 
+    /// The synthesis splits the plan into tasks that can run across the team.
+    pub(super) fn plan_tasks(&mut self, i: usize, agent: Agent, args: &Value) -> Result<Value, String> {
+        let s = &mut self.sessions[i];
+        if !s.run[agent.i()].planning || !s.busy(agent) {
+            return Err("Only the agent writing the plan can set its tasks.".into());
+        }
+        let flow = s.flow.as_mut().filter(|f| f.kind == Flow::Plan && f.expect == agent && matches!(f.plan.active, Some(PlanTurn::Synthesis)))
+            .ok_or("Set the plan's tasks while you write the final plan.")?;
+        flow.plan.tasks = parse_tasks(args, &flow.team)?;
+        let n = flow.plan.tasks.len();
+        self.checkpoint_flow(i);
+        Ok(json!({"structured":{"tasks":n,"message":"Saved. The user can run the plan as these tasks once they approve it."}}))
+    }
+
     pub fn plan_answer(&mut self, i: usize, id: &str, answer: &str) {
         let answer = answer.trim();
         if answer.is_empty() || answer.len() > 4000 { return; }
@@ -122,7 +173,7 @@ impl Engine {
             PlanTurn::Questions => "Do not plan yet. First find out what you need from the user: ask up to three short, concrete questions with plan_ask, each one whose answer would change the plan, with options where they help. Skip anything a teammate already asked. Then finish with one line saying what you asked, or that you need nothing.",
             PlanTurn::Contribution => "Contribute your own approach, constraints, trade-offs, and concrete checks. Ask the user only questions whose answers change the plan.",
             PlanTurn::FollowUp(_) => "Incorporate the user's answer. If it raises another consequential question, ask it using the answered question's ID as parent_id.",
-            PlanTurn::Synthesis => "Produce one actionable Markdown plan for the user to review. Include scope, steps, decisions, and acceptance checks. Ask any remaining blocking question through plan_ask.",
+            PlanTurn::Synthesis => "Produce one actionable Markdown plan for the user to review. Include scope, steps, decisions, and acceptance checks. Ask any remaining blocking question through plan_ask. If the work splits into separate pieces, also call plan_tasks with those steps as tasks: a short ID, a title, what done means, the earlier tasks each depends on, and the teammate best suited to it. Tasks that do not depend on each other run at the same time, so keep tasks that touch the same files in sequence.",
         };
         let notes = room.notes.iter().rev().take(10)
             .map(|(agent, note)| format!("{}: {}", agent.name(), util::clip(note, 1600)))

@@ -86,6 +86,12 @@ pub struct PeerTask {
     pub resumed: bool,
     pub result: String,
     pub updated: i64,
+    /// Tasks that must be completed first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    /// The approved plan this task is a step of, by artifact ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
 }
 
 impl PeerTask {
@@ -98,6 +104,12 @@ impl PeerTask {
             "state": self.state,
             "updated_at": self.updated,
         });
+        if !self.after.is_empty() {
+            status["depends_on"] = json!(self.after);
+        }
+        if let Some(board) = &self.board {
+            status["plan_artifact"] = json!(board);
+        }
         if result {
             status["message"] = json!(self.message);
             status["result"] = json!(self.result);

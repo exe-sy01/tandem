@@ -5,9 +5,9 @@ use super::theme::{Theme, bold, mix};
 use super::widgets::*;
 use crate::engine::{AGREED, APPROVED, Engine, Outgoing, State, clean_tags};
 use crate::model::*;
-use crate::layout::Template;
 #[path="chat_layout.rs"]
 mod layout;
+pub(super) use layout::avatar;
 use crate::util;
 use crate::work::TaskState;
 use egui::*;
@@ -22,10 +22,15 @@ pub struct Chat {
     open: HashSet<String>,
     epoch: u64,
     session: String,
+    // The talk directory check can create directories. Do it only when the path changes.
+    project: (String, Option<String>),
     pub focus: bool,
     pub jump: bool,
     /// Test hook: start at the beginning of the chat.
     pub top: bool,
+    /// Harness: open the next question card on this page.
+    #[cfg(feature = "harness")]
+    pub test_question_page: Option<usize>,
     files: Arc<std::sync::Mutex<(String, Vec<String>)>>,
     pick: usize,
     names: [Vec<ModelInfo>; N],
@@ -37,9 +42,9 @@ pub struct Chat {
     pub find: Find,
     pins_open: bool,
     model_controls: bool,
-    grouped: Option<(u64,usize,bool,Arc<Vec<Group>>)>,
-    folded_cards: HashSet<String>,
-    reading_large: bool,
+    grouped: Option<(u64, usize, Arc<Vec<Group>>)>,
+    /// Start an entrance only for newly appended turns, never for each streamed token.
+    arriving: Option<(usize, f64)>,
     /// Small pictures of attached images, by path.
     thumbs: HashMap<String, Option<TextureHandle>>,
     /// A chat just made by forking, for the app to open.
@@ -97,14 +102,13 @@ enum Art {
 enum Group {
     One(usize),
     Turn(Agent, Vec<usize>),
-    Many(Vec<(Agent, Vec<usize>)>),
 }
 
-/// Each agent's turn is one block. Turns that ran at the same time sit side by side.
+/// Parallel replies stay grouped by author in order of first appearance. Each has
+/// its own height estimate, so a streaming reply cannot invalidate its siblings.
 fn groups(items: &[Item]) -> Vec<Group> {
     let mut out: Vec<Group> = vec![];
     let mut at: HashMap<(Agent, u64), usize> = HashMap::new();
-    let mut k = 0;
     for (i, it) in items.iter().enumerate() {
         match it.author.agent() {
             Some(a) => {
@@ -127,28 +131,7 @@ fn groups(items: &[Item]) -> Vec<Group> {
             None => out.push(Group::One(i)),
         }
     }
-    let mut merged = vec![];
-    while k < out.len() {
-        let together = |x: &Vec<usize>, y: &Vec<usize>| {
-            items[x[0]].turn == items[y[0]].turn && items[x[0]].turn > 0 || y[0] < *x.last().unwrap() && (*y.last().unwrap() > *x.last().unwrap() || y.len() > 1)
-        };
-        let mut side: Vec<(Agent, Vec<usize>)> = vec![];
-        while let Some(Group::Turn(a, y)) = out.get(k + side.len()) {
-            if !side.is_empty() && (side.iter().any(|x| x.0 == *a) || !side.iter().any(|x| together(&x.1, y))) {
-                break;
-            }
-            side.push((*a, y.clone()));
-        }
-        if side.len() > 1 {
-            k += side.len();
-            side.sort_by_key(|x| x.0.i());
-            merged.push(Group::Many(side));
-            continue;
-        }
-        merged.push(out[k].clone());
-        k += 1;
-    }
-    merged
+    out
 }
 
 impl Chat {
@@ -169,59 +152,71 @@ impl Chat {
             self.session = id.into();
             self.heights.clear();
             self.grouped = None;
-            self.folded_cards.clear();
+            self.arriving = None;
+            #[cfg(feature = "harness")]
+            if super::hook("TANDEM_POPUP").is_some() {
+                self.model_controls = true;
+            }
+            self.undo = None;
+            self.editing = None;
+            self.discard = None;
+            self.asked_before = 0;
+            self.find.goto = None;
+            self.find.hits.clear();
+            self.tries = 0;
             self.md.clear();
             self.focus = true;
             self.jump = true;
             self.index(&e.sessions[si].cwd);
         }
         e.sessions[si].unread = false;
-        self.masthead(ui,t,e,si);
-        let composer = if t.layout == Template::Console {Panel::top("command-entry")} else {Panel::bottom("composer")};
-        let bottom = composer.show_separator_line(false).frame(Frame::new().fill(t.bg).inner_margin(Margin { left: 20, right: 20, top: 4, bottom: 16 }));
-        bottom.show(ui, |ui| self.composer(ui, t, e, si));
+        let cwd = &e.sessions[si].cwd;
+        if self.project.0 != *cwd {
+            self.project = (cwd.clone(), (!util::is_talk_dir(cwd)).then(|| util::base_name(cwd)));
+        }
+        self.team = e.team();
+        self.masthead(ui, t, e, si);
+        let inset = if ui.available_width() < 580.0 { 12 } else { 22 };
+        let room = ui.available_height();
+        Panel::bottom("composer")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(t.bg).inner_margin(Margin { left: inset, right: inset, top: 6, bottom: inset }))
+            .show(ui, |ui| self.composer(ui, t, e, si, room));
         self.find_bar(ui, t, e, si);
         self.pins_bar(ui, t, e, si);
-        let mut reading = *t;
-        if t.layout == Template::Folio && self.reading_large { reading.size += 3.; }
-        self.transcript(ui, &reading, e, si, open_file);
+        self.transcript(ui, t, e, si, open_file);
         self.confirm_undo(ui, t, e, si);
     }
 
     fn transcript(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, open_file: &mut Option<String>) {
         let mut acts: Vec<Act> = self.pending_edit.take().map(Act::Edit).into_iter().collect();
-        let (think, expand, compact, cw) = (e.set.show_thinking, e.set.expand_tools, e.set.compact_tools, t.layout.reading_width(e.set.chat_width));
+        let (think, expand, compact, cw) = (e.set.show_thinking, e.set.expand_tools, e.set.compact_tools, e.set.chat_width);
         for a in Agent::ALL {
             if self.names[a.i()].len() != e.models[a.i()].len() {
                 self.names[a.i()] = e.models[a.i()].clone();
             }
         }
-        let team = e.team();
-        self.team = team.clone();
         let s = &e.sessions[si];
-        if s.items.is_empty() {
-            let h = ui.available_height();
-            ui.add_space((h * 0.3).max(10.0));
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    let w = ui.available_width();
-                    ui.add_space(w / 2.0 - 16.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(32.0, 20.0), Sense::hover());
-                    let n = team.len() as f32;
-                    for (k, a) in team.iter().enumerate() {
-                        ui.painter().circle_filled(r.center() + vec2((k as f32 - (n - 1.0) / 2.0) * 12.0, 0.0), 9.0, t.agent(*a).gamma_multiply(if k == 0 { 1.0 } else { 0.85 }));
-                    }
-                });
-                ui.add_space(8.0);
-                if s.cfg.talk {
-                    ui.label(RichText::new("What's on your mind?").font(t.b(7.0)));
-                    ui.label(txt("Talk it through with everyone. Switch to Code when you are ready to build.", t, -1.0, t.muted));
-                } else {
-                    ui.label(RichText::new("What are we working on?").font(t.b(7.0)));
-                    ui.label(txt(&s.cwd, t, -1.0, t.muted));
-                }
-            });
+        let size = s.items.len();
+        if !self.grouped.as_ref().is_some_and(|(rev, len, _)| (*rev, *len) == (s.grouping_revision, size)) {
+            if t.anim && let Some((_, old, _)) = &self.grouped && *old < size {
+                self.arriving = Some((*old, ui.input(|i| i.time)));
+            }
+            self.grouped = Some((s.grouping_revision, size, Arc::new(groups(&s.items))));
+        }
+        let plan_panel = e.set.plan_open && !e.set.dock_open;
+        let plan_in_chat = !plan_panel || super::project::waiting(s).0 > 0;
+        if size == 0 && !s.any_busy() && s.flow.is_none() {
+            self.welcome(ui, t, s);
             return;
+        }
+        let gs = self.grouped.as_ref().unwrap().2.clone();
+        let arrival = self.arriving.and_then(|(index, start)| {
+            let progress = ((ui.input(|i| i.time) - start) / 0.19).clamp(0., 1.) as f32;
+            (t.anim && progress < 1.).then_some((index, 1. - 0.65 * (1. - progress).powi(3)))
+        });
+        if arrival.is_none() {
+            self.arriving = None;
         }
         let mut area = ScrollArea::vertical().id_salt(("chat", &s.id)).auto_shrink([false, false]).stick_to_bottom(!self.find.open);
         if self.top {
@@ -229,32 +224,17 @@ impl Chat {
         } else if std::mem::take(&mut self.jump) {
             area = area.vertical_scroll_offset(1e9);
         }
-        area.show(ui, |ui| {
+        let scrolled = area.show(ui, |ui| {
             let full = ui.available_width();
-            let board = t.layout == Template::Mosaic;
-            let size = s.items.len();
-            if !self.grouped.as_ref().is_some_and(|(rev,len,b,_)| (*rev,*len,*b) == (s.grouping_revision,size,board)) {
-                let groups = if board {layout::board_groups(&s.items)} else {groups(&s.items)};
-                self.grouped = Some((s.grouping_revision,size,board,Arc::new(groups)));
-            }
-            let gs = self.grouped.as_ref().unwrap().3.clone();
-            ui.add_space(14.0);
+            let w = (full - if full < 580.0 { 24.0 } else { 44.0 }).min(cw).max(1.);
+            let gutter = ((full - w) / 2.0).max(0.0);
+            ui.add_space(t.gap * 2.5);
             for g in gs.iter() {
-                // As many side by side as stay readable, the rest below them.
-                // Replies read one under another, like a group chat; only the board sets them side by side.
-                let n = if let Group::Many(v) = g { v.len() } else { 1 };
-                let cols = if t.layout != Template::Mosaic { 1 } else { n.min(((full - 40.0) / 310.) as usize).max(1) };
-                let cols = if n == 4 && cols == 3 { 2 } else { cols };
-                let wide = cols > 1;
-                let w = if wide { (full - 40.0).min(cw * 0.95 * cols as f32) } else { (full - 40.0).min(cw) };
-                let (key, idx): (&str, std::borrow::Cow<'_, [usize]>) = match g {
-                    Group::One(i) => (&s.items[*i].id, std::slice::from_ref(i).into()),
-                    Group::Turn(_, v) => (&s.items[v[0]].id, v.as_slice().into()),
-                    Group::Many(v) => {
-                        let all: Vec<usize> = v.iter().flat_map(|x| x.1.iter().copied()).collect();
-                        (&s.items[*all.iter().min().unwrap()].id, all.into())
-                    }
+                let idx: &[usize] = match g {
+                    Group::One(i) => std::slice::from_ref(i),
+                    Group::Turn(_, v) => v,
                 };
+                let key = &s.items[idx[0]].id;
                 let live = idx.iter().any(|i| s.items[*i].live) || idx.last().is_some_and(|l| *l + 1 >= s.items.len());
                 let target = self.find.goto.is_some_and(|g| idx.contains(&g));
                 let found = self.find.open && self.find.hits.get(self.find.cur).is_some_and(|h| idx.contains(h));
@@ -269,54 +249,26 @@ impl Chat {
                     ui.allocate_space(vec2(full, *h));
                     continue;
                 }
-                let key = key.to_string();
                 let r = ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(((full - w) / 2.0).max(0.0));
-                    ui.vertical(|ui| {
+                    ui.add_space(gutter);
+                    ui.push_id(key, |ui| ui.vertical(|ui| {
                         ui.set_width(w);
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some((first, opacity)) = arrival && idx[0] >= first && top <= ui.clip_rect().bottom() {
+                            ui.multiply_opacity(opacity);
+                            ui.ctx().request_repaint();
+                        }
                         match g {
                             Group::One(i) => self.user(ui, t, s, *i, &mut acts),
-                            Group::Turn(a, v) => self.styled_turn(ui, t, s, *a, v, think, expand, compact, &mut acts),
-                            Group::Many(all) if cols == 1 => {
-                                let mut all = all.clone();
-                                all.sort_by_key(|x| x.1[0]);
-                                for (r, (ag, v)) in all.iter().enumerate() {
-                                    if r > 0 {
-                                        ui.add_space(t.gap * 2.2);
-                                    }
-                                    self.styled_turn(ui, t, s, *ag, v, think, expand, compact, &mut acts);
-                                }
-                            }
-                            Group::Many(all) => {
-                                let each = (w - 28.0 * (cols - 1) as f32) / cols as f32;
-                                for (r, line) in all.chunks(cols).enumerate() {
-                                    if r > 0 {
-                                        ui.add_space(t.gap * 2.0);
-                                    }
-                                    ui.horizontal_top(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 0.0;
-                                        for (n, (ag, v)) in line.iter().enumerate() {
-                                            if n > 0 {
-                                                ui.add_space(28.0);
-                                            }
-                                            ui.vertical(|ui| {
-                                                ui.set_width(each);
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                self.styled_turn(ui, t, s, *ag, v, think, expand, compact, &mut acts);
-                                            });
-                                        }
-                                    });
-                                }
-                            }
+                            Group::Turn(a, v) => self.turn(ui, t, s, *a, v, think, expand, compact, &mut acts),
                         }
-                        ui.add_space(t.gap * 2.2);
-                    });
+                        ui.add_space(t.gap * 2.5);
+                    }));
                 });
-                self.heights.insert(key, (r.response.rect.height(), rev));
+                self.heights.insert(key.clone(), (r.response.rect.height(), rev));
                 if found {
-                    let l = r.response.rect.left() + ((full - w) / 2.0).max(0.0);
+                    let l = r.response.rect.left() + gutter;
                     let b = Rect::from_x_y_ranges(l - 8.0..=l + w + 8.0, r.response.rect.y_range()).expand2(vec2(0.0, 4.0));
                     ui.painter().rect_stroke(b, t.r(), Stroke::new(1.5, t.accent.gamma_multiply(0.8)), StrokeKind::Outside);
                 }
@@ -341,7 +293,7 @@ impl Chat {
                     continue;
                 }
                 ui.horizontal(|ui| {
-                    ui.add_space(((full - (full - 40.0).min(cw)) / 2.0).max(0.0));
+                    ui.add_space(gutter);
                     self.header(ui, t, s, a, true);
                     if icon(ui, t, ic::STOP, &format!("Stop {}", a.name())).clicked() {
                         acts.push(Act::Stop(a));
@@ -349,18 +301,26 @@ impl Chat {
                 });
                 ui.add_space(8.0);
             }
-            let w = (full - 40.0).min(cw);
-            ui.horizontal(|ui| {
-                ui.add_space(((full - w) / 2.0).max(0.0));
-                ui.vertical(|ui| {
-                    ui.set_width(w);
-                    if let Some(a) = super::project::plan_card(ui, t, s, &mut self.plan_answers) {
-                        acts.push(Act::Plan(a));
-                    }
+            // Pending questions belong in chat. Once the inspector shows the draft,
+            // keep just one set of approval buttons on screen.
+            if plan_in_chat && s.flow.as_ref().is_some_and(|f| f.kind == Flow::Plan) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(gutter);
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some(a) = super::project::plan_card(ui, t, s, &mut self.plan_answers) {
+                            acts.push(Act::Plan(a));
+                        }
+                    });
                 });
-            });
+            } else {
+                self.plan_answers.clear();
+            }
             ui.add_space(8.0);
         });
+        self.latest(ui, t, scrolled);
         for a in acts {
             match a {
                 Act::Toggle(id) => {
@@ -404,6 +364,7 @@ impl Chat {
                 }
                 Act::Plan(super::project::PlanAct::Answer(q, text)) => e.plan_answer(si, &q, &text),
                 Act::Plan(super::project::PlanAct::Approve(build)) => e.approve_plan(si, build),
+                Act::Plan(super::project::PlanAct::Tasks) => e.approve_plan_tasks(si),
                 Act::Link(l) => {
                     let local = !l.contains("://") && !l.starts_with("mailto:");
                     if local {
@@ -508,7 +469,8 @@ impl Chat {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(txt(ic::MAGNIFYING_GLASS, t, 0.0, t.muted));
-                let r = ui.add(TextEdit::singleline(&mut self.find.q).id(Id::unique("find-in-chat")).hint_text("Find in this chat").desired_width(260.0));
+                let width = (ui.available_width() - 215.0).clamp(68.0, 340.0);
+                let r = ui.add(TextEdit::singleline(&mut self.find.q).id(Id::unique("find-in-chat")).hint_text("Find in chat").desired_width(width));
                 if std::mem::take(&mut self.find.focus) {
                     r.request_focus();
                 }
@@ -534,6 +496,9 @@ impl Chat {
 
     fn pins_bar(&mut self, ui: &mut Ui, t: &Theme, e: &Engine, si: usize) {
         let s = &e.sessions[si];
+        if s.cfg.pinned.is_empty() {
+            return;
+        }
         let pins: Vec<(usize, &Item)> = s.items.iter().enumerate().filter(|(_, it)| s.cfg.pinned.contains(&it.id)).collect();
         if pins.is_empty() {
             return;
@@ -576,30 +541,29 @@ impl Chat {
         let pinned = s.cfg.pinned.contains(&it.id);
         match &it.body {
             Body::Text { text, to, files, .. } => {
-                let resp = Frame::new()
-                    .fill(if matches!(t.layout, Template::Folio | Template::Relay) {t.bg} else {t.raised})
-                    .stroke(if t.layout == Template::Index { Stroke::new(1.,t.line) } else { Stroke::NONE })
-                    .corner_radius(if t.layout == Template::Relay {CornerRadius::same(18)} else {t.r()})
-                    .inner_margin(Margin::symmetric(14, 10))
+                let card = Frame::new()
+                    .fill(mix(t.raised, t.accent, 0.035))
+                    .corner_radius((t.radius + 3.0) as u8)
+                    .inner_margin(Margin { left: 16, right: 14, top: 10, bottom: 14 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(strong("You", t, -1.0));
-                            let to = to.unwrap_or_default();
-                            let col = if to.many() { t.muted } else { to.agents().first().map_or(t.muted, |a| t.agent(*a)) };
-                            ui.label(txt(format!("to {}", to.label()), t, -2.0, col));
+                        let hover = ui.response().container_hovered();
+                        let more = ui.horizontal(|ui| {
+                            ui.label(RichText::new("You").font(t.b(-0.5)).color(t.accent));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(txt(util::ago(it.ts), t, -2.5, t.muted));
+                                let more = layout::actions(ui, t, &it.id, hover);
+                                ui.label(txt(util::ago(it.ts), t, -2.0, t.muted));
                                 if pinned {
-                                    ui.label(txt(ic::PUSH_PIN, t, -1.0, t.accent)).on_hover_text("Pinned: the agents are given it with every message");
+                                    ui.label(txt(ic::PUSH_PIN, t, -1.0, t.accent)).on_hover_text("Shared with the agents on every message");
                                 }
-                            });
-                        });
-                        let font = match t.layout {
-                            Template::Folio => FontId::new(t.size+3.,FontFamily::Name("editorial".into())),
-                            Template::Console => t.mono(), _ => t.f(0.5)
-                        };
-                        ui.add(Label::new(RichText::new(text).font(font).line_height(Some((t.size * 1.57).round()))).wrap().selectable(true));
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let who = to.unwrap_or_default().label();
+                                    ui.add(Label::new(txt(format!("to {who}"), t, -1.5, t.muted)).truncate()).on_hover_text(who);
+                                });
+                                more
+                            }).inner
+                        }).inner;
+                        ui.add(Label::new(RichText::new(text).font(t.f(0.5)).line_height(Some((t.size * 1.5).round()))).wrap().selectable(true));
                         if !files.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 for f in files {
@@ -614,9 +578,10 @@ impl Chat {
                                 }
                             });
                         }
-                    })
-                    .response;
-                resp.context_menu(|ui| {
+                        more
+                    });
+                let mut commands = |ui: &mut Ui| {
+                    ui.set_width(205.);
                     if menu_item(ui, t, ic::COPY, "Copy message") {
                         ui.ctx().copy_text(text.clone());
                     }
@@ -629,7 +594,9 @@ impl Chat {
                     if menu_item(ui, t, ic::GIT_BRANCH, "Fork chat from here") {
                         acts.push(Act::Fork(n));
                     }
-                });
+                };
+                Popup::menu(&card.inner).show(&mut commands);
+                card.response.container_context_menu(commands);
             }
             Body::Notice { text, error } => self.notice(ui, t, text, *error),
             _ => {}
@@ -646,15 +613,8 @@ impl Chat {
 
     fn header(&self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, a: Agent, live: bool) {
         ui.horizontal(|ui| {
-            if t.layout != Template::Folio || live || ui.available_width() < 430. {
-                let mark = match a { Agent::Claude => ic::ASTERISK, Agent::Codex => ic::HEXAGON, _ => ic::CIRCLE };
-                if live {
-                    let (r,_) = ui.allocate_exact_size(vec2(14.,18.), Sense::hover());
-                    dot(ui,t,r.center(),t.accent,true);
-                } else if t.layout != Template::Relay { ui.label(txt(mark,t,0.,t.muted)); }
-                let font = if t.layout == Template::Console { t.mono() } else { t.b(0.) };
-                ui.label(RichText::new(a.name()).font(font).color(t.text));
-            }
+            avatar(ui, t, a, live);
+            ui.label(strong(a.name(), t, 0.5));
             if live {
                 let run = &s.run[a.i()];
                 let w = if let Some(o) = run.asking {
@@ -665,7 +625,9 @@ impl Chat {
                     "working".into()
                 };
                 let secs = run.started.map_or(0, |x| x.elapsed().as_secs());
-                ui.label(txt(format!("{w} · {}", if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") }), t, -2.0, t.muted));
+                let time = if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") };
+                let detail = format!("{w} · {time}");
+                ui.add(Label::new(txt(&detail, t, -1.5, t.muted)).truncate()).on_hover_text(detail);
                 ui.ctx().request_repaint_after_secs(1.0);
             }
         });
@@ -675,44 +637,43 @@ impl Chat {
     fn turn(&mut self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, a: Agent, v: &[usize], think: bool, expand: bool, compact: bool, acts: &mut Vec<Act>) {
         ui.spacing_mut().item_spacing.y = if t.gap < 6.0 { 4.0 } else { 6.0 };
         let live = s.busy(a) && s.items[v[0]].turn == s.run[a.i()].turn_no();
-        let resp = ui
-            .horizontal(|ui| {
-                self.header(ui, t, s, a, live);
-                if t.layout == Template::Mosaic {
-                    let key = &s.items[v[0]].id;
-                    let closed = self.folded_cards.contains(key);
-                    if icon(ui,t,if closed {ic::CARET_DOWN} else {ic::CARET_UP},if closed {"Expand reply"} else {"Collapse reply"}).clicked() {
-                        if closed {self.folded_cards.remove(key);} else {self.folded_cards.insert(key.clone());}
-                        self.reset_heights();
-                    }
-                }
-                // The model that answered, not the one that was asked for.
-                if let Some(m) = v.iter().rev().map(|i| &s.items[*i].model).find(|m| !m.is_empty()) {
-                    ui.label(txt(model_name(&self.names[a.i()], m), t, -2.0, t.muted)).on_hover_text(m);
-                }
+        let entry = &s.items[v[0]];
+        let hover = ui.response().container_hovered();
+        let heading = ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let more = layout::actions(ui, t, &entry.id, hover);
                 if live && icon(ui, t, ic::STOP, &format!("Stop {}", a.name())).clicked() {
                     acts.push(Act::Stop(a));
                 }
-                let turn = s.items[v[0]].turn;
+                let turn = entry.turn;
                 if let Some(c) = s.checkpoints.iter().find(|c| c.agent == a && c.turn == turn && c.post.is_some() && !c.files.is_empty()).filter(|_| !live) {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if c.undone {
-                            ui.label(txt(format!("{} Undone", ic::ARROW_COUNTER_CLOCKWISE), t, -2.0, t.muted));
-                        } else {
-                            let n = c.files.len();
-                            let r = ui.add(Button::new(txt(format!("{} Undo", ic::ARROW_COUNTER_CLOCKWISE), t, -2.0, t.muted)).fill(Color32::TRANSPARENT));
-                            if r.on_hover_text(format!("Put back the {n} file{} {} changed in this turn", if n == 1 { "" } else { "s" }, a.name())).clicked() {
-                                acts.push(Act::Undo(a, turn));
-                            }
+                    if c.undone {
+                        ui.label(txt(format!("{} Undone", ic::ARROW_COUNTER_CLOCKWISE), t, -2.0, t.muted));
+                    } else {
+                        let n = c.files.len();
+                        let r = ui.add(Button::new(txt(format!("{} Undo", ic::ARROW_COUNTER_CLOCKWISE), t, -2.0, t.muted)).fill(Color32::TRANSPARENT));
+                        if r.on_hover_text(format!("Put back the {n} file{} {} changed in this turn", if n == 1 { "" } else { "s" }, a.name())).clicked() {
+                            acts.push(Act::Undo(a, turn));
                         }
-                    });
+                    }
                 }
-            })
-            .response;
-
+                if !live && ui.available_width() > 240.0 {
+                    ui.label(txt(util::ago(entry.ts), t, -2.0, t.muted));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    self.header(ui, t, s, a, live);
+                    // Show the actual responding model when available.
+                    if ui.available_width() > 60.0 && let Some(m) = v.iter().rev().map(|i| &s.items[*i].model).find(|m| !m.is_empty()) {
+                        ui.add(Label::new(txt(model_name(&self.names[a.i()], m), t, -1.5, t.muted)).truncate()).on_hover_text(m);
+                    }
+                });
+                more
+            }).inner
+        });
         let said = v.iter().rev().find(|i| matches!(s.items[**i].body, Body::Text { peer: false, .. })).map(|i| s.items[*i].id.clone());
         let pinned = said.as_ref().is_some_and(|x| s.cfg.pinned.contains(x));
-        resp.interact(Sense::click()).on_hover_cursor(CursorIcon::Default).context_menu(|ui| {
+        let mut commands = |ui: &mut Ui| {
+            ui.set_width(225.);
             if menu_item(ui, t, ic::COPY, "Copy reply") {
                 let full = v.iter().filter_map(|i| match &s.items[*i].body {
                     Body::Text { text, .. } => Some(clean_tags(text)),
@@ -738,11 +699,12 @@ impl Chat {
             if menu_item(ui, t, ic::GIT_BRANCH, "Fork chat from here") {
                 acts.push(Act::Fork(*v.last().unwrap()));
             }
-        });
+        };
+        Popup::menu(&heading.inner).show(&mut commands);
+        heading.response.container_context_menu(commands);
         if pinned {
             ui.label(txt(format!("{} Pinned", ic::PUSH_PIN), t, -2.0, t.accent)).on_hover_text("The agents are given it with every message");
         }
-        if t.layout == Template::Mosaic && self.folded_cards.contains(&s.items[v[0]].id) {return;}
         for g in steps(&s.items, v, think, expand, compact) {
             if g.len() == 1 {
                 self.item(ui, t, &s.items[g[0]], a, think, expand, acts);
@@ -952,16 +914,16 @@ impl Chat {
         });
     }
 
-    fn composer(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
+    fn composer(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, room: f32) {
         let full = ui.available_width();
-        let w = full.min(t.layout.reading_width(e.set.chat_width) + 40.0);
+        let w = full.min(e.set.chat_width);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space((full - w) / 2.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                self.approvals(ui, t, e, si);
+                self.approvals(ui, t, e, si, room);
                 self.waiting(ui, t, e, si);
                 self.queue(ui, t, e, si);
                 self.copies(ui, t, e, si);
@@ -978,7 +940,7 @@ impl Chat {
             self.jump = true;
         }
         self.asked_before = n;
-        if n == 0 && !ready {
+        if (n == 0 && !ready) || (e.set.plan_open && !e.set.dock_open) {
             return;
         }
         let what = if n > 0 {
@@ -1009,41 +971,50 @@ impl Chat {
         if busy.is_empty() {
             return;
         }
+        let detail = |a: Agent| {
+            let run = &s.run[a.i()];
+            let secs = run.started.map_or(0, |x| x.elapsed().as_secs());
+            if s.approvals.iter().any(|p| p.agent == a) {
+                "needs your approval".to_string()
+            } else if let Some(o) = run.asking {
+                format!("waiting for {}", o.name())
+            } else if let Some(now) = s.todos[a.i()].iter().find(|x| x.1 == "in_progress") {
+                util::one_line(&now.0, 48)
+            } else if secs >= 60 {
+                format!("{}m {:02}s", secs / 60, secs % 60)
+            } else {
+                format!("{secs}s")
+            }
+        };
         let r = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add_space(4.0);
-            for (k, a) in busy.iter().enumerate() {
-                let r = &s.run[a.i()];
-                if k > 0 {
-                    ui.label(txt("·", t, -1.5, t.muted));
+            ui.spacing_mut().item_spacing.x = 7.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(12.0, 16.0), Sense::hover());
+            dot(ui, t, rect.center(), t.accent, true);
+            let waits = busy.iter().any(|a| s.cfg.target.includes(*a));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if waits {
+                    let message = "Your next message will wait";
+                    let label = if ui.available_width() > 460.0 { message } else { "Will queue" };
+                    ui.label(txt(format!("{}  {label}", ic::CLOCK), t, -1.5, t.muted)).on_hover_text(message);
                 }
-                let (rect, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
-                dot(ui, t, rect.center(), t.agent(*a), true);
-                ui.label(txt(a.name(), t, -1.5, t.text));
-                let secs = r.started.map_or(0, |x| x.elapsed().as_secs());
-                let what = if s.approvals.iter().any(|p| p.agent == *a) {
-                    "needs your approval".to_string()
-                } else if let Some(o) = r.asking {
-                    format!("waiting for {}", o.name())
-                } else if let Some(now) = s.todos[a.i()].iter().find(|x| x.1 == "in_progress") {
-                    util::one_line(&now.0, 40)
-                } else if secs >= 60 {
-                    format!("{}m {:02}s", secs / 60, secs % 60)
-                } else {
-                    format!("{secs}s")
-                };
-                ui.label(txt(what, t, -1.5, t.muted));
-            }
-            if busy.iter().any(|a| s.cfg.target.includes(*a)) {
-                ui.label(txt("· your next message will wait", t, -1.5, t.muted));
-            }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let label = if busy.len() == 1 {
+                        format!("{}  ·  {}", busy[0].name(), detail(busy[0]))
+                    } else if busy.len() == 2 && ui.available_width() > 420.0 {
+                        format!("{}  {}     ·     {}  {}", busy[0].name(), detail(busy[0]), busy[1].name(), detail(busy[1]))
+                    } else {
+                        format!("{} agents working  ·  {}", busy.len(), join_names(&busy, "and"))
+                    };
+                    ui.add(Label::new(txt(label, t, -1.0, t.text)).truncate());
+                });
+            });
         });
         // The full lists, for whoever wants them.
         r.response.on_hover_ui(|ui| {
             for a in &busy {
                 let l = &s.todos[a.i()];
                 let subs = s.run[a.i()].subs.len();
-                ui.label(strong(format!("{}{}", a.name(), if subs > 0 { format!(" · {subs} helpers") } else { String::new() }), t, -1.0));
+                ui.label(strong(format!("{}  ·  {}{}", a.name(), detail(*a), if subs > 0 { format!(" · {subs} helpers") } else { String::new() }), t, -1.0));
                 for (x, st) in l {
                     let g = match st.as_str() {
                         "completed" => ic::CHECK_CIRCLE,
@@ -1070,6 +1041,7 @@ impl Chat {
                 let (asked, ready) = super::project::waiting(s);
                 (asked == 0 && !ready).then(|| format!("Planning together · {} is up", f.expect.name()))
             }
+            Flow::Fix => Some(format!("Fix until green: cycle {} of up to {}, {} working", (f.step + 1).min(f.max), f.max, f.expect.name())),
             _ => Some(format!("{}: turn {} of up to {}, {} next to finish", f.kind.label(), f.step + 1, f.max, f.expect.name())),
         });
         if let Some(line) = line {
@@ -1077,7 +1049,7 @@ impl Chat {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add_space(4.0);
                 ui.label(RichText::new(ic::ARROWS_LEFT_RIGHT).size(13.0).color(t.muted));
-                ui.label(txt(line, t, -1.5, t.muted));
+                ui.add(Label::new(txt(&line, t, -1.5, t.muted)).truncate()).on_hover_text(line);
             });
             ui.add_space(4.0);
         }
@@ -1115,7 +1087,7 @@ impl Chat {
         }
         if !s.work.tasks.is_empty() {
             let interrupted_tasks = s.work.tasks.iter().filter(|task| task.state == TaskState::Interrupted).count();
-            let heading = if interrupted_tasks == 0 { "Delegated tasks".to_string() } else { format!("Delegated tasks ({interrupted_tasks} interrupted)") };
+            let heading = if interrupted_tasks == 0 { "Tasks".to_string() } else { format!("Tasks ({interrupted_tasks} interrupted)") };
             CollapsingHeader::new(heading).id_salt("delegated_tasks").default_open(interrupted_tasks > 0).show(ui, |ui| {
                 let active = s.work.tasks.iter().filter(|task| matches!(task.state, TaskState::Queued | TaskState::Running | TaskState::Interrupted));
                 let recent = s.work.tasks.iter().rev().filter(|task| !matches!(task.state, TaskState::Queued | TaskState::Running | TaskState::Interrupted)).take(5);
@@ -1130,7 +1102,8 @@ impl Chat {
                             if task.state == TaskState::Interrupted && plain(ui, t, "Resume").clicked() {
                                 task_action = Some((task.id.clone(), true));
                             }
-                            let label = format!("{} · {} · {}", task.state.label(), task.to.name(), task.title);
+                            let waits = task.state == TaskState::Queued && task.after.iter().any(|d| s.work.tasks.iter().any(|x| &x.id == d && x.state != TaskState::Completed));
+                            let label = format!("{} · {} · {}", if waits { "Waiting" } else { task.state.label() }, task.to.name(), task.title);
                             let detail = if task.result.is_empty() { &task.message } else { &task.result };
                             ui.add(Label::new(txt(label, t, -1.5, t.muted)).truncate()).on_hover_text(detail);
                         });
@@ -1250,30 +1223,32 @@ impl Chat {
         }
     }
 
-    fn approvals(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
+    fn approvals(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, room: f32) {
         let id = e.sessions[si].id.clone();
         let mut decided = None;
         let n_all = e.sessions[si].approvals.len();
         // One at a time: each is a decision of its own.
         if let Some(p) = e.sessions[si].approvals.first_mut() {
             let col = t.agent(p.agent);
-            Frame::new().fill(t.raised).stroke(Stroke::new(1.0, mix(t.line, col, 0.6))).corner_radius(t.r()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+            let tight = room < 640.0;
+            let margin = if tight { Margin::symmetric(14, 12) } else { Margin::symmetric(18, 16) };
+            Frame::new().fill(t.raised).stroke(Stroke::new(1.0, mix(t.line, col, 0.5))).corner_radius(t.r()).inner_margin(margin).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(if p.questions.is_empty() { ic::SHIELD_CHECK } else { ic::QUESTION }).size(16.0).color(col));
-                    let lead = if p.questions.is_empty() { format!("{} wants to", p.agent.name()) } else { format!("{} asks", p.agent.name()) };
-                    ui.label(strong(lead, t, 0.0));
-                    if n_all > 1 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(format!("{} more waiting", n_all - 1), t, -2.0, t.muted)));
+                let lead = |ui: &mut Ui, glyph: &str, verb: &str| {
+                    ui.label(RichText::new(glyph).size(17.0).color(col));
+                    ui.label(strong(format!("{} {verb}", p.agent.name()), t, 0.0));
+                    if n_all > 1 && ui.available_width() > 220.0 {
+                        ui.label(txt(format!("{} more waiting", n_all - 1), t, -2.0, t.muted));
                     }
-                });
+                };
                 if p.questions.is_empty() {
+                    ui.horizontal(|ui| lead(ui, ic::SHIELD_CHECK, "wants to"));
                     ui.add(Label::new(txt(&p.title, t, 0.0, t.text)).wrap());
                     if !p.detail.trim().is_empty() && p.detail.trim() != p.title.trim() {
                         pre(ui, t, p.detail.trim(), ("appr", &id), 200.0, t.muted);
                     }
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if primary(ui, t, "Allow once").clicked() {
                             decided = Some(Decision::Allow);
                         }
@@ -1286,34 +1261,151 @@ impl Chat {
                         }
                     });
                 } else {
-                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for (qn, q) in p.questions.iter_mut().enumerate() {
-                            ui.add_space(4.0);
-                            ui.add(Label::new(txt(&q.text, t, 0.0, t.text)).wrap());
-                            for (n, (l, d)) in q.options.clone().iter().enumerate() {
-                                let on = q.picked.contains(&n);
-                                if ui.push_id((qn, n), |ui| choice(ui, t, on, l, d, col)).inner {
-                                    if q.multi {
-                                        if on { q.picked.retain(|x| *x != n) } else { q.picked.push(n) }
-                                    } else {
-                                        q.picked = vec![n];
+                    // One question on display at a time; picking an answer moves on to the next,
+                    // and the arrows go back to change one before the answers are sent.
+                    let total = p.questions.len();
+                    let page_id = Id::unique(("question-page", &id, p.req.to_string()));
+                    #[allow(unused_mut)]
+                    let mut start = ui.data(|d| d.get_temp::<usize>(page_id));
+                    #[cfg(feature = "harness")]
+                    if let Some(n) = self.test_question_page.take() {
+                        start = Some(n);
+                    }
+                    let mut at = start.unwrap_or(0).min(total - 1);
+                    let answered = |q: &crate::model::Question| !q.picked.is_empty() || !q.other.trim().is_empty();
+                    let other_id = Id::unique(("question-other", &id, p.req.to_string(), at));
+                    let typing = ui.memory(|m| m.focused().is_some());
+                    let mut go = None::<usize>;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        lead(ui, ic::QUESTION, "asks");
+                        if total > 1 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(at + 1 < total, |ui| {
+                                    if icon(ui, t, ic::CARET_RIGHT, "Next question").clicked() {
+                                        go = Some(at + 1);
+                                    }
+                                });
+                                ui.label(txt(format!("{} of {}", at + 1, total), t, -1.0, t.muted));
+                                ui.add_enabled_ui(at > 0, |ui| {
+                                    if icon(ui, t, ic::CARET_LEFT, "Previous question").clicked() {
+                                        go = Some(at - 1);
+                                    }
+                                });
+                                if ui.available_width() > 24.0 + 21.0 * total as f32 {
+                                    for (n, question) in p.questions.iter().enumerate().rev() {
+                                        let k = anim(ui, t, page_id.with(n), n == at);
+                                        let start = if answered(question) { mix(t.muted, col, 0.4) } else { t.line };
+                                        let (r, resp) = ui.allocate_exact_size(vec2(14.0 + 12.0 * k, 22.0), Sense::click());
+                                        ui.painter().rect_filled(r.shrink2(vec2(3.0, 7.0)), 4.0, mix(start, col, k));
+                                        let title = format!("Question {}", n + 1);
+                                        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, n == at, &title));
+                                        if resp.on_hover_text(title).clicked() {
+                                            go = Some(n);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(if tight { 0.0 } else { 6.0 });
+                    let q = &mut p.questions[at];
+                    ui.add(Label::new(strong(&q.text, t, 2.5)).wrap());
+                    if q.multi {
+                        ui.label(txt("Pick any that apply", t, -1.5, t.muted));
+                    }
+                    ui.add_space(if tight { 2.0 } else { 8.0 });
+                    // The bottom panel initially measures from its previous height. Reserve a
+                    // viewport from the window height so it can grow on the very first question.
+                    let max_answers = (room - 352.0).clamp(80.0, 420.0);
+                    ScrollArea::vertical().id_salt(page_id.with(at)).max_height(max_answers).min_scrolled_height(max_answers).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let opts = &q.options;
+                        // Number keys pick an answer while nothing else has the keyboard.
+                        let key = if typing { None } else {
+                            const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+                            KEYS.iter().take(opts.len()).position(|k| ui.input_mut(|i| i.consume_key(Modifiers::NONE, *k)))
+                        };
+                        let mut option = |ui: &mut Ui, n: usize| {
+                            let (l, d) = &opts[n];
+                            let on = q.picked.contains(&n);
+                            if ui.push_id((at, n), |ui| answer_option(ui, t, n, on, q.multi, l, d, col)).inner || key == Some(n) {
+                                if q.multi {
+                                    if on { q.picked.retain(|x| *x != n) } else { q.picked.push(n) }
+                                } else {
+                                    q.picked = vec![n];
+                                    q.other.clear();
+                                    if at + 1 < total {
+                                        go = Some(at + 1);
                                     }
                                 }
                             }
-                            ui.add(TextEdit::singleline(&mut q.other).id_salt(("other", qn)).hint_text("Something else").desired_width(f32::INFINITY));
+                        };
+                        let pairs = q.multi && opts.len() >= 4 && ui.available_width() > 405.0
+                            && opts.iter().all(|(title, hint)| title.chars().count() < 16 && hint.chars().count() < 56);
+                        if pairs {
+                            for start in (0..opts.len()).step_by(2) {
+                                ui.columns(2, |cols| {
+                                    option(&mut cols[0], start);
+                                    if start + 1 < opts.len() {
+                                        option(&mut cols[1], start + 1);
+                                    }
+                                });
+                            }
+                        } else {
+                            for n in 0..opts.len() {
+                                option(ui, n);
+                            }
+                        }
+                        let r = ui.add(TextEdit::singleline(&mut q.other).id(other_id).hint_text("Something else…").font(t.f(0.5)).margin(Margin::symmetric(12, 10)).desired_width(f32::INFINITY));
+                        if r.changed() && !q.other.trim().is_empty() && !q.multi {
+                            q.picked.clear();
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !q.other.trim().is_empty() && at + 1 < total {
+                            go = Some(at + 1);
                         }
                     });
-                    let ready = p.questions.iter().all(|q| !q.picked.is_empty() || !q.other.trim().is_empty());
+                    if !typing && total > 1 {
+                        if at > 0 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                            go = Some(at - 1);
+                        }
+                        if at + 1 < total && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                            go = Some(at + 1);
+                        }
+                    }
+                    let this_done = answered(&p.questions[at]);
+                    ui.add_space(if tight { 2.0 } else { 8.0 });
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(ready, |ui| {
-                            if primary(ui, t, "Send answer").clicked() {
-                                decided = Some(Decision::Answers(p.questions.clone()));
+                        if at + 1 < total {
+                            ui.add_enabled_ui(this_done, |ui| {
+                                if primary(ui, t, "Next").clicked() {
+                                    go = Some(at + 1);
+                                }
+                            });
+                        } else {
+                            let ready = p.questions.iter().all(answered);
+                            ui.add_enabled_ui(ready, |ui| {
+                                let label = if total > 1 { "Send answers" } else { "Send answer" };
+                                if primary(ui, t, label).clicked() {
+                                    decided = Some(Decision::Answers(p.questions.clone()));
+                                }
+                            });
+                            if !ready {
+                                if let Some(n) = p.questions.iter().position(|q| !answered(q)) {
+                                    ui.label(txt(format!("Question {} still needs an answer", n + 1), t, -1.5, t.muted));
+                                }
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if plain(ui, t, "Skip").on_hover_text("Answer none of these").clicked() {
+                                decided = Some(Decision::Deny);
                             }
                         });
-                        if plain(ui, t, "Skip").clicked() {
-                            decided = Some(Decision::Deny);
-                        }
                     });
+                    if let Some(n) = go {
+                        at = n.min(total - 1);
+                    }
+                    ui.data_mut(|d| d.insert_temp(page_id, at));
                 }
             });
             ui.add_space(8.0);
@@ -1328,7 +1420,6 @@ impl Chat {
         let edit_id = Id::unique(("composer-text", &id));
         self.suggest(ui, t, e, si, edit_id);
         let (on_enter, busy) = (e.set.send_on_enter, e.sessions[si].any_busy());
-        let team = e.team();
         let (mut send, mut cancel_edit) = (false, false);
         let mut steer = None;
         let focused = ui.memory(|m| m.has_focus(edit_id));
@@ -1342,154 +1433,205 @@ impl Chat {
                 }
             });
         }
-        let border = if focused { mix(t.line, t.accent, 0.6) } else { t.line };
-        Frame::new().fill(if t.layout==Template::Console {t.panel} else {t.raised}).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(match t.layout {Template::Relay=>22, Template::Console=>2, Template::Folio=>6, _=>(t.radius+3.) as u8})).inner_margin(Margin { left: 12, right: 10, top: 10, bottom: 8 }).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some((_, undo)) = &mut self.editing {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(txt(format!("{} Editing a message to send it again", ic::PENCIL_SIMPLE), t, -1.5, t.accent));
-                    ui.add_space(6.0);
-                    toggle(ui, t, undo, "Undo the agents' changes made since");
-                    ui.label(txt("Undo the agents' changes made since", t, -1.5, t.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon(ui, t, ic::X, "Stop editing").clicked() {
-                            cancel_edit = true;
+        let focus = anim(ui, t, edit_id.with("focus"), focused);
+        let border = mix(t.line, t.accent, 0.48 * focus);
+        Frame::new()
+            .fill(t.raised)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius((t.radius + 6.0) as u8)
+            .inner_margin(Margin { left: 12, right: 10, top: 12, bottom: 10 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some((_, undo)) = &mut self.editing {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let narrow = ui.available_width() < 480.0;
+                        let label = if narrow { "Editing" } else { "Editing message" };
+                        ui.label(txt(format!("{}  {label}", ic::PENCIL_SIMPLE), t, -1.5, t.accent));
+                        ui.add_space(4.0);
+                        let tip = "Undo changes the agents made since this message";
+                        toggle(ui, t, undo, tip).on_hover_text(tip);
+                        let short = if narrow { "Undo later edits" } else { "Undo later file changes" };
+                        ui.label(txt(short, t, -1.5, t.muted)).on_hover_text(tip);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, t, ic::X, "Stop editing").clicked() {
+                                cancel_edit = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if !e.sessions[si].attach.is_empty() {
+                    let mut rm = None;
+                    let list = e.sessions[si].attach.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        for (n, f) in list.iter().enumerate() {
+                            let thumb = self.thumb(ui.ctx(), f);
+                            let r = match thumb {
+                                Some(tex) => {
+                                    let r = ui.add(Image::new(&tex).max_height(56.0).corner_radius(t.r_small()).sense(Sense::click()));
+                                    ui.painter().circle_filled(r.rect.right_top() + vec2(-8.0, 8.0), 8.0, t.bg.gamma_multiply(0.85));
+                                    ui.painter().text(r.rect.right_top() + vec2(-8.0, 8.0), Align2::CENTER_CENTER, ic::X, FontId::proportional(11.0), t.text);
+                                    r
+                                }
+                                None => ui.add(Button::new(txt(format!("{} {}  {}", ic::FILE, util::base_name(f), ic::X), t, -2.0, t.text)).fill(t.hover())),
+                            };
+                            if r.on_hover_text(format!("{}\nClick to remove", util::base_name(f))).clicked() {
+                                rm = Some(n);
+                            }
                         }
                     });
-                });
-                ui.add_space(4.0);
-            }
-            if !e.sessions[si].attach.is_empty() {
-                let mut rm = None;
-                let list = e.sessions[si].attach.clone();
-                ui.horizontal_wrapped(|ui| {
-                    for (n, f) in list.iter().enumerate() {
-                        let thumb = self.thumb(ui.ctx(), f);
-                        let r = match thumb {
-                            Some(tex) => {
-                                let r = ui.add(Image::new(&tex).max_height(56.0).corner_radius(t.r_small()).sense(Sense::click()));
-                                ui.painter().circle_filled(r.rect.right_top() + vec2(-8.0, 8.0), 8.0, t.bg.gamma_multiply(0.85));
-                                ui.painter().text(r.rect.right_top() + vec2(-8.0, 8.0), Align2::CENTER_CENTER, ic::X, FontId::proportional(11.0), t.text);
-                                r
-                            }
-                            None => ui.add(Button::new(txt(format!("{} {}  {}", ic::FILE, util::base_name(f), ic::X), t, -2.0, t.text)).fill(t.hover())),
-                        };
-                        if r.on_hover_text(format!("{}\nClick to remove", util::base_name(f))).clicked() {
-                            rm = Some(n);
-                        }
+                    if let Some(n) = rm {
+                        e.sessions[si].attach.remove(n);
                     }
-                });
-                if let Some(n) = rm {
-                    e.sessions[si].attach.remove(n);
-                }
-            }
-            let s = &mut e.sessions[si];
-            let hint = if util::design_preview() {
-                "Add a design note…".into()
-            } else if s.cfg.talk {
-                format!("Talk with {}", s.cfg.target.label())
-            } else {
-                format!("Message {}", s.cfg.target.label())
-            };
-            ScrollArea::vertical().id_salt("composer-scroll").max_height(220.0).show(ui, |ui| {
-                let r = ui.add(
-                    TextEdit::multiline(&mut s.draft)
-                        .id(edit_id)
-                        .frame(Frame::NONE)
-                        .background_color(Color32::TRANSPARENT)
-                        .hint_text(txt(hint, t, 0.0, t.muted))
-                        .desired_rows(if t.layout==Template::Console {1} else {2})
-                        .desired_width(f32::INFINITY),
-                );
-                if std::mem::take(&mut self.focus) {
-                    r.request_focus();
-                }
-            });
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let mut mode = e.sessions[si].cfg.talk;
-                if segmented(ui, t, "talk-or-code", &mut mode, &[(true, "Talk", t.text), (false, "Code", t.text)]) {
-                    // A conversation that never had a project needs one to work on code.
-                    if !mode && util::is_talk_dir(&e.sessions[si].cwd) {
-                        if let Some(p) = rfd::FileDialog::new().set_title("Choose the project to work on").pick_folder() {
-                            e.move_to(&id, &p.to_string_lossy());
-                        }
-                    } else {
-                        e.set_talk(&id, mode);
-                    }
-                    e.mark(&id);
                 }
                 let s = &mut e.sessions[si];
-                if icon(ui, t, ic::PAPERCLIP, "Attach files").clicked()
-                    && let Some(f) = rfd::FileDialog::new().set_directory(&s.cwd).pick_files()
-                {
-                    s.attach.extend(f.into_iter().map(|p| p.to_string_lossy().to_string()));
-                }
-                let mut tg = s.cfg.target;
-                if targets(ui, t, &team, &mut tg) {
-                    s.cfg.target = tg;
-                    e.mark(&id);
-                }
-                if !team.is_empty() {
-                    self.flow_menu(ui, t, e, si);
-                }
-                if icon_on(ui,t,ic::SLIDERS_HORIZONTAL,"Model and connection controls",self.model_controls).clicked() {self.model_controls ^= true;}
-                if team.len() > 1 && self.model_controls && !e.sessions[si].cfg.talk {
-                    let s = &mut e.sessions[si];
-                    let on = s.cfg.separate;
-                    let r = ui.add(Button::new(txt(format!("{}  Separate copies", ic::GIT_FORK), t, -1.0, if on { t.accent } else { t.muted })).fill(if on { t.hover() } else { Color32::TRANSPARENT }));
-                    let tip = "Each agent works in a copy of the project of its own, so they cannot get in each other's way. You keep the version you prefer. Needs a Git repository";
-                    if r.on_hover_text(tip).clicked() {
-                        s.cfg.separate = !on;
-                        e.mark(&id);
+                let count = s.cfg.target.0.count_ones();
+                let who = if count > 2 { format!("{count} agents") } else { s.cfg.target.label() };
+                let hint = if s.cfg.talk { format!("Talk with {who}…") } else { format!("Message {who}…") };
+                let draft_height = (ui.ctx().content_rect().height() * 0.22).clamp(80.0, 220.0);
+                ScrollArea::vertical().id_salt("composer-scroll").max_height(draft_height).show(ui, |ui| {
+                    let r = ui.add(
+                        TextEdit::multiline(&mut s.draft)
+                            .id(edit_id)
+                            .frame(Frame::NONE)
+                            .background_color(Color32::TRANSPARENT)
+                            .hint_text(txt(hint, t, 0.0, t.muted))
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if std::mem::take(&mut self.focus) {
+                        r.request_focus();
                     }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                });
+                ui.add_space(2.0);
+                // Reserve the action end first, then adapt the pickers to the remaining space.
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     let s = &e.sessions[si];
                     let can = !s.draft.trim().is_empty() || !s.attach.is_empty();
-                    if can && s.attach.is_empty() && !s.cfg.target.many() && self.editing.is_none()
-                        && let Some(agent) = s.cfg.target.agents().first().copied().filter(|a| s.busy(*a))
-                        && plain(ui, t, "Steer").on_hover_text("Send the draft as a correction to this agent's current turn").clicked()
-                    {
-                        steer = Some(agent);
+                    let recipients = s.cfg.target.agents();
+                    let mut tip = "Models, permissions and connections".to_owned();
+                    let mut elevated = false;
+                    for &agent in &recipients {
+                        let (permission, risky, _) = permission_display(s, agent);
+                        elevated |= risky;
+                        tip.push('\n');
+                        tip.push_str(agent.name());
+                        tip.push_str(" · ");
+                        tip.push_str(permission);
                     }
+                    let steer_to = recipients.first().copied().filter(|a| {
+                        can && s.attach.is_empty() && !s.cfg.target.many() && self.editing.is_none() && s.busy(*a)
+                    });
                     if busy && !can {
                         if round(ui, t, ic::STOP, "Stop everyone (Esc)", t.bad).clicked() {
                             e.stop(&id);
                         }
                     } else {
-                        let tip = if busy { "Send when they finish" } else { "Send" };
+                        let tip = if busy { "Send when they finish" } else if on_enter { "Send (Enter)" } else { "Send (Ctrl+Enter)" };
                         ui.add_enabled_ui(can, |ui| send |= round(ui, t, ic::ARROW_UP, tip, t.accent).clicked());
                         if busy && icon(ui, t, ic::STOP, "Stop everyone (Esc)").clicked() {
                             e.stop(&id);
                         }
+                        if let Some(a) = steer_to {
+                            let tip = "Send the draft as a correction to the current turn";
+                            let r = if ui.available_width() > 385.0 { plain(ui, t, "Steer").on_hover_text(tip) } else { icon(ui, t, ic::ARROW_BEND_UP_RIGHT, tip) };
+                            if r.clicked() {
+                                steer = Some(a);
+                            }
+                        }
                     }
+                    let sliders = icon_on(ui, t, ic::SLIDERS_HORIZONTAL, &tip, self.model_controls);
+                    if elevated && !self.model_controls {
+                        let p = sliders.rect.right_top() + vec2(-5.0, 5.0);
+                        ui.painter().circle(p, 3.5, t.warn, Stroke::new(1.5, t.raised));
+                    }
+                    if sliders.clicked() {
+                        self.model_controls ^= true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let s = &mut e.sessions[si];
+                        if icon(ui, t, ic::PAPERCLIP, "Attach files").clicked()
+                            && let Some(f) = rfd::FileDialog::new().set_directory(&s.cwd).pick_files()
+                        {
+                            s.attach.extend(f.into_iter().map(|p| p.to_string_lossy().to_string()));
+                        }
+                        let mut mode = s.cfg.talk;
+                        if ui.available_width() > 345.0 {
+                            segmented(ui, t, "talk-or-code", &mut mode, &[(true, "Talk", t.text), (false, "Code", t.text)]);
+                        } else {
+                            let (g, title) = if mode { (ic::CHAT_CIRCLE, "Talk") } else { (ic::CODE, "Code") };
+                            let r = layout::picker(ui, t, g, title, "Mode", ui.available_width() - 74.0);
+                            Popup::menu(&r).show(|ui| {
+                                ui.set_width(210.0);
+                                if choice(ui, t, mode, "Talk", "Discuss without changing files", t.accent) { mode = true; }
+                                if choice(ui, t, !mode, "Code", "Work in the project", t.accent) { mode = false; }
+                            });
+                        }
+                        if mode != s.cfg.talk {
+                            if !mode && self.project.1.is_none() {
+                                if let Some(p) = rfd::FileDialog::new().set_title("Choose the project to work on").pick_folder() {
+                                    e.move_to(&id, &p.to_string_lossy());
+                                    self.index(&e.sessions[si].cwd);
+                                }
+                            } else {
+                                e.set_talk(&id, mode);
+                            }
+                            e.mark(&id);
+                        }
+                        if !self.team.is_empty() {
+                            let limit = ui.available_width() - 36.0;
+                            if target_menu(ui, t, &self.team, &mut e.sessions[si].cfg.target, limit) {
+                                e.mark(&id);
+                            }
+                            self.flow_menu(ui, t, e, si);
+                        }
+                    });
+                });
+                let target = e.sessions[si].cfg.target;
+                let mut tuning = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(("model-tuning", &id)), false);
+                tuning.set_open(self.model_controls);
+                tuning.show_body_unindented(ui, |ui| {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for a in self.team.iter().copied().filter(|a| target.includes(*a)) {
+                            agent_chip(ui, t, e, si, a);
+                        }
+                        if self.team.len() > 1 && !e.sessions[si].cfg.talk {
+                            let s = &mut e.sessions[si];
+                            let tip = "Give each agent a separate Git working copy, then keep the changes you prefer";
+                            let label = "Separate copies";
+                            let width = ui.painter().layout_no_wrap(label.into(), t.f(-1.5), t.text).size().x + 46.0;
+                            let before = s.cfg.separate;
+                            ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                                toggle(ui, t, &mut s.cfg.separate, label).on_hover_text(tip);
+                                if ui.add(Label::new(txt(label, t, -1.5, t.text)).sense(Sense::click())).on_hover_text(tip).clicked() {
+                                    s.cfg.separate ^= true;
+                                }
+                            });
+                            if before != s.cfg.separate {
+                                e.mark(&id);
+                            }
+                        }
+                        let mut selected = None;
+                        let active = e.sessions[si].cfg.target.agents();
+                        let api = active.first().copied().filter(|a| active.len() == 1 && a.api().is_some());
+                        ComboBox::from_id_salt(("direct-provider", &id)).selected_text(api.map_or("API provider", Agent::name)).show_ui(ui, |ui| {
+                            for p in crate::api::PROVIDERS {
+                                if ui.selectable_label(e.sessions[si].cfg.target == p.agent.target(),p.name).clicked() { selected = Some(p.agent); }
+                            }
+                        });
+                        if let Some(a) = selected {
+                            self.model_controls = true;
+                            if !e.set.enabled_connections.contains(&a) { e.set.enabled_connections.push(a); e.set.save(); }
+                            e.sessions[si].cfg.target = a.target();
+                            if e.models[a.i()].is_empty() && !util::design_preview() { e.connect(a); }
+                            e.mark(&id);
+                        }
+                    });
                 });
             });
-            let target=e.sessions[si].cfg.target;
-            let mut tuning=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id(("model-tuning",&id)),false);
-            tuning.set_open(self.model_controls);
-            tuning.show_body_unindented(ui,|ui|{ui.horizontal_wrapped(|ui|{
-                for a in team.iter().copied().filter(|a| target.includes(*a)) {agent_chip(ui,t,e,si,a);}
-                let mut selected = None;
-                let active = e.sessions[si].cfg.target.agents();
-                let api = active.first().copied().filter(|a| active.len() == 1 && a.api().is_some());
-                ComboBox::from_id_salt(("direct-provider", &id)).selected_text(api.map_or("API provider", Agent::name)).show_ui(ui, |ui| {
-                    for p in crate::api::PROVIDERS {
-                        if ui.selectable_label(e.sessions[si].cfg.target == p.agent.target(),p.name).clicked() { selected = Some(p.agent); }
-                    }
-                });
-                if let Some(a) = selected {
-                    self.model_controls = true;
-                    if !e.set.enabled_connections.contains(&a) { e.set.enabled_connections.push(a); e.set.save(); }
-                    e.sessions[si].cfg.target = a.target();
-                    if e.models[a.i()].is_empty() && !util::design_preview() { e.connect(a); }
-                    e.mark(&id);
-                }
-            });});
-        });
         if focused && busy && ui.input(|i| i.key_pressed(Key::Escape)) {
             e.stop(&id);
         }
@@ -1531,37 +1673,47 @@ impl Chat {
 
     fn flow_menu(&self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
         let id = e.sessions[si].id.clone();
-        let team = e.team();
         let s = &mut e.sessions[si];
         let g = match s.cfg.flow {
             Flow::Chat => ic::CHAT_CIRCLE,
             Flow::Parallel => ic::COLUMNS,
             Flow::Discuss => ic::CHATS,
             Flow::Review => ic::GIT_PULL_REQUEST,
-            Flow::Plan => ic::CHATS,
+            Flow::Plan => ic::LIST_CHECKS,
+            Flow::Merge => ic::GIT_MERGE,
+            Flow::Fix => ic::WRENCH,
         };
-        let r = ui.add(Button::new(txt(format!("{g}  {}  {}", s.cfg.flow.label(), ic::CARET_DOWN), t, -1.0, t.muted)).fill(Color32::TRANSPARENT));
+        let r = layout::picker(ui, t, g, s.cfg.flow.label(), "How the team replies", ui.available_width());
         let mut ch = false;
         Popup::menu(&r).width(310.0).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(310.0);
-            for f in Flow::ALL {
-                if choice(ui, t, s.cfg.flow == f, f.label(), f.hint(), t.accent) {
-                    if f == Flow::Plan && s.cfg.flow != Flow::Plan && !team.is_empty() { s.cfg.target = Target::of(&team); }
-                    s.cfg.flow = f;
-                    ch = true;
+            let height = (ui.ctx().content_rect().height() - 165.0).max(160.0);
+            ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                for f in Flow::ALL {
+                    if choice(ui, t, s.cfg.flow == f, f.label(), f.hint(), t.accent) {
+                        if f == Flow::Plan && s.cfg.flow != Flow::Plan && !self.team.is_empty() {
+                            s.cfg.target = Target::of(&self.team);
+                        }
+                        s.cfg.flow = f;
+                        ch = true;
+                    }
                 }
-            }
+            });
             if s.cfg.flow != Flow::Parallel {
                 ui.separator();
-                row(ui, t, match s.cfg.flow { Flow::Discuss => "Speaks first", Flow::Plan => "Combines the plan", _ => "Builds" }, "", |ui| {
+                row(ui, t, match s.cfg.flow { Flow::Discuss => "Speaks first", Flow::Plan => "Combines the plan", Flow::Merge => "Combines the answers", Flow::Fix => "Works", _ => "Builds" }, "", |ui| {
                     let who = s.cfg.target.agents();
-                    let opts: Vec<(Agent, &str, Color32)> = who.iter().map(|a| (*a, a.name(), t.agent(*a))).collect();
-                    if !who.contains(&s.cfg.lead) {
-                        s.cfg.lead = who[0];
+                    if !who.contains(&s.cfg.lead) && let Some(first) = who.first() {
+                        s.cfg.lead = *first;
+                        ch = true;
                     }
-                    ch |= segmented(ui, t, "lead", &mut s.cfg.lead, &opts);
+                    ComboBox::from_id_salt("lead").selected_text(s.cfg.lead.name()).show_ui(ui, |ui| {
+                        for a in who {
+                            ch |= ui.selectable_value(&mut s.cfg.lead, a, a.name()).changed();
+                        }
+                    });
                 });
-                if s.cfg.flow != Flow::Plan { row(ui, t, "Rounds at most", "", |ui| {
+                if !matches!(s.cfg.flow, Flow::Plan | Flow::Merge) { row(ui, t, if s.cfg.flow == Flow::Fix { "Cycles at most" } else { "Rounds at most" }, "", |ui| {
                     ch |= ui.add(DragValue::new(&mut s.cfg.rounds).range(1..=12)).changed();
                 }); }
             }
@@ -1645,104 +1797,104 @@ impl Chat {
 }
 
 fn round(ui: &mut Ui, t: &Theme, g: &str, tip: &str, col: Color32) -> Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     let on = ui.is_enabled();
-    let fill = if !on { t.line } else if resp.hovered() { mix(col, t.text, 0.15) } else { col };
-    ui.painter().circle_filled(r.center(), 15.0, fill);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, g, FontId::proportional(16.0), if on { t.on(col) } else { t.muted });
+    let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
+    let k = anim(ui, t, resp.id.with("available"), on);
+    let fill = mix(mix(t.line, col, 0.28), mix(col, t.text, 0.14 * h), k);
+    let radius = 16.0 + h - if resp.is_pointer_button_down_on() { 1.5 } else { 0.0 };
+    ui.painter().circle_filled(r.center(), radius, fill);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, g, FontId::proportional(18.0), mix(t.text, t.on(col), k));
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, on, tip));
     resp.on_hover_text(tip)
 }
 
-/// Who a message goes to. A click picks one; the menu and Ctrl+click pick several.
+/// Keep the same recipient picker in settings and in the composer.
 pub fn targets(ui: &mut Ui, t: &Theme, team: &[Agent], cur: &mut Target) -> bool {
+    target_menu(ui, t, team, cur, ui.available_width())
+}
+
+fn target_menu(ui: &mut Ui, t: &Theme, team: &[Agent], cur: &mut Target, max_width: f32) -> bool {
+    if team.is_empty() {
+        ui.label(txt("No agents enabled", t, -1.0, t.muted));
+        return false;
+    }
     let before = *cur;
     let all = Target::of(team);
-    let mut opts: Vec<(Target, &str, Color32)> = team.iter().map(|a| (a.target(), a.name(), t.agent(*a))).collect();
-    if team.len() > 1 {
-        opts.insert(0, (all, if team.len() == 2 { "Both" } else { "All" }, t.text));
-    }
-    if team.len() > 4 || team.len() > 2 && ui.available_width() < 540. {
-        let names = cur.agents();
-        let label = if names.len() == 1 { names[0].name().to_owned() } else { format!("{} agents", names.len()) };
-        ComboBox::from_id_salt("team-targets").selected_text(label).show_ui(ui, |ui| {
-            if ui.selectable_label(*cur == all,"Everyone").clicked() { *cur = all; }
-            for &a in team {
-                ui.horizontal(|ui| {
-                    let mut enabled = cur.includes(a);
-                    if ui.checkbox(&mut enabled,a.name()).changed() { *cur = cur.toggled(a); }
-                    if ui.small_button("Only").clicked() { *cur = a.target(); ui.close(); }
-                });
-            }
-        });
-        return *cur != before;
-    }
-    let font = t.f(-1.0);
-    let widths: Vec<f32> = opts.iter().map(|o| ui.painter().layout_no_wrap(o.1.into(), font.clone(), t.text).size().x + 20.0).collect();
-    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, 28.0), Sense::hover());
-    ui.painter().rect_filled(rect, t.r_small(), t.panel);
-    let mut x = rect.left() + 3.0;
-    for (i, o) in opts.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[i], 28.0));
-        x += widths[i];
-        let resp = ui.interact(r, ui.scope_id().with(("target", i)), Sense::click());
-        let on = if o.0.many() { *cur == o.0 } else { cur.includes(o.0.agents()[0]) && (*cur != all || team.len() == 1) };
-        let h = anim(ui, t, resp.id, on);
-        ui.painter().rect_filled(r.shrink2(vec2(1.0, 3.0)), CornerRadius::same((t.radius * 0.55) as u8), t.hover().gamma_multiply(h));
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, o.1, font.clone(), if on { o.2 } else if resp.hovered() { t.text } else { t.muted });
-        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, o.1));
-        if resp.clicked() {
-            *cur = if ui.input(|i| i.modifiers.command) && !o.0.many() { cur.toggled(o.0.agents()[0]) } else { o.0 };
-        }
-        resp.on_hover_text(if o.0.many() { "Send to everyone" } else { "Send to just this one. Ctrl+click adds or removes one" });
-    }
-    if team.len() > 2 {
-        let r = icon(ui, t, ic::USERS_THREE, "Choose several");
-        Popup::menu(&r).width(210.0).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(210.0);
-            for a in team {
-                if choice(ui, t, cur.includes(*a), a.name(), "", t.agent(*a)) {
-                    *cur = cur.toggled(*a);
-                }
-            }
-        });
-    }
-    // One chosen earlier may have been switched off since.
     let here = Target(cur.0 & all.0);
     if here.0 != 0 {
         *cur = here;
     }
+    let n = cur.0.count_ones();
+    let names = cur.label();
+    let summary = (n > 2 || n == 2 && max_width <= 220.0).then(|| format!("{n} agents"));
+    let label = summary.as_deref().unwrap_or(&names);
+    let tip = if summary.is_some() { format!("Send to {names}") } else { "Send to".into() };
+    let r = layout::picker(ui, t, ic::USERS, label, &tip, max_width);
+    Popup::menu(&r).width(220.0).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(220.0);
+        if team.len() > 1 {
+            if choice(ui, t, *cur == all, "Everyone", "", t.accent) {
+                *cur = all;
+                ui.close();
+            }
+            ui.separator();
+        }
+        ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+            for &a in team {
+                ui.horizontal(|ui| {
+                    let mut enabled = cur.includes(a);
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, mix(t.muted, t.line, 0.5));
+                    if ui.checkbox(&mut enabled, a.name()).changed() {
+                        *cur = cur.toggled(a);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Only").on_hover_text(format!("Send to {} alone", a.name())).clicked() {
+                            *cur = a.target();
+                            ui.close();
+                        }
+                    });
+                });
+            }
+        });
+    });
     *cur != before
+}
+
+/// Keep the collapsed warning and expanded chip in sync, including actual fallback mode.
+fn permission_display(session: &crate::engine::Session, a: Agent) -> (&'static str, bool, bool) {
+    let cfg = session.cfg.of(a);
+    let live = &session.run[a.i()].perm_live;
+    let fallback = a == Agent::Claude && cfg.perm == "auto" && !live.is_empty() && live != "auto";
+    let label = if session.cfg.talk { "Talk only" } else if fallback { "Ask (Auto unavailable here)" } else { perm_label(a, &cfg.perm) };
+    let risky = !session.cfg.talk && matches!(cfg.perm.as_str(), "full" | "bypassPermissions");
+    (label, risky, fallback)
 }
 
 /// Model, effort and permission for one agent.
 fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
     let id = e.sessions[si].id.clone();
     let cfg = e.sessions[si].cfg.of(a).clone();
-    let models = e.models[a.i()].clone();
+    let models = &e.models[a.i()];
     let run = &e.sessions[si].run[a.i()];
     let def = default_label(e, a);
-    let name = if cfg.model.is_empty() { def.clone() } else { model_name(&models, &cfg.model) };
+    let name = if cfg.model.is_empty() { def.clone() } else { model_name(models, &cfg.model) };
     let effort = if cfg.effort.is_empty() { String::new() } else { format!(" · {}", cfg.effort) };
     let ctx = run.ctx;
-    // Auto is not offered by every model; show what is really in force.
-    let fell_back = a == Agent::Claude && cfg.perm == "auto" && !run.perm_live.is_empty() && run.perm_live != "auto";
-    let talk = e.sessions[si].cfg.talk;
-    let perm = if talk { "Talk only" } else if fell_back { "Ask (Auto unavailable here)" } else { perm_label(a, &cfg.perm) };
-    let risky = !talk && matches!(cfg.perm.as_str(), "full" | "bypassPermissions");
+    let (perm, risky, fell_back) = permission_display(&e.sessions[si], a);
     let label = format!("{name}{effort} · {perm}");
     let mut job = text::LayoutJob::default();
     let f = |c| text::TextFormat::simple(t.f(-2.0), c);
-    job.append("●  ", 0.0, text::TextFormat::simple(t.f(-4.0), t.agent(a)));
+    job.append(&format!("{}  ", a.name()), 0.0, text::TextFormat::simple(t.b(-2.0), t.agent(a)));
     job.append(&format!("{name}{effort}  "), 0.0, f(t.muted));
     job.append(if risky { ic::SHIELD_WARNING } else { ic::SHIELD }, 0.0, f(if risky || fell_back { t.warn } else { t.muted }));
     job.append(&format!(" {perm} "), 0.0, f(if fell_back { t.warn } else { t.muted }));
     job.append(ic::CARET_DOWN, 0.0, f(t.muted));
-    let r = ui.add(Button::new(job).fill(Color32::TRANSPARENT).min_size(vec2(0.0, 24.0)));
+    let r = ui.add(Button::new(job).fill(t.panel).min_size(vec2(0.0, 28.0))).on_hover_text(&label);
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} settings: {label}", a.name())));
     let mut perm_new = None;
     let mut added = None;
-    let extra = e.set.more_models[a.i()].clone();
+    let extra = &e.set.more_models[a.i()];
     let mut new = cfg.clone();
     let pop = Popup::menu(&r);
     let pop = if super::hook("TANDEM_POPUP").is_some_and(|x| x == a.name()) { pop.open(true) } else { pop };
@@ -1762,10 +1914,11 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
             ui.vertical(|ui| {
                 ui.set_width(270.0);
                 ui.label(txt("Model", t, -2.0, t.muted));
-                ScrollArea::vertical().id_salt("m").max_height(360.0).show(ui, |ui| {
+                let max_height = (ui.ctx().content_rect().height() - 175.0).clamp(130.0, 360.0);
+                ScrollArea::vertical().id_salt("m").max_height(max_height).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let now = find_model(&models, &new.model).filter(|_| !new.model.is_empty()).map(|m| m.id.clone());
-                    for m in &models {
+                    let now = find_model(models, &new.model).filter(|_| !new.model.is_empty()).map(|m| m.id.clone());
+                    for m in models {
                         let r = ui.scope(|ui| choice(ui, t, now.as_deref() == Some(&m.id), &m.name, &m.id, t.agent(a)));
                         r.response.on_hover_text(&m.desc);
                         if r.inner {
@@ -1773,9 +1926,16 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
                         }
                     }
                     if models.is_empty() {
-                        ui.label(txt(if a.api().is_some() { "Add a key and refresh models in Accounts, or enter a model below." } else { "Connecting…" }, t, -1.0, t.muted));
+                        let empty = if util::design_preview() {
+                            "Preview only · No live connection"
+                        } else if a.api().is_some() {
+                            "Add a key and refresh models in Accounts, or enter a model below."
+                        } else {
+                            "Connecting…"
+                        };
+                        ui.label(txt(empty, t, -1.0, t.muted));
                     }
-                    for m in extra.iter().filter(|m| find_model(&models, m).is_none()) {
+                    for m in extra.iter().filter(|m| find_model(models, m).is_none()) {
                         if choice(ui, t, new.model == *m, m, "Added by you", t.agent(a)) {
                             new.model = m.clone();
                         }
@@ -1797,29 +1957,32 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.set_width(262.0);
-                ui.label(txt("Effort", t, -2.0, t.muted));
-                let efforts = efforts(&models, &new.model);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    ui.spacing_mut().button_padding = vec2(8.0, 4.0);
-                    for x in std::iter::once(String::new()).chain(efforts.iter().cloned()) {
-                        let on = new.effort == x;
-                        let l = if x.is_empty() { "default" } else { &x };
-                        if ui.add(Button::new(txt(l, t, -1.5, if on { t.on(t.agent(a)) } else { t.text })).fill(if on { t.agent(a) } else { t.hover() })).clicked() {
-                            new.effort = x;
+                let max_height = (ui.ctx().content_rect().height() - 106.0).max(120.0);
+                ScrollArea::vertical().id_salt(("permissions", a)).max_height(max_height).min_scrolled_height(max_height).show(ui, |ui| {
+                    ui.label(txt("Effort", t, -2.0, t.muted));
+                    let efforts = efforts(models, &new.model);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                        for x in std::iter::once(String::new()).chain(efforts.iter().cloned()) {
+                            let on = new.effort == x;
+                            let l = if x.is_empty() { "default" } else { &x };
+                            if ui.add(Button::new(txt(l, t, -1.5, if on { t.on(t.agent(a)) } else { t.text })).fill(if on { t.agent(a) } else { t.hover() })).clicked() {
+                                new.effort = x;
+                            }
+                        }
+                    });
+                    if !models.is_empty() && !new.effort.is_empty() && !efforts.contains(&new.effort) {
+                        new.effort.clear();
+                    }
+                    ui.add_space(6.0);
+                    ui.label(txt("Permission", t, -2.0, t.muted));
+                    for p in perms(a) {
+                        if choice(ui, t, cfg.perm == p.0, p.1, p.2, if matches!(p.0, "full" | "bypassPermissions") { t.warn } else { t.agent(a) }) {
+                            perm_new = Some(p.0);
                         }
                     }
                 });
-                if !models.is_empty() && !new.effort.is_empty() && !efforts.contains(&new.effort) {
-                    new.effort.clear();
-                }
-                ui.add_space(6.0);
-                ui.label(txt("Permission", t, -2.0, t.muted));
-                for p in perms(a) {
-                    if choice(ui, t, cfg.perm == p.0, p.1, p.2, if matches!(p.0, "full" | "bypassPermissions") { t.warn } else { t.agent(a) }) {
-                        perm_new = Some(p.0);
-                    }
-                }
             });
         });
     });
@@ -1943,33 +2106,43 @@ fn tool_icon(n: &str) -> &'static str {
 fn fold(ui: &mut Ui, t: &Theme, id: &str, g: &str, name: &str, title: &str, open: bool, state: Option<ToolState>, counts: Option<(usize, usize)>) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let resp = ui.interact(rect, Id::unique(("fold", id)), Sense::click());
-    let h = anim(ui, t, resp.id, resp.hovered());
+    resp.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, open, format!("{name} {title}")));
+    if !ui.is_rect_visible(rect) {
+        return resp.clicked();
+    }
+    let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
+    let k = anim(ui, t, resp.id.with("open"), open);
     ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), t.r_small(), t.raised.gamma_multiply(h));
     let y = rect.center().y;
-    match state {
-        Some(ToolState::Running) => {
-            let r = Rect::from_center_size(pos2(rect.left() + 8.0, y), Vec2::splat(13.0));
-            Spinner::new().color(t.muted).paint_at(ui, r);
-        }
-        _ => {
-            let col = if state == Some(ToolState::Failed) { t.bad } else { t.muted };
-            ui.painter().text(pos2(rect.left() + 8.0, y), Align2::CENTER_CENTER, g, FontId::proportional(15.0), col);
-        }
+    let icon_pos = pos2(rect.left() + 8.0, y);
+    if state == Some(ToolState::Running) {
+        dot(ui, t, icon_pos, t.accent, true);
+    } else {
+        let col = if state == Some(ToolState::Failed) { t.bad } else { t.muted };
+        ui.painter().text(icon_pos, Align2::CENTER_CENTER, g, FontId::proportional(15.0), col);
     }
-    let n = ui.painter().text(pos2(rect.left() + 24.0, y), Align2::LEFT_CENTER, name, FontId::new(t.size - 1.0, bold()), t.text);
     let mut right = rect.right() - 18.0;
-    ui.painter().text(pos2(rect.right() - 6.0, y), Align2::CENTER_CENTER, if open { ic::CARET_DOWN } else { ic::CARET_RIGHT }, FontId::proportional(12.0), t.muted.gamma_multiply(0.4 + 0.6 * h));
+    let center = pos2(rect.right() - 6.0, y);
+    let direction = Vec2::angled(k * std::f32::consts::FRAC_PI_2);
+    let tip = center + direction * 2.0;
+    let base = center - direction * 1.5;
+    let stroke = Stroke::new(1.5, mix(t.muted, t.accent, h.max(k)));
+    for sign in [-1.0, 1.0] {
+        ui.painter().line_segment([base + direction.rot90() * (sign * 3.5), tip], stroke);
+    }
     if let Some((p, m)) = counts {
         let r = ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, format!("-{m}"), t.f(-2.0), t.bad);
         let r = ui.painter().text(pos2(r.left() - 5.0, y), Align2::RIGHT_CENTER, format!("+{p}"), t.f(-2.0), t.good);
         right = r.left() - 8.0;
     }
+    let clip = Rect::from_min_max(rect.min, pos2(right, rect.bottom())).intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(clip);
+    let n = p.text(pos2(rect.left() + 24.0, y), Align2::LEFT_CENTER, name, FontId::new(t.size - 1.0, bold()), t.text);
     let x = n.right() + 8.0;
     if right > x {
         let p = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(right, rect.bottom())).intersect(ui.clip_rect()));
         p.text(pos2(x, y), Align2::LEFT_CENTER, title, FontId::new(t.code_size - 0.5, FontFamily::Monospace), t.muted);
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::DisclosureTriangle, true, format!("{name} {title}")));
     resp.clicked()
 }
 
@@ -2003,17 +2176,19 @@ mod tests {
         i
     }
     #[test]
-    fn interleaved_turns_pair_up() {
+    fn interleaved_turns_keep_each_author_together() {
         let v = vec![it(Author::User, 0), it(Author::Codex, 2), it(Author::Claude, 1), it(Author::Codex, 2), it(Author::Claude, 1)];
-        assert_eq!(groups(&v), vec![Group::One(0), Group::Many(vec![(Agent::Claude, vec![2, 4]), (Agent::Codex, vec![1, 3])])]);
+        assert_eq!(groups(&v), vec![Group::One(0), Group::Turn(Agent::Codex, vec![1, 3]), Group::Turn(Agent::Claude, vec![2, 4])]);
     }
     #[test]
-    fn answers_to_one_message_pair_even_when_short() {
+    fn parallel_answers_keep_first_appearance_order() {
         let v = vec![it(Author::User, 0), it(Author::Codex, 1), it(Author::Claude, 1)];
-        assert_eq!(groups(&v), vec![Group::One(0), Group::Many(vec![(Agent::Claude, vec![2]), (Agent::Codex, vec![1])])]);
+        assert_eq!(groups(&v), vec![Group::One(0), Group::Turn(Agent::Codex, vec![1]), Group::Turn(Agent::Claude, vec![2])]);
         let v = vec![it(Author::User, 0), it(Author::Cursor, 1), it(Author::Claude, 1), it(Author::Grok, 1), it(Author::Claude, 2)];
-        let side = Group::Many(vec![(Agent::Claude, vec![2]), (Agent::Grok, vec![3]), (Agent::Cursor, vec![1])]);
-        assert_eq!(groups(&v), vec![Group::One(0), side, Group::Turn(Agent::Claude, vec![4])]);
+        assert_eq!(groups(&v), vec![
+            Group::One(0), Group::Turn(Agent::Cursor, vec![1]), Group::Turn(Agent::Claude, vec![2]),
+            Group::Turn(Agent::Grok, vec![3]), Group::Turn(Agent::Claude, vec![4]),
+        ]);
     }
     #[test]
     fn partner_answer_sits_between_question_and_rest() {

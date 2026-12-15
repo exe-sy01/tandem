@@ -6,3 +6,4 @@
 /ios/build/
 /ios/*.xcodeproj/
 /ios/*.ipa
+/HARNESS_IDEAS.md

@@ -84,6 +84,13 @@ pub fn repo(cwd: &str) -> Option<PathBuf> {
     git(Path::new(cwd), &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from).filter(|p| p.is_dir())
 }
 
+/// The repository a folder belongs to, if it keeps any of the folder's files. An empty or
+/// unrelated repository in a parent folder, such as one around a whole folder of projects,
+/// does not make the folder part of it.
+pub fn owning_repo(cwd: &str) -> Option<PathBuf> {
+    repo(cwd).filter(|_| git(Path::new(cwd), &["ls-files", "--error-unmatch", "--", "."]).is_ok())
+}
+
 pub(crate) fn tracked(dir: &Path) -> Result<Vec<String>, String> {
     let files = git_index(dir, &["ls-files", "--cached", "-z"], None, None)?;
     Ok(files.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
@@ -237,6 +244,22 @@ pub fn remove(c: &Copy) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_empty_parent_repository_does_not_own_a_project() {
+        if crate::snap::git().is_none() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("tandem-own-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(d.join("game")).unwrap();
+        std::fs::write(d.join("game/a.txt"), "one\n").unwrap();
+        git(&d, &["init", "-q"]).unwrap();
+        let game = d.join("game").to_string_lossy().to_string();
+        assert!(repo(&game).is_some());
+        assert!(owning_repo(&game).is_none());
+        git(&d, &["add", "game/a.txt"]).unwrap();
+        assert!(owning_repo(&game).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn copy_change_apply_and_remove() {
         if crate::snap::git().is_none() {

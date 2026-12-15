@@ -1,13 +1,11 @@
 use crate::model::Agent;
-use crate::settings::{Palette, Settings};
+use crate::settings::Settings;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Vec2};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
-    pub layout: crate::layout::Template,
-    pub dark: bool,
     pub bg: Color32,
     pub panel: Color32,
     pub raised: Color32,
@@ -29,9 +27,12 @@ pub struct Theme {
     pub gap: f32,
 }
 
-fn c(x: [u8; 3]) -> Color32 {
-    Color32::from_rgb(x[0], x[1], x[2])
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
+pub const ACCENT: Color32 = rgb(0xB4A6FF);
+pub const BACKGROUND: Color32 = rgb(0x14151B);
+
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
@@ -39,30 +40,26 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 impl Theme {
     pub fn new(s: &Settings) -> Self {
-        let p: Palette = s.palette();
-        let (good, bad, warn) = if p.dark { ([0x5F, 0xC3, 0x8A], [0xEB, 0x6F, 0x6F], [0xE0, 0xB0, 0x55]) } else { ([0x1B, 0x7F, 0x4B], [0xC0, 0x35, 0x35], [0x94, 0x62, 0x00]) };
         Self {
-            layout: s.layout,
-            dark: p.dark,
-            bg: c(p.bg),
-            panel: c(p.panel),
-            raised: c(p.raised),
-            line: c(p.line),
-            text: c(p.text),
-            muted: c(p.muted),
-            accent: c(p.accent),
-            claude: c(p.claude),
-            codex: c(p.codex),
-            grok: c(p.grok),
-            cursor: c(p.cursor),
-            good: c(good),
-            bad: c(bad),
-            warn: c(warn),
-            radius: match s.layout { crate::layout::Template::Console => 2.0, crate::layout::Template::Mosaic => s.radius + 5.0, _ => s.radius },
+            bg: BACKGROUND,
+            panel: rgb(0x101116),
+            raised: rgb(0x202129),
+            line: rgb(0x33353F),
+            text: rgb(0xF1F1F6),
+            muted: rgb(0xA1A4B5),
+            accent: ACCENT,
+            claude: rgb(0xF4AE8A),
+            codex: rgb(0x80DCC6),
+            grok: rgb(0xA4BFFF),
+            cursor: rgb(0xEBA5CF),
+            good: rgb(0x77D6AA),
+            bad: rgb(0xFF8F98),
+            warn: rgb(0xF1C478),
+            radius: 11.0,
             size: s.font_size,
             code_size: s.code_size,
             anim: s.animations,
-            gap: if s.compact || s.layout == crate::layout::Template::Console { 4.0 } else { 8.0 },
+            gap: if s.compact { 4.0 } else { 8.0 },
         }
     }
     pub fn agent(&self, a: Agent) -> Color32 {
@@ -71,8 +68,7 @@ impl Theme {
             Agent::Codex => self.codex,
             Agent::Grok => self.grok,
             Agent::Cursor => self.cursor,
-            // Google's blue, between ChatGPT's teal and Grok's violet.
-            Agent::GeminiCli => if self.dark { Color32::from_rgb(0x5B, 0x8D, 0xEF) } else { Color32::from_rgb(0x2F, 0x5F, 0xC8) },
+            Agent::GeminiCli => rgb(0x86B4FF),
             a if a.api().is_some() => self.accent,
             // An agent added later than this list falls back to the accent, rather than crashing.
             other => [self.accent, self.good, self.warn, self.grok, self.claude, self.codex, self.muted, self.codex].get(other.i() - 4).copied().unwrap_or(self.accent),
@@ -106,20 +102,20 @@ impl Theme {
     }
 
     pub fn apply(&self, ctx: &egui::Context, scale: f32) {
-        ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
+        ctx.set_theme(egui::Theme::Dark);
         if (ctx.zoom_factor() - scale).abs() > 0.001 {
             ctx.set_zoom_factor(scale);
         }
         let t = *self;
         ctx.all_styles_mut(move |s| {
             let v = &mut s.visuals;
-            v.dark_mode = t.dark;
+            v.dark_mode = true;
             v.override_text_color = Some(t.text);
             v.weak_text_color = Some(t.muted);
             v.panel_fill = t.bg;
-            v.window_fill = t.raised;
+            v.window_fill = mix(t.bg, t.raised, 0.55);
             v.extreme_bg_color = t.panel;
-            v.text_edit_bg_color = Some(mix(t.raised, t.text, 0.03));
+            v.text_edit_bg_color = Some(mix(t.raised, t.text, 0.035));
             v.faint_bg_color = t.raised;
             v.code_bg_color = t.raised;
             v.hyperlink_color = t.accent;
@@ -128,9 +124,9 @@ impl Theme {
             v.window_stroke = Stroke::new(1.0, t.line);
             v.window_corner_radius = CornerRadius::same((t.radius + 2.0) as u8);
             v.menu_corner_radius = t.r();
-            v.popup_shadow = Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if t.dark { 110 } else { 36 }) };
+            v.popup_shadow = Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(100) };
             v.window_shadow = v.popup_shadow;
-            v.selection.bg_fill = mix(t.bg, t.accent, if t.dark { 0.42 } else { 0.28 });
+            v.selection.bg_fill = mix(t.bg, t.accent, 0.33);
             v.selection.stroke = Stroke::new(1.0, t.text);
             v.striped = false;
             v.slider_trailing_fill = true;
@@ -153,10 +149,12 @@ impl Theme {
             }
             s.spacing.item_spacing = Vec2::new(8.0, 6.0);
             s.spacing.button_padding = Vec2::new(10.0, 5.0);
-            s.spacing.menu_margin = Margin::same(6);
+            s.spacing.menu_margin = Margin::same(7);
+            s.spacing.window_margin = Margin::same(16);
             s.spacing.interact_size.y = 26.0;
             s.spacing.scroll = egui::style::ScrollStyle { floating: true, bar_width: 8.0, ..egui::style::ScrollStyle::thin() };
-            s.animation_time = if t.anim { 0.18 } else { 0.0 };
+            s.animation_time = if t.anim { 0.175 } else { 0.0 };
+            s.scroll_animation = if t.anim { egui::style::ScrollAnimation::duration(0.17) } else { egui::style::ScrollAnimation::none() };
             s.interaction.tooltip_delay = 0.35;
             s.text_styles = BTreeMap::from([
                 (TextStyle::Small, t.f(-2.5)),
@@ -225,7 +223,6 @@ pub fn load_fonts(ctx: &egui::Context, s: &Settings, preview_name: &str) {
     let ui = put("ui", &s.ui_font, 400);
     let uib = put("ui-b", &s.ui_font, 600);
     let code = put("code", &s.code_font, 400);
-    let serif = put("editorial", "Georgia", 400);
     let pv = if preview_name.is_empty() { None } else { put("pv", preview_name, 400) };
     // Symbols and scripts the chosen font lacks.
     let fall: Vec<String> = [("fb1", "Segoe UI Symbol"), ("fb2", "Microsoft YaHei"), ("fb3", "Malgun Gothic")].iter().filter_map(|(k, n)| put(k, n, 400)).collect();
@@ -250,7 +247,6 @@ pub fn load_fonts(ctx: &egui::Context, s: &Settings, preview_name: &str) {
     d.families.insert(bold(), b);
     d.families.insert(FontFamily::Monospace, mono);
     d.families.insert(preview(), pvc);
-    d.families.insert(FontFamily::Name("editorial".into()), chain(serif, &base));
     ctx.set_fonts(d);
 }
 
@@ -267,7 +263,7 @@ pub fn title_bar(frame: &eframe::Frame, t: &Theme) {
             let set = |attr: u32, v: u32| unsafe {
                 DwmSetWindowAttribute(w.hwnd.get() as *mut _, attr, &v as *const u32 as *const _, 4);
             };
-            set(20, t.dark as u32);
+            set(20, 1);
             set(35, rgb(t.panel));
             set(36, rgb(t.muted));
             set(34, rgb(t.line));
@@ -275,4 +271,20 @@ pub fn title_bar(frame: &eframe::Frame, t: &Theme) {
     }
     #[cfg(not(windows))]
     let _ = (frame, t);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn motion_switch_controls_panels_and_scrolling() {
+        let ctx=egui::Context::default();
+        for animations in [true,false,true] {
+            let t=Theme::new(&Settings {animations,..Default::default()});
+            t.apply(&ctx,1.);
+            let style=ctx.global_style();
+            assert_eq!(style.animation_time>0.,animations);
+            assert_eq!(style.scroll_animation.duration.max>0.,animations);
+        }
+    }
 }

@@ -9,7 +9,7 @@ use egui::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---- diff ----
 
@@ -71,14 +71,24 @@ pub fn diff_view(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32) {
 
 // ---- files ----
 
+struct Directory {
+    read_at: Instant,
+    entries: Arc<[(PathBuf, String, bool)]>,
+    error: Option<String>,
+}
+
+type SearchSlot = Arc<Mutex<Option<Vec<PathBuf>>>>;
+
 #[derive(Default)]
 pub struct Files {
     root: String,
-    cache: HashMap<PathBuf, (Instant, Vec<(String, bool)>)>,
+    cache: HashMap<PathBuf, Directory>,
     open: HashSet<PathBuf>,
     pub file: Option<OpenFile>,
     filter: String,
-    found: Vec<PathBuf>,
+    found: Arc<[PathBuf]>,
+    search_after: Option<Instant>,
+    searching: Option<SearchSlot>,
 }
 pub struct OpenFile {
     pub path: PathBuf,
@@ -90,7 +100,61 @@ pub struct OpenFile {
 }
 
 impl Files {
+    fn set_root(&mut self, cwd: &str) {
+        if self.root != cwd {
+            self.root = cwd.into();
+            self.cache.clear();
+            self.open.clear();
+            self.filter.clear();
+            self.reset_search();
+            if self.file.as_ref().is_none_or(|f| f.text == f.saved) {
+                self.file = None;
+            }
+        }
+    }
+
+    fn reset_search(&mut self) {
+        self.searching = None;
+        self.found = Arc::default();
+        self.search_after = (self.filter.len() > 1).then(|| Instant::now() + Duration::from_millis(130));
+    }
+
+    /// Give each query its own result slot. Changing project or typing again drops
+    /// the slot, so an older walk stops and can never publish stale matches.
+    fn search(&mut self, ctx: &Context) {
+        if let Some(at) = self.search_after {
+            if at > Instant::now() {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+                return;
+            }
+            self.search_after = None;
+            let slot = Arc::downgrade(self.searching.insert(Arc::default()));
+            let (cwd, query, ctx) = (self.root.clone(), self.filter.to_lowercase(), ctx.clone());
+            std::thread::spawn(move || {
+                let paths = ignore::WalkBuilder::new(cwd)
+                    .max_depth(Some(12))
+                    .build()
+                    .take_while(|_| slot.strong_count() != 0)
+                    .flatten()
+                    .take(30_000)
+                    .filter(|x| x.file_type().is_some_and(|f| f.is_file()) && x.file_name().to_string_lossy().to_lowercase().contains(&query))
+                    .take(100)
+                    .map(|x| x.into_path())
+                    .collect();
+                if let Some(slot) = slot.upgrade() {
+                    *slot.lock().unwrap() = Some(paths);
+                    ctx.request_repaint();
+                }
+            });
+        }
+        if let Some(paths) = self.searching.as_ref().and_then(|slot| slot.lock().unwrap().take()) {
+            self.found = paths.into();
+            self.searching = None;
+        }
+    }
+
     pub fn open_path(&mut self, cwd: &str, p: &str) {
+        if !cwd.is_empty() { self.set_root(cwd); }
         let p = p.trim().trim_start_matches("file:///");
         // "src/a.rs:12" is a place in a file.
         let p = match p.rsplit_once(':') {
@@ -98,9 +162,8 @@ impl Files {
             _ => p,
         };
         let path = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(cwd).join(p) };
-        if self.file.as_ref().is_some_and(|f| f.text != f.saved && f.path != path) {
-            let f = self.file.as_mut().unwrap();
-            f.note = "Save or discard your edits first".into();
+        if let Some(f) = self.file.as_mut().filter(|f| f.text != f.saved) {
+            if f.path != path { f.note = "Save or discard your edits first".into(); }
             return;
         }
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -118,102 +181,125 @@ impl Files {
 
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
         let cwd = e.sessions[si].cwd.clone();
-        if self.root != cwd {
-            self.root = cwd.clone();
-            self.cache.clear();
-            self.open.clear();
-            if self.file.as_ref().is_none_or(|f| f.text == f.saved) {
-                self.file = None;
-            }
-        }
+        self.set_root(&cwd);
         if self.file.is_some() {
             self.viewer(ui, t, e, si);
             return;
         }
         ui.horizontal(|ui| {
-            let w = ui.available_width() - 2.0 * (28.0 + ui.spacing().item_spacing.x);
-            if ui.add(TextEdit::singleline(&mut self.filter).hint_text("Find a file").desired_width(w)).changed() {
-                self.found.clear();
-                if self.filter.len() > 1 {
-                    let q = self.filter.to_lowercase();
-                    self.found = ignore::WalkBuilder::new(&cwd)
-                        .max_depth(Some(12))
-                        .build()
-                        .flatten()
-                        .take(30_000)
-                        .filter(|x| x.file_type().is_some_and(|f| f.is_file()) && x.file_name().to_string_lossy().to_lowercase().contains(&q))
-                        .take(100)
-                        .map(|x| x.into_path())
-                        .collect();
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon(ui, t, ic::FOLDER_OPEN, "Open in Explorer").clicked() {
+                    let _ = open::that(&cwd);
                 }
-            }
-            if icon(ui, t, ic::ARROW_CLOCKWISE, "Refresh").clicked() {
-                self.cache.clear();
-            }
-            if icon(ui, t, ic::FOLDER_OPEN, "Open in Explorer").clicked() {
-                let _ = open::that(&cwd);
+                if icon(ui, t, ic::ARROW_CLOCKWISE, "Refresh files").clicked() {
+                    self.cache.clear();
+                    self.reset_search();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(strong(util::place(&cwd), t, 0.)).truncate()).on_hover_text(&cwd);
+                });
+            });
+        });
+        ui.horizontal(|ui| {
+            let clear = !self.filter.is_empty();
+            let w = ui.available_width() - if clear { 28. + ui.spacing().item_spacing.x } else { 0. };
+            let edit = ui.add(TextEdit::singleline(&mut self.filter).hint_text("Find a file").desired_width(w.max(40.)));
+            if edit.changed() { self.reset_search(); }
+            if clear && icon(ui, t, ic::X, "Clear search").clicked() {
+                self.filter.clear();
+                self.reset_search();
+                edit.request_focus();
             }
         });
+        self.search(ui.ctx());
         ui.add_space(4.0);
-        ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(("tree", &cwd, self.filter.len() > 1)).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if self.filter.len() > 1 {
                 let found = self.found.clone();
+                if self.search_after.is_some() || self.searching.is_some() {
+                    ui.label(txt("Searching…", t, -1., t.muted));
+                    return;
+                }
                 if found.is_empty() {
                     empty(ui, t, ic::MAGNIFYING_GLASS, "No matching files", "Ignored files are not searched");
                 }
-                for p in found {
-                    self.entry(ui, t, e, si, &p, &util::rel(&p.to_string_lossy(), &cwd), false, 0);
+                for p in found.iter() {
+                    self.entry(ui, t, e, si, p, &util::rel(&p.to_string_lossy(), &cwd), false, 0);
                 }
             } else {
+                if self.filter.len() == 1 { ui.label(txt("Type another character to search", t, -1., t.muted)); }
                 self.dir(ui, t, e, si, Path::new(&cwd), 0);
             }
         });
     }
 
     fn dir(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, d: &Path, depth: usize) {
-        let stale = self.cache.get(d).is_none_or(|c| c.0.elapsed().as_secs() > 3);
+        let stale = self.cache.get(d).is_none_or(|c| c.read_at.elapsed() >= Duration::from_secs(3));
         if stale {
-            let mut v: Vec<(String, bool)> = std::fs::read_dir(d)
+            let entries = std::fs::read_dir(d);
+            let error = entries.as_ref().err().map(ToString::to_string);
+            let mut v: Vec<_> = entries
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(|x| (x.file_name().to_string_lossy().to_string(), x.file_type().is_ok_and(|f| f.is_dir())))
-                .filter(|x| x.0 != ".git")
+                .map(|x| (x.path(), x.file_name().to_string_lossy().to_string(), x.file_type().is_ok_and(|f| f.is_dir())))
+                .filter(|x| x.1 != ".git")
                 .collect();
-            v.sort_by_key(|x| (!x.1, x.0.to_lowercase()));
+            v.sort_by_cached_key(|x| (!x.2, x.1.to_lowercase()));
             v.truncate(1500);
-            self.cache.insert(d.into(), (Instant::now(), v));
+            self.cache.insert(d.into(), Directory { read_at: Instant::now(), entries: v.into(), error });
             ui.ctx().request_repaint_after_secs(3.2);
         }
-        let list = self.cache[d].1.clone();
-        for (n, is_dir) in list {
-            let p = d.join(&n);
-            self.entry(ui, t, e, si, &p, &n, is_dir, depth);
-            if is_dir && self.open.contains(&p) && depth < 24 {
-                self.dir(ui, t, e, si, &p, depth + 1);
+        let directory = &self.cache[d];
+        if let Some(error) = &directory.error {
+            ui.add(Label::new(txt(error, t, -1., t.warn)).wrap());
+            return;
+        }
+        if depth == 0 && directory.entries.is_empty() {
+            empty(ui, t, ic::FOLDER_OPEN, "This folder is empty", "New project files will appear here.");
+            return;
+        }
+        let list = directory.entries.clone();
+        for (p, n, is_dir) in list.iter() {
+            self.entry(ui, t, e, si, p, n, *is_dir, depth);
+            if *is_dir && self.open.contains(p) && depth < 24 {
+                self.dir(ui, t, e, si, p, depth + 1);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn entry(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, p: &Path, label: &str, is_dir: bool, depth: usize) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::click());
+        let (name, dir) = label.rsplit_once('/').map_or((label, ""), |(dir, name)| (name, dir));
+        let height = if dir.is_empty() { t.size + 10. + t.gap * 0.5 } else { t.size * 2. + 15. };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
         ui.painter().rect_filled(rect, t.r_small(), t.raised.gamma_multiply(h));
-        let x = rect.left() + 6.0 + depth as f32 * 14.0;
+        let x = rect.left() + 5.0 + (depth as f32 * 14.0).min(rect.width() * 0.45);
         let open = self.open.contains(p);
         let dim = matches!(label, "node_modules" | "target" | "dist" | "build" | ".venv" | "__pycache__" | "obj" | "bin") || label.starts_with('.');
-        let col = if dim { t.muted.gamma_multiply(0.75) } else { t.text };
+        let col = if dim { t.muted } else { t.text };
         if is_dir {
-            ui.painter().text(pos2(x + 4.0, rect.center().y), Align2::CENTER_CENTER, if open { ic::CARET_DOWN } else { ic::CARET_RIGHT }, FontId::proportional(11.0), t.muted);
+            let k = anim(ui, t, ui.make_persistent_id(p), open);
+            let c = pos2(x + 4., rect.center().y);
+            let dir = Vec2::angled(k * std::f32::consts::FRAC_PI_2);
+            for sign in [-1., 1.] {
+                ui.painter().line_segment([c + dir * 1.6, c - dir * 1.6 + dir.rot90() * sign * 3.2], Stroke::new(1.2, t.muted));
+            }
         }
         let g = if is_dir { if open { ic::FOLDER_OPEN } else { ic::FOLDER } } else { file_icon(label) };
         ui.painter().text(pos2(x + 18.0, rect.center().y), Align2::CENTER_CENTER, g, FontId::proportional(15.0), if is_dir { t.accent.gamma_multiply(0.8) } else { t.muted });
-        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(pos2(x + 30.0, rect.center().y), Align2::LEFT_CENTER, label, t.f(-1.0), col);
+        let p_label = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let y = if dir.is_empty() { rect.center().y } else { rect.center().y - t.size * 0.6 };
+        p_label.text(pos2(x + 32.0, y), Align2::LEFT_CENTER, name, t.f(-0.5), col);
+        if !dir.is_empty() {
+            p_label.text(pos2(x + 32.0, rect.center().y + t.size * 0.6), Align2::LEFT_CENTER, dir, t.f(-2.0), t.muted);
+        }
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
         if resp.clicked() {
             if is_dir {
@@ -224,8 +310,8 @@ impl Files {
                 self.open_path("", &p.to_string_lossy());
             }
         }
-        let ps = p.to_string_lossy().to_string();
-        resp.context_menu(|ui| {
+        resp.on_hover_text(label).context_menu(|ui| {
+            let ps = p.to_string_lossy().to_string();
             if menu_item(ui, t, ic::AT, "Mention in chat") {
                 let s = &mut e.sessions[si];
                 s.draft = format!("{}@{} ", s.draft, util::rel(&ps, &s.cwd));
@@ -350,81 +436,116 @@ pub struct Changes {
     sel: Option<String>,
     state: Arc<Mutex<GitState>>,
     asked: Option<(String, Instant)>,
+    chat: Arc<DiffTable>,
+    revisions: Vec<(String, u32)>,
 }
+type DiffTable = BTreeMap<String, Change>;
+
+#[derive(Default)]
+struct Change {
+    who: Vec<Agent>,
+    kind: String,
+    diff: String,
+    counts: (usize, usize),
+}
+
+impl Change {
+    fn append(&mut self, agent: Option<Agent>, change: &FileDiff) {
+        if let Some(a) = agent && !self.who.contains(&a) { self.who.push(a); }
+        self.kind.clone_from(&change.kind);
+        self.diff.push_str(&change.diff);
+        if !self.diff.is_empty() && !self.diff.ends_with('\n') { self.diff.push('\n'); }
+        let (added, removed) = change.counts();
+        self.counts.0 += added;
+        self.counts.1 += removed;
+    }
+}
+
 #[derive(Default)]
 struct GitState {
     repo: bool,
     branch: String,
-    files: Vec<(String, String, String)>,
+    files: Arc<DiffTable>,
     busy: bool,
 }
 
 impl Changes {
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, open_file: &mut Option<String>) {
-        let cwd = e.sessions[si].cwd.clone();
-        let due = self.asked.as_ref().is_none_or(|(c, at)| *c != cwd || at.elapsed().as_secs() > 4);
-        if due && !self.state.lock().unwrap().busy {
-            self.asked = Some((cwd.clone(), Instant::now()));
-            self.state.lock().unwrap().busy = true;
-            let (st, cx) = (self.state.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let g = git_state(&cwd);
-                *st.lock().unwrap() = g;
-                cx.request_repaint();
-            });
-        }
-        ui.ctx().request_repaint_after_secs(4.2);
+        let s = &e.sessions[si];
         ui.horizontal(|ui| {
-            segmented(ui, t, "chg", &mut self.git, &[(false, "This chat", t.text), (true, "Git", t.text)]);
-            let st = self.state.lock().unwrap();
-            if self.git && st.repo {
-                ui.label(txt(format!("{} {}", ic::GIT_BRANCH, st.branch), t, -1.5, t.muted));
+            if segmented(ui, t, "chg", &mut self.git, &[(false, "This chat", t.text), (true, "Git", t.text)]) {
+                self.sel = None;
             }
         });
-        ui.add_space(6.0);
-        // path -> (agents, diff text)
-        let mut files: BTreeMap<String, (Vec<Agent>, String, String)> = BTreeMap::new();
-        if self.git {
+        let files = if self.git {
+            if self.asked.as_ref().is_some_and(|(c, _)| *c != s.cwd) {
+                // A previous project's worker may still be in flight.
+                self.state = Arc::default();
+                self.asked = None;
+                self.sel = None;
+            }
+            if self.asked.as_ref().is_none_or(|(_, at)| at.elapsed().as_secs() >= 4) && !self.state.lock().unwrap().busy {
+                let cwd = s.cwd.clone();
+                self.asked = Some((cwd.clone(), Instant::now()));
+                self.state.lock().unwrap().busy = true;
+                let (st, cx) = (self.state.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let g = git_state(&cwd);
+                    *st.lock().unwrap() = g;
+                    cx.request_repaint();
+                });
+            }
+            ui.ctx().request_repaint_after_secs(4.2);
             let st = self.state.lock().unwrap();
             if !st.repo {
-                drop(st);
-                empty(ui, t, ic::GIT_BRANCH, "Not a Git project", "Changes made by the agents are under This chat");
+                if st.busy {
+                    ui.label(txt("Checking Git changes…", t, -1., t.muted));
+                } else {
+                    empty(ui, t, ic::GIT_BRANCH, "No Git repository", "See This chat for agent edits");
+                }
                 return;
             }
-            for (p, k, d) in &st.files {
-                files.insert(p.clone(), (vec![], k.clone(), d.clone()));
-            }
+            ui.add(Label::new(txt(format!("{}  {}", ic::GIT_BRANCH, st.branch), t, -1., t.muted)).truncate()).on_hover_text(&st.branch);
+            st.files.clone()
         } else {
-            for (a, d) in e.sessions[si].changes() {
-                let f = files.entry(util::rel(&d.path, &e.sessions[si].cwd)).or_default();
-                if !f.0.contains(&a) {
-                    f.0.push(a);
+            // Tool completions bump the item's revision. Hover animations and streamed
+            // text should never concatenate and recount all diffs in the transcript.
+            let revisions = std::iter::once((&s.id, 0)).chain(s.items.iter().filter_map(|it| {
+                matches!(&it.body, Body::Tool { diffs, .. } if !diffs.is_empty()).then_some((&it.id, it.rev))
+            }));
+            if self.revisions.iter().map(|(id, rev)| (id, *rev)).ne(revisions.clone()) {
+                if self.revisions.first().is_none_or(|(id, _)| *id != s.id) { self.sel = None; }
+                self.revisions = revisions.map(|(id, rev)| (id.clone(), rev)).collect();
+                let mut files = DiffTable::new();
+                for (a, d) in s.changes() {
+                    files.entry(util::rel(&d.path, &s.cwd)).or_default().append(Some(a), d);
                 }
-                f.1 = d.kind.clone();
-                f.2.push_str(&d.diff);
-                if !f.2.ends_with('\n') {
-                    f.2.push('\n');
-                }
+                self.chat = Arc::new(files);
             }
-        }
+            self.chat.clone()
+        };
         if files.is_empty() {
             let hint = if self.git { "Your working tree matches the last commit" } else { "Edits made by the agents appear here" };
             empty(ui, t, ic::GIT_DIFF, "No changes yet", hint);
             return;
         }
-        let total = files.values().map(|f| FileDiff { path: String::new(), kind: String::new(), diff: f.2.clone() }.counts()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let total = files.values().fold((0, 0), |a, f| (a.0 + f.counts.0, a.1 + f.counts.1));
         ui.horizontal(|ui| {
             ui.label(txt(format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" }), t, -1.5, t.muted));
             ui.label(txt(format!("+{}", total.0), t, -1.5, t.good));
             ui.label(txt(format!("-{}", total.1), t, -1.5, t.bad));
         });
+        ui.separator();
         let mut revert: Option<String> = None;
-        let revert = &mut revert;
-        ScrollArea::vertical().id_salt("changes").auto_shrink([false, false]).show(ui, |ui| {
-            for (p, (who, kind, diff)) in &files {
+        ScrollArea::vertical().id_salt(("changes", &s.id, self.git)).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.;
+            for (p, Change { who, kind, diff, counts: c }) in files.iter() {
                 let open = self.sel.as_deref() == Some(p);
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                let h = anim(ui, t, resp.id, resp.hovered() || open);
+                let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
+                let height = if dir.is_empty() { t.size + 16. } else { t.size * 2. + 15. };
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+                if !open && !ui.is_rect_visible(rect) { continue; }
+                let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus() || open);
                 ui.painter().rect_filled(rect, t.r_small(), t.raised.gamma_multiply(h));
                 let y = rect.center().y;
                 let (g, col) = match kind.as_str() {
@@ -433,7 +554,6 @@ impl Changes {
                     _ => (ic::FILE_DASHED, t.muted),
                 };
                 ui.painter().text(pos2(rect.left() + 14.0, y), Align2::CENTER_CENTER, g, FontId::proportional(15.0), col);
-                let c = FileDiff { path: String::new(), kind: String::new(), diff: diff.clone() }.counts();
                 let r = ui.painter().text(pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, format!("-{}", c.1), t.f(-2.0), t.bad);
                 let r = ui.painter().text(pos2(r.left() - 5.0, y), Align2::RIGHT_CENTER, format!("+{}", c.0), t.f(-2.0), t.good);
                 let mut x = r.left() - 10.0;
@@ -442,10 +562,12 @@ impl Changes {
                     x -= 10.0;
                 }
                 let clip = Rect::from_min_max(rect.min, pos2(x - 4.0, rect.bottom())).intersect(ui.clip_rect());
-                let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
-                let nr = ui.painter().with_clip_rect(clip).text(pos2(rect.left() + 28.0, y), Align2::LEFT_CENTER, name, t.f(-1.0), t.text);
-                ui.painter().with_clip_rect(clip).text(pos2(nr.right() + 8.0, y), Align2::LEFT_CENTER, dir, t.f(-2.0), t.muted);
+                let labels = ui.painter().with_clip_rect(clip);
+                let offset = if dir.is_empty() { 0. } else { t.size * 0.6 };
+                labels.text(pos2(rect.left() + 28., y - offset), Align2::LEFT_CENTER, name, t.f(-0.5), if open { t.accent } else { t.text });
+                if !dir.is_empty() { labels.text(pos2(rect.left() + 28., y + offset), Align2::LEFT_CENTER, dir, t.f(-2.), t.muted); }
                 resp.widget_info(|| WidgetInfo::labeled(Role::DisclosureTriangle, true, p));
+                ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(open));
                 if resp.clicked() {
                     self.sel = if open { None } else { Some(p.clone()) };
                 }
@@ -457,7 +579,7 @@ impl Changes {
                         ui.ctx().copy_text(diff.clone());
                     }
                     if !who.is_empty() && menu_item(ui, t, ic::ARROW_COUNTER_CLOCKWISE, "Revert to before this chat") {
-                        *revert = Some(p.clone());
+                        revert = Some(p.clone());
                     }
                 });
                 if open {
@@ -466,7 +588,7 @@ impl Changes {
                 }
             }
         });
-        if let Some(p) = revert.take() {
+        if let Some(p) = revert {
             let id = e.sessions[si].id.clone();
             e.revert_file(&id, &p);
         }
@@ -482,32 +604,34 @@ fn git_state(cwd: &str) -> GitState {
     g.repo = true;
     g.branch = b.trim().to_string();
     let d = run(&["-c", "core.quotepath=off", "diff", "HEAD", "--no-color", "--no-ext-diff", "--relative", "-U3"]).unwrap_or_default();
-    let mut cur: Option<(String, String, String)> = None;
+    let mut files = DiffTable::new();
+    let mut cur: Option<FileDiff> = None;
     for l in d.lines() {
         if let Some(r) = l.strip_prefix("diff --git ") {
-            g.files.extend(cur.take());
-            cur = Some((r.rsplit_once(" b/").map_or(r, |x| x.1).to_string(), "update".into(), String::new()));
+            if let Some(file) = cur.take() { files.entry(file.path.clone()).or_default().append(None, &file); }
+            cur = Some(FileDiff { path: r.rsplit_once(" b/").map_or(r, |x| x.1).to_string(), kind: "update".into(), diff: String::new() });
         } else if let Some(c) = &mut cur {
             if l.starts_with("new file") {
-                c.1 = "add".into();
+                c.kind = "add".into();
             } else if l.starts_with("deleted file") {
-                c.1 = "delete".into();
-            } else if !c.2.is_empty() || l.starts_with("@@") {
-                c.2.push_str(l);
-                c.2.push('\n');
+                c.kind = "delete".into();
+            } else if !c.diff.is_empty() || l.starts_with("@@") {
+                c.diff.push_str(l);
+                c.diff.push('\n');
             }
         }
-        if g.files.len() > 400 {
+        if files.len() > 400 {
             break;
         }
     }
-    g.files.extend(cur);
+    if let Some(file) = cur { files.entry(file.path.clone()).or_default().append(None, &file); }
     let un = run(&["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
     for p in un.lines().take(200) {
         let body = std::fs::metadata(dir.join(p)).ok().filter(|m| m.len() < 200_000).and_then(|_| std::fs::read_to_string(dir.join(p)).ok()).unwrap_or_default();
         let diff = format!("@@ -0,0 +1,{} @@\n{}", body.lines().count(), body.lines().map(|l| format!("+{l}\n")).collect::<String>());
-        g.files.push((p.into(), "add".into(), diff));
+        files.entry(p.into()).or_default().append(None, &FileDiff { path:p.into(), kind:"add".into(), diff });
     }
+    g.files = Arc::new(files);
     g
 }
 
@@ -521,6 +645,7 @@ pub struct BrowserUi {
     last_url: String,
     visible: bool,
     focused: bool,
+    viewport: Option<(u32, u32, f32)>,
 }
 
 impl BrowserUi {
@@ -533,6 +658,7 @@ impl BrowserUi {
         }
         self.visible = false;
         self.focused = false;
+        self.viewport = None;
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
@@ -558,6 +684,15 @@ impl BrowserUi {
             self.addr = if url == "about:blank" { String::new() } else { url.clone() };
         }
         let mut restart = false;
+        let compact = ui.available_width() < (t.size * 24.).max(340.);
+        let mut address = |ui: &mut Ui, width: f32| {
+            let r = ui.add(TextEdit::singleline(&mut self.addr).id(Id::unique("addr")).hint_text("Search or enter a URL").desired_width(width));
+            if r.gained_focus() { self.focused = false; }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                b.send(Cmd::Open(self.addr.clone()));
+                self.focused = true;
+            }
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (g, tip, c) in [(ic::ARROW_LEFT, "Back", Cmd::Back), (ic::ARROW_RIGHT, "Forward", Cmd::Forward), (if loading { ic::CIRCLE_NOTCH } else { ic::ARROW_CLOCKWISE }, "Reload", Cmd::Reload)] {
@@ -565,22 +700,17 @@ impl BrowserUi {
                     b.send(c);
                 }
             }
-            let w = ui.available_width() - 64.0;
-            let r = ui.add(TextEdit::singleline(&mut self.addr).id(Id::unique("addr")).hint_text("Search or enter an address").desired_width(w));
-            if r.gained_focus() {
-                self.focused = false;
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                b.send(Cmd::Open(self.addr.clone()));
-                self.focused = true;
-            }
-            if icon(ui, t, ic::PLUS, "New tab").clicked() {
-                b.send(Cmd::NewTab(home));
-            }
-            if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open in Chrome").clicked() && (url.starts_with("http://") || url.starts_with("https://")) {
-                let _ = open::that_detached(&url);
-            }
+            if !compact { address(ui, ui.available_width() - 66.); }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open in Chrome").clicked() && (url.starts_with("http://") || url.starts_with("https://")) {
+                    let _ = open::that_detached(&url);
+                }
+                if icon(ui, t, ic::PLUS, "New tab").clicked() {
+                    b.send(Cmd::NewTab(home));
+                }
+            });
         });
+        if compact { address(ui, f32::INFINITY); }
         if tabs.len() > 1 {
             ScrollArea::horizontal().id_salt("btabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -588,7 +718,9 @@ impl BrowserUi {
                     for (id, title) in &tabs {
                         let on = *id == tab;
                         let name = if title.is_empty() { "New tab" } else { title };
-                        if ui.add(Button::new(txt(util::clip(name, 22), t, -1.5, if on { t.text } else { t.muted })).fill(if on { t.hover() } else { Color32::TRANSPARENT })).clicked() && !on {
+                        let button = Button::new(txt(util::clip(name, 22), t, -1., if on { t.accent } else { t.muted }))
+                            .fill(if on { t.tint(t.accent, 0.12) } else { Color32::TRANSPARENT });
+                        if ui.add(button).on_hover_text(name).clicked() && !on {
                             b.send(Cmd::SelectTab(id.clone()));
                         }
                         if on && icon(ui, t, ic::X, "Close tab").clicked() {
@@ -609,8 +741,10 @@ impl BrowserUi {
         let size = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let scale = ui.ctx().pixels_per_point();
-        if size.x > 80.0 && size.y > 80.0 && !ui.input(|i| i.pointer.any_down()) {
-            b.send(Cmd::Resize(size.x as u32, size.y as u32, scale));
+        let viewport = (size.x as u32, size.y as u32, scale);
+        if self.viewport != Some(viewport) && size.x > 80.0 && size.y > 80.0 && !ui.input(|i| i.pointer.any_down()) {
+            self.viewport = Some(viewport);
+            b.send(Cmd::Resize(viewport.0, viewport.1, scale));
         }
         {
             let mut v = b.view.lock().unwrap();
@@ -633,7 +767,11 @@ impl BrowserUi {
             let r = Rect::from_min_size(rect.min, ts * k);
             ui.painter().with_clip_rect(rect).image(x.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         } else {
-            ui.put(Rect::from_center_size(rect.center(), Vec2::splat(24.0)), Spinner::new().color(t.muted));
+            let hint = if running { "Loading page…" } else { "Waiting for browser" };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, hint, t.f(-1.), t.muted);
+            if running && err.is_empty() {
+                dot(ui, t, rect.center() - vec2(0., 22.), t.accent, true);
+            }
         }
         if resp.clicked() || resp.drag_started() {
             self.focused = true;
@@ -647,6 +785,8 @@ impl BrowserUi {
         if restart {
             e.browser = None;
             self.tex = None;
+            self.viewport = None;
+            self.frame_no = 0;
         }
     }
 
@@ -741,4 +881,37 @@ fn special(k: Key) -> Option<(&'static str, u32)> {
         Key::F5 => ("F5", 116),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_projects_detaches_search_and_keeps_unsaved_edits() {
+        let mut files = Files::default();
+        files.set_root("first");
+        files.filter = "mod".into();
+        files.found = vec![PathBuf::from("first/mod.rs")].into();
+        let pending = Arc::downgrade(files.searching.insert(Arc::default()));
+        files.file = Some(OpenFile {
+            path: "first/mod.rs".into(), text: "in progress".into(), saved: String::new(),
+            note: String::new(), mtime: None, checked: Instant::now(),
+        });
+        files.set_root("second");
+        assert!(pending.upgrade().is_none());
+        assert!(files.search_after.is_none() && files.filter.is_empty() && files.found.is_empty());
+        assert_eq!(files.file.unwrap().text, "in progress");
+    }
+
+    #[test]
+    fn diff_summary_keeps_counts_and_distinct_contributors() {
+        let mut summary = Change::default();
+        for (a, diff) in [(Agent::Claude, "+a"), (Agent::Claude, "-a\n+b\n"), (Agent::Codex, "+c")] {
+            summary.append(Some(a), &FileDiff { path: "file".into(), kind: "update".into(), diff: diff.into() });
+        }
+        assert_eq!(summary.who, [Agent::Claude, Agent::Codex]);
+        assert_eq!(summary.counts, (3, 1));
+        assert_eq!(summary.diff, "+a\n-a\n+b\n+c\n");
+    }
 }

@@ -65,6 +65,12 @@ impl Engine {
                     util::clip(&preset.build, 600), util::clip(&preset.launch, 600));
             }
         }
+        if let Some(book) = self.memory_book(i) {
+            let index = book.index(prompt, 1500);
+            if !index.is_empty() {
+                text += &format!("<project_memory>\nNotes you and your teammates saved for this project, by ID and title. Read the ones that bear on this task with memory_recall before relying on them, and correct any you find out of date with memory_save.\n{index}</project_memory>\n\n");
+            }
+        }
         let skills = self.relevant_skills(i, agent, prompt, 3);
         if !skills.is_empty() {
             text += "Installed skills that may fit this task. Read the skill instructions when they apply:\n";
@@ -74,6 +80,12 @@ impl Engine {
             text += "\n";
         }
         text
+    }
+
+    /// The project's shared notes. A conversation without a project folder has none.
+    pub(super) fn memory_book(&self, i: usize) -> Option<super::memory::Book> {
+        let s = &self.sessions[i];
+        (!s.cfg.talk && !s.cwd.trim().is_empty() && !util::is_talk_dir(&s.cwd)).then(|| super::memory::Book::open(&crate::project::key(&s.cwd)))
     }
 
     pub fn relevant_skills(&self, i: usize, agent: Agent, query: &str, max: usize) -> Vec<&SkillRow> {
@@ -181,7 +193,8 @@ impl Engine {
 
     pub(super) fn waiting_for_checks(&mut self, i: usize, id: &str) -> bool {
         let session = &self.sessions[i];
-        let Some(preset) = self.project_preset(&session.cwd).filter(|p| p.verify_before_review) else { return false };
+        let fix = session.flow.as_ref().is_some_and(|f| f.kind == Flow::Fix);
+        let Some(preset) = self.project_preset(&session.cwd).filter(|p| p.verify_before_review || fix) else { return false };
         if session.work.checks.iter().any(|c| c.result.is_none()) { return true; }
         let next = preset.checks.iter().position(|check| !check.program.trim().is_empty()
             && !session.work.checks.iter().any(|run| run.artifact == id && run.check == *check));
@@ -271,6 +284,23 @@ impl Engine {
                     json!({"id":c.id,"artifact_id":c.artifact,"revision":c.revision,"check":c.check,"result":summary})
                 }).collect::<Vec<_>>();
                 json!({"runs":runs})
+            }
+            "memory_save" | "memory_forget" => {
+                let mut book = self.memory_book(i).ok_or("Project memory needs a project folder. This chat is a conversation without one.")?;
+                let (memory, done) = if tool == "memory_save" {
+                    let (memory, saved) = book.put(agent.name(), args)?;
+                    (memory, if saved == super::memory::Saved::Added { "saved" } else { "updated" })
+                } else {
+                    (book.forget(args["id"].as_str().unwrap_or(""))?, "forgot")
+                };
+                self.sessions[i].notice(Author::System, format!("{} {done} project memory “{}”.", agent.name(), memory.title), false);
+                json!({"memory":super::memory::to_json(&memory),"result":done,"count":book.entries.len()})
+            }
+            "memory_recall" => {
+                let book = self.memory_book(i).ok_or("Project memory needs a project folder. This chat is a conversation without one.")?;
+                let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+                let found = book.recall(args["query"].as_str().unwrap_or(""), limit);
+                json!({"memories":found.into_iter().map(super::memory::to_json).collect::<Vec<_>>(),"total":book.entries.len()})
             }
             _ => return Err("Unknown project tool.".into()),
         };

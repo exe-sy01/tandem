@@ -250,7 +250,7 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => return respond(&mut sock, "200 OK", "text/html; charset=utf-8", APP.as_bytes()),
         ("GET", "/manifest.json") => {
-            let m = json!({"name":"Tandem","short_name":"Tandem","display":"standalone","background_color":"#151515","theme_color":"#151515","start_url":"/","icons":[{"src":"/icon.png","sizes":"180x180","type":"image/png"}]});
+            let m = json!({"name":"Tandem","short_name":"Tandem","display":"standalone","background_color":"#14151b","theme_color":"#14151b","start_url":"/","icons":[{"src":"/icon.png","sizes":"180x180","type":"image/png"}]});
             return respond(&mut sock, "200 OK", "application/manifest+json", m.to_string().as_bytes());
         }
         ("GET", "/icon.png") | ("GET", "/apple-touch-icon.png") => return respond(&mut sock, "200 OK", "image/png", &icon_png(180)),
@@ -283,7 +283,11 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
         }),
         ("POST", "/api/plan/approve") => act(eng, |e| {
             let i = e.idx(body["chat"].as_str().unwrap_or("")).ok_or("No such chat")?;
-            e.approve_plan(i, body["build"].as_bool().unwrap_or(true));
+            if body["tasks"].as_bool() == Some(true) {
+                e.approve_plan_tasks(i);
+            } else {
+                e.approve_plan(i, body["build"].as_bool().unwrap_or(true));
+            }
             Ok(json!({}))
         }),
         ("POST", "/api/new") => act(eng, |e| {
@@ -565,25 +569,13 @@ fn approve(e: &mut Engine, b: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// Tandem's two discs, at any size.
+/// Leave room for the rounded corners of home screen icons.
 fn icon_png(n: u32) -> Vec<u8> {
-    // A margin all round, as home screens round the corners off.
-    let k = 84.0 / n as f32;
-    let mut img = image::RgbaImage::new(n, n);
-    for (x, y, p) in img.enumerate_pixels_mut() {
-        let (fx, fy) = (x as f32 * k - 10.0, y as f32 * k - 10.0);
-        let d = |cx: f32| ((fx - cx).powi(2) + (fy - 32.0).powi(2)).sqrt();
-        let a = |r: f32| ((21.0 - r) / k + 0.5).clamp(0.0, 1.0);
-        let (l, r) = (a(d(22.0)), a(d(42.0)));
-        let m = r * 0.9;
-        let mix = |p: f32, q: f32| p * (1.0 - m) + q * m;
-        let (cr, cg, cb) = if l > 0.0 { (mix(211.0, 23.0), mix(112.0, 159.0), mix(63.0, 168.0)) } else { (23.0, 159.0, 168.0) };
-        let cov = l.max(r);
-        // Opaque, on Tandem's dark background, as home screens expect.
-        let bg = 21.0;
-        let o = |c: f32| (c * cov + bg * (1.0 - cov)) as u8;
-        *p = image::Rgba([o(cr), o(cg), o(cb), 255]);
-    }
+    let mark = crate::ui::widgets::brand_pixels((n * 3 / 4).max(1));
+    let bg = crate::ui::theme::BACKGROUND.to_array();
+    let mut img = image::RgbaImage::from_pixel(n, n, image::Rgba(bg));
+    let offset = i64::from(n / 8);
+    image::imageops::overlay(&mut img, &mark, offset, offset);
     let mut out = std::io::Cursor::new(vec![]);
     let _ = img.write_to(&mut out, image::ImageFormat::Png);
     out.into_inner()

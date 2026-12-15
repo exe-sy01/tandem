@@ -1,111 +1,165 @@
 //! Usage and limits.
-use super::theme::Theme;
+use super::theme::{Theme, mix};
 use super::widgets::*;
 use crate::engine::Engine;
 use crate::model::*;
 use crate::util;
 use egui::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Hovering a chart and animating the workspace should not rescan the usage table.
+/// An explicit refresh always gets a fresh snapshot, even within this short window.
+fn history(ui: &Ui, e: &Engine, refresh: bool) -> Arc<Vec<[u64; N]>> {
+    let id = ui.scope_id().with("usage-days");
+    if !refresh && let Some((at, days)) = ui.data(|d| d.get_temp::<(Instant, Arc<Vec<[u64; N]>>)>(id))
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return days;
+    }
+    let days = Arc::new(if util::design_preview() {
+        // Preview data never touches the database or a live connection.
+        [(4, 3), (2, 5), (11, 2), (8, 7), (5, 4), (2, 0), (0, 1),
+         (6, 4), (3, 9), (9, 8), (6, 2), (7, 6), (1, 3), (8, 3)]
+            .into_iter().map(|(claude, codex)| {
+                let mut row = [0; N];
+                row[Agent::Claude.i()] = claude * 10_000;
+                row[Agent::Codex.i()] = codex * 10_000;
+                row
+            }).collect()
+    } else {
+        e.store.daily(14)
+    });
+    ui.data_mut(|d| d.insert_temp(id, (Instant::now(), days.clone())));
+    days
+}
 
 pub fn show(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     ScrollArea::vertical().id_salt("usage").auto_shrink([false, false]).show(ui, |ui| {
-        let w = ui.available_width().min(1000.0);
-        let pad = ((ui.available_width() - w) / 2.0).max(24.0);
-        Frame::new().inner_margin(Margin { left: pad as i8, right: pad.min(100.0) as i8, top: 20, bottom: 24 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Usage and limits").font(t.b(6.0)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if plain(ui, t, "Refresh").clicked() {
-                        e.refresh_usage();
-                    }
-                });
+        let pad = if ui.available_width() < 620.0 { 16.0 } else { 30.0 };
+        let width = (ui.available_width() - pad * 2.0).clamp(160.0, 1000.0);
+        let left = (ui.available_width() - width) * 0.5;
+        ui.horizontal_top(|ui| {
+            ui.add_space(left);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.add_space(26.0);
+                dashboard(ui, t, e);
+                ui.add_space(26.0);
             });
-            ui.add_space(10.0);
-            let gap = 14.0;
-            let half = (ui.available_width() - gap) / 2.0;
-            let team = e.team();
-            for (n, line) in team.chunks(2).enumerate() {
-                if n > 0 {
-                    ui.add_space(gap);
-                }
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for a in line {
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            limits(ui, t, e, *a, half);
-                        });
-                    }
-                });
-            }
-            ui.add_space(18.0);
-            let days = e.store.daily(14);
-            section(ui, t, "Tokens through Tandem, last 14 days");
-            let today = chrono::Local::now().date_naive();
-            let bars: Vec<Bar> = days
-                .iter()
-                .enumerate()
-                .map(|(i, d)| Bar { label: (today - chrono::Duration::days(13 - i as i64)).format("%d %b").to_string(), parts: d.to_vec() })
-                .collect();
-            let series: Vec<(&str, Color32)> = Agent::ALL.into_iter().map(|a| (a.name(), t.agent(a))).collect();
-            chart(ui, t, "tandem", &bars, &series, "Nothing sent yet. Counts include cached input.");
-            if !e.daily.is_empty() {
-                ui.add_space(18.0);
-                section(ui, t, "ChatGPT tokens across all Codex apps, last 30 days");
-                let get = |d: &str| e.daily.iter().find(|x| x.0 == d).map_or(0, |x| x.1);
-                let bars: Vec<Bar> = (0..30)
-                    .map(|i| {
-                        let d = today - chrono::Duration::days(29 - i);
-                        Bar { label: d.format("%d %b").to_string(), parts: vec![get(&d.format("%Y-%m-%d").to_string())] }
-                    })
-                    .collect();
-                chart(ui, t, "codex", &bars, &[("ChatGPT", t.codex)], "No Codex activity in this period");
-            }
-            ui.add_space(18.0);
-            section(ui, t, "Context in open chats");
-            let mut any = false;
-            for s in &e.sessions {
-                for a in Agent::ALL {
-                    let (u, m) = s.run[a.i()].ctx;
-                    if m == 0 {
-                        continue;
-                    }
-                    any = true;
-                    ui.horizontal(|ui| {
-                        bar(ui, t, u as f32 / m as f32, t.agent(a), 140.0, 6.0);
-                        ui.label(txt(format!("{} of {}", util::tokens(u), util::tokens(m)), t, -1.5, t.muted));
-                        ui.add(Label::new(txt(format!("{} · {}", a.name(), s.title), t, -1.0, t.text)).truncate());
-                    });
-                }
-            }
-            if !any {
-                ui.label(txt("Shown once an agent has replied in this run of Tandem", t, -1.0, t.muted));
+        });
+    });
+}
+
+fn dashboard(ui: &mut Ui, t: &Theme, e: &mut Engine) {
+    let mut refresh = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Usage and limits").font(t.b(9.0)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if util::design_preview() {
+                ui.label(txt("Sample data", t, -1.0, t.accent));
+            } else if plain(ui, t, &format!("{}  Refresh", ic::ARROW_CLOCKWISE)).clicked() {
+                refresh = true;
+                e.refresh_usage();
             }
         });
     });
+    ui.add_space(12.0);
+    let days = history(ui, e, refresh);
+    let today = chrono::Local::now().date_naive();
+    let bars: Vec<Bar> = days
+        .iter()
+        .enumerate()
+        .map(|(i, d)| Bar { label: (today - chrono::Duration::days(13 - i as i64)).format("%d %b").to_string(), parts: d.to_vec() })
+        .collect();
+    let series: Vec<(&str, Color32)> = Agent::ALL.into_iter().map(|a| (a.name(), t.agent(a))).collect();
+    chart(ui, t, "Tandem", &bars, &series, "Send a message to start tracking tokens, including cached input.");
+    section(ui, t, "Account limits");
+    let gap = 12.0;
+    let team = e.team();
+    if team.is_empty() {
+        ui.label(txt("Connect an agent in Settings to see its limits.", t, -1.0, t.muted));
+    }
+    let cols = if team.len() > 1 && ui.available_width() >= (t.size * 42.0).max(660.0) { 2 } else { 1 };
+    let w = (ui.available_width() + gap) / cols as f32 - gap;
+    for (n, line) in team.chunks(cols).enumerate() {
+        if n > 0 {
+            ui.add_space(6.0);
+        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for a in line {
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    limits(ui, t, e, *a, w);
+                });
+            }
+        });
+    }
+    if !e.daily.is_empty() {
+        ui.add_space(18.0);
+        let get = |d: &str| e.daily.iter().find(|x| x.0 == d).map_or(0, |x| x.1);
+        let bars: Vec<Bar> = (0..30)
+            .map(|i| {
+                let d = today - chrono::Duration::days(29 - i);
+                Bar { label: d.format("%d %b").to_string(), parts: vec![get(&d.format("%Y-%m-%d").to_string())] }
+            })
+            .collect();
+        chart(ui, t, "ChatGPT across all Codex apps", &bars, &[("ChatGPT", t.codex)], "No Codex activity in this period.");
+    }
+    section(ui, t, "Context in open chats");
+    let mut any = false;
+    for s in &e.sessions {
+        for a in Agent::ALL {
+            let (u, m) = s.run[a.i()].ctx;
+            if m == 0 {
+                continue;
+            }
+            any = true;
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() * 0.2).min(140.0);
+                bar(ui, t, u as f32 / m as f32, t.agent(a), width, 6.0);
+                ui.label(txt(format!("{} of {}", util::tokens(u), util::tokens(m)), t, -1.5, t.muted));
+                ui.add(Label::new(txt(format!("{} · {}", a.name(), s.title), t, -1.0, t.text)).truncate()).on_hover_text(&s.title);
+            });
+        }
+    }
+    if !any {
+        ui.label(txt("Context usage appears after an agent replies in this session.", t, -1.0, t.muted));
+    }
 }
 
 fn limits(ui: &mut Ui, t: &Theme, e: &Engine, a: Agent, w: f32) {
     Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
         ui.set_width(w - 32.0);
-        ui.set_min_height(150.0);
+        let sample;
+        let l = if util::design_preview() && matches!(a, Agent::Claude | Agent::Codex) {
+            let (session, week) = if a == Agent::Claude { (46., 28.) } else { (68., 45.) };
+            sample = [
+                LimitWindow { label: "Session".into(), used: session, resets: 0 },
+                LimitWindow { label: "Weekly".into(), used: week, resets: 0 },
+            ];
+            sample.as_slice()
+        } else {
+            e.limits[a.i()].as_slice()
+        };
+        ui.set_min_height(if l.is_empty() { 62.0 } else { 130.0 });
         let acc = &e.account[a.i()];
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, t.agent(a));
             ui.label(strong(a.name(), t, 1.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let plan = if acc.plan.is_empty() { "Connecting".to_string() } else { plan_name(&acc.plan) };
-                ui.label(txt(plan, t, -1.0, t.muted));
+                let plan = if util::design_preview() { "Preview".to_owned() } else if a.api().is_some() { "API".to_owned() } else { plan_name(&acc.plan) };
+                ui.add(Label::new(txt(plan, t, -1.0, t.muted)).truncate());
             });
         });
         if !acc.error.is_empty() {
             ui.add(Label::new(txt(&acc.error, t, -1.0, t.bad)).wrap());
             return;
         }
-        let l = &e.limits[a.i()];
         if l.is_empty() {
-            ui.add_space(8.0);
-            let w = if a.api().is_some() { "API usage is billed by this provider. Token totals appear below when returned by the model." } else if a.connection() { "This CLI manages its own account limits." } else if a == Agent::Cursor && acc.signed_in {
+            let w = if util::design_preview() { "Connect an account in your workspace to see its limits." } else if a.api().is_some() { "The provider bills API usage. Totals include tokens reported by the model." } else if a.connection() { "This CLI manages its own account limits." } else if a == Agent::Cursor && acc.signed_in {
                 "Cursor doesn't share its limits or token counts with other apps. See them on cursor.com."
             } else if a == Agent::Grok && acc.signed_in {
                 "Grok hasn't reported its limits"
@@ -148,73 +202,90 @@ struct Bar {
 
 fn nice_max(v: u64) -> u64 {
     let mut m = 1u64;
-    while m * 10 <= v {
+    while m <= v / 10 {
         m *= 10;
     }
     for k in [1, 2, 5, 10] {
-        if m * k >= v {
-            return m * k;
+        if m.saturating_mul(k) >= v {
+            return m.saturating_mul(k);
         }
     }
     v
 }
 
-fn chart(ui: &mut Ui, t: &Theme, id: &str, bars: &[Bar], series: &[(&str, Color32)], none: &str) {
+fn chart(ui: &mut Ui, t: &Theme, source: &str, bars: &[Bar], series: &[(&str, Color32)], none: &str) {
+    Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(18, 16)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let total = bars.iter().flat_map(|b| &b.parts).sum::<u64>();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(strong(format!("{} tokens", util::tokens(total)), t, 6.0));
+            ui.label(txt(format!("{source}  ·  Last {} days", bars.len()), t, -0.5, t.muted));
+        });
+        ui.add_space(6.0);
+        plot(ui, t, source, bars, series, none);
+    });
+}
+
+fn plot(ui: &mut Ui, t: &Theme, id: &str, bars: &[Bar], series: &[(&str, Color32)], none: &str) {
     let max = bars.iter().map(|b| b.parts.iter().sum::<u64>()).max().unwrap_or(0);
     if max == 0 {
         ui.label(txt(none, t, -1.0, t.muted));
         return;
     }
     if series.len() > 1 {
-        ui.horizontal(|ui| {
-            // Those with nothing to show keep their place and colour, but need no key.
-            for (n, c) in series.iter().enumerate().filter(|(k, _)| bars.iter().any(|b| b.parts[*k] > 0)).map(|x| x.1) {
-                let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-                ui.painter().rect_filled(Rect::from_center_size(r.center(), Vec2::splat(9.0)), 2.0, *c);
-                ui.label(txt(*n, t, -1.5, t.muted));
-                ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            for (k, (name, color)) in series.iter().enumerate() {
+                let total = bars.iter().map(|b| b.parts[k]).sum::<u64>();
+                if total > 0 {
+                    ui.label(txt(format!("●  {name}  {}", util::tokens(total)), t, -1.0, *color))
+                        .on_hover_text(format!("{total} tokens including cached input"));
+                }
             }
         });
     }
     let top = nice_max(max);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 180.0), Sense::hover());
-    let plot = Rect::from_min_max(rect.min + vec2(44.0, 6.0), rect.max - vec2(4.0, 22.0));
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 174.0), Sense::hover());
+    let plot = Rect::from_min_max(rect.min + vec2(3.4 * t.size, 8.0), rect.max - vec2(8.0, t.size + 12.0));
     let p = ui.painter();
-    for k in 0..=2 {
+    for (k, value) in [0, top / 2, top].into_iter().enumerate() {
+        if k == 1 && value == 0 { continue; }
         let y = egui::lerp(plot.bottom()..=plot.top(), k as f32 / 2.0);
         p.hline(plot.x_range(), y, Stroke::new(1.0, t.line));
-        p.text(pos2(plot.left() - 6.0, y), Align2::RIGHT_CENTER, util::tokens(top * k / 2), t.f(-3.0), t.muted);
+        p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, util::tokens(value), t.f(-2.0), t.muted);
     }
     let step = plot.width() / bars.len() as f32;
-    let bw = (step * 0.62).min(28.0);
-    let every = (bars.len() as f32 / (plot.width() / 64.0)).ceil().max(1.0) as usize;
+    let bw = (step * 0.58).min(34.0);
+    let every = ((t.size * 4.0) / step).ceil().max(1.0) as usize;
     for (i, b) in bars.iter().enumerate() {
         let cx = plot.left() + step * (i as f32 + 0.5);
         let hit = Rect::from_min_max(pos2(cx - step / 2.0, plot.top()), pos2(cx + step / 2.0, plot.bottom()));
         let resp = ui.interact(hit, ui.scope_id().with((id, i)), Sense::hover());
-        if resp.hovered() {
-            ui.painter().rect_filled(hit, 3.0, t.raised);
-        }
+        let h = anim(ui, t, resp.id, resp.hovered());
+        if h > 0.0 { ui.painter().rect_filled(hit, 5.0, t.hover().gamma_multiply(h)); }
         let mut y = plot.bottom();
         let last = b.parts.iter().rposition(|v| *v > 0);
         for (k, v) in b.parts.iter().enumerate() {
             if *v == 0 {
                 continue;
             }
-            let h = (*v as f32 / top as f32 * plot.height()).max(2.0);
-            let r = Rect::from_min_max(pos2(cx - bw / 2.0, y - h), pos2(cx + bw / 2.0, y));
+            // Preserve the height of the day's total even when many agents contributed.
+            let height = *v as f32 / top as f32 * plot.height();
+            let r = Rect::from_min_max(pos2(cx - bw / 2.0, y - height), pos2(cx + bw / 2.0, y));
             // Only the data end is rounded; it stays square on the baseline.
             let cr = if last == Some(k) { CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 } } else { CornerRadius::ZERO };
-            ui.painter().rect_filled(r, cr, series[k].1);
-            y -= h + 2.0;
+            ui.painter().rect_filled(r, cr, mix(series[k].1, t.text, 0.18 * h));
+            y -= height;
         }
         if i % every == 0 {
-            ui.painter().text(pos2(cx, plot.bottom() + 12.0), Align2::CENTER_CENTER, &b.label, t.f(-3.0), t.muted);
+            let x = cx.min(rect.right() - t.size * 1.5);
+            ui.painter().text(pos2(x, plot.bottom() + 15.0), Align2::CENTER_CENTER, &b.label, t.f(-2.0), t.muted);
         }
         resp.on_hover_ui_at_pointer(|ui| {
-            ui.label(strong(&b.label, t, -1.0));
+            ui.label(strong(format!("{}  ·  {} tokens", b.label, util::tokens(b.parts.iter().sum())), t, -1.0));
             for (k, v) in b.parts.iter().enumerate().filter(|x| *x.1 > 0) {
-                ui.label(txt(format!("{}: {}", series[k].0, util::tokens(*v)), t, -1.0, t.text));
+                ui.label(txt(format!("{}  {}", series[k].0, util::tokens(*v)), t, -1.0, series[k].1));
             }
         });
     }
@@ -229,5 +300,6 @@ mod tests {
         assert_eq!(nice_max(17), 20);
         assert_eq!(nice_max(131_456_271), 200_000_000);
         assert_eq!(nice_max(999), 1000);
+        assert_eq!(nice_max(u64::MAX), u64::MAX);
     }
 }

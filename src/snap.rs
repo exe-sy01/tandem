@@ -179,7 +179,7 @@ fn review_tree(g: &Git, name: &str, tracked_repo: bool) -> Result<String, String
 }
 
 fn review_base(exe: &Path, cwd: &str, id: &str) -> Result<ReviewBase, String> {
-    let repo = crate::copies::repo(cwd);
+    let repo = crate::copies::owning_repo(cwd);
     let root = repo.as_deref().unwrap_or_else(|| Path::new(cwd)).to_string_lossy().into_owned();
     let index = format!("review-{id}");
     let g = Git::open_in(exe, &root, &index, review_store(&root), Some(Instant::now() + Duration::from_secs(30)))?;

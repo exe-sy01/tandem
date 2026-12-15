@@ -2,38 +2,6 @@ use crate::model::*;
 use crate::util;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
-pub struct Palette {
-    pub dark: bool,
-    pub bg: [u8; 3],
-    pub panel: [u8; 3],
-    pub raised: [u8; 3],
-    pub line: [u8; 3],
-    pub text: [u8; 3],
-    pub muted: [u8; 3],
-    pub accent: [u8; 3],
-    pub claude: [u8; 3],
-    pub codex: [u8; 3],
-    /// Custom themes saved before these existed do not have them.
-    #[serde(default = "grok_col")]
-    pub grok: [u8; 3],
-    #[serde(default = "cursor_col")]
-    pub cursor: [u8; 3],
-}
-fn grok_col() -> [u8; 3] {
-    h(0x8F74E8)
-}
-fn cursor_col() -> [u8; 3] {
-    h(0xD0568F)
-}
-
-const fn h(x: u32) -> [u8; 3] {
-    [(x >> 16) as u8, (x >> 8) as u8, x as u8]
-}
-#[allow(clippy::too_many_arguments)]
-const fn pal(dark: bool, bg: u32, panel: u32, raised: u32, line: u32, text: u32, muted: u32, accent: u32, claude: u32, codex: u32) -> Palette {
-    Palette { dark, bg: h(bg), panel: h(panel), raised: h(raised), line: h(line), text: h(text), muted: h(muted), accent: h(accent), claude: h(claude), codex: h(codex), grok: h(if dark { 0x8F74E8 } else { 0x6B48C8 }), cursor: h(if dark { 0xD0568F } else { 0xA23B78 }) }
-}
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct RemoteDevice {
@@ -78,16 +46,10 @@ pub(crate) fn each<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Defau
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub theme: String,
-    pub studio: bool,
-    pub layout: crate::layout::Template,
-    pub accent: crate::layout::Accent,
+    // Preserve notes written in previous versions of Design Preview.
     pub template_notes: std::collections::BTreeMap<String,String>,
     pub design_notes: String,
     pub demo_revision: u8,
-    pub style_tour_seen: bool,
-    pub custom: Option<Palette>,
-    pub radius: f32,
     pub scale: f32,
     pub ui_font: String,
     pub code_font: String,
@@ -151,10 +113,7 @@ pub struct Settings {
     pub last_session: String,
     pub dock: String,
     pub dock_open: bool,
-    /// The plan panel, on the right of the Guild layout.
     pub plan_open: bool,
-    /// The Guild layout has been switched to once; after that the user's choice stands.
-    pub guild_applied: bool,
     /// Phones on the local network may control Tandem.
     pub remote_on: bool,
     pub remote_port: u16,
@@ -167,16 +126,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "Slate".into(),
-            studio: false,
-            layout: Default::default(),
-            accent: Default::default(),
             template_notes: Default::default(),
             design_notes: String::new(),
             demo_revision: 0,
-            style_tour_seen: false,
-            custom: None,
-            radius: 8.0,
             scale: 1.0,
             ui_font: "Segoe UI".into(),
             code_font: "Cascadia Mono".into(),
@@ -224,8 +176,7 @@ impl Default for Settings {
             last_session: String::new(),
             dock: "files".into(),
             dock_open: false,
-            plan_open: true,
-            guild_applied: false,
+            plan_open: false,
             remote_on: false,
             remote_port: 7878,
             remote_devices: vec![],
@@ -254,13 +205,6 @@ impl Settings {
                 let _ = std::fs::rename(&tmp, Self::path());
             }
         }
-    }
-    pub fn palette(&self) -> Palette {
-        let mut p = pal(true, 0x151515, 0x101010, 0x222222, 0x383838, 0xEEEEEE, 0xABABAB, 0, 0xDADADA, 0xBDBDBD);
-        p.accent = self.accent.rgb();
-        p.grok = h(0xD2D2D2);
-        p.cursor = h(0xC4C4C4);
-        p
     }
     pub fn persona(&self, a: Agent) -> &Personality {
         match a {
@@ -314,10 +258,27 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"more_models":[["a"],["b"]],"strengths":["code","ideas"],"theme":"Ink"}"#).unwrap();
         assert_eq!(&s.strengths[..2], ["code", "ideas"]);
         assert!(s.strengths[2..].iter().all(String::is_empty));
-        assert_eq!((s.more_models[1][0].as_str(), s.theme.as_str()), ("b", "Ink"));
+        assert_eq!(s.more_models[1][0], "b");
         assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap().strengths, s.strengths);
-        let mut p = serde_json::to_value(s.palette()).unwrap();
-        p.as_object_mut().unwrap().remove("grok");
-        assert_eq!(serde_json::from_value::<Palette>(p).unwrap().grok, grok_col());
+    }
+
+    #[test]
+    fn legacy_styles_do_not_override_the_workspace_or_lose_preferences() {
+        for layout in ["Guild", "Index", "Relay", "Mosaic", "Bench", "Console", "Folio"] {
+            let s: Settings = serde_json::from_value(serde_json::json!({
+                "layout": layout, "theme": "Ink", "accent": "Citrus", "custom": {},
+                "template_notes": {"Guild":"feedback"}, "last_session": "abc", "style_tour_seen": false,
+                "animations": false, "font_size": 17.0, "dock": "project", "side_open": false
+            })).unwrap();
+            let persisted = serde_json::to_value(&s).unwrap();
+            for key in ["layout", "theme", "accent", "custom", "style_tour_seen"] {
+                assert!(persisted.get(key).is_none());
+            }
+            assert_eq!(s.template_notes["Guild"], "feedback");
+            assert_eq!(s.last_session, "abc");
+            assert!(!s.animations && !s.side_open);
+            assert_eq!(s.font_size, 17.0);
+            assert_eq!(s.dock, "project");
+        }
     }
 }

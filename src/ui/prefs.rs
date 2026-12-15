@@ -1,6 +1,6 @@
 //! Settings pages.
 use super::chat::efforts;
-use super::theme::{self, Theme};
+use super::theme::{self, Theme, mix};
 use super::widgets::*;
 use crate::engine::Engine;
 use crate::model::*;
@@ -20,26 +20,31 @@ pub enum Tab {
     Teamwork,
     Mcp,
     Skills,
+    Addons,
     Phone,
     General,
 }
-const TABS: [(Tab, &str, &str); 10] = [
+const TABS: [(Tab, &str, &str); 11] = [
     (Tab::Accounts, ic::USER_CIRCLE, "Accounts"),
-    (Tab::Defaults, ic::SLIDERS_HORIZONTAL, "New chat defaults"),
-    (Tab::Appearance, ic::PALETTE, "Appearance"),
+    (Tab::General, ic::GEAR_SIX, "General"),
+    (Tab::Appearance, ic::DESKTOP, "Appearance"),
     (Tab::Fonts, ic::TEXT_AA, "Fonts"),
+    (Tab::Phone, ic::DEVICE_MOBILE, "Phone"),
+    (Tab::Defaults, ic::SLIDERS_HORIZONTAL, "Chat defaults"),
     (Tab::Personality, ic::SMILEY, "Personality"),
     (Tab::Teamwork, ic::CHATS, "Teamwork"),
     (Tab::Mcp, ic::PLUGS_CONNECTED, "MCP servers"),
     (Tab::Skills, ic::LIGHTNING, "Skills"),
-    (Tab::Phone, ic::DEVICE_MOBILE, "Phone"),
-    (Tab::General, ic::GEAR_SIX, "General"),
+    (Tab::Addons, ic::STOREFRONT, "Add-ons"),
 ];
 
 #[derive(Default)]
 pub struct Prefs {
     pub tab: Tab,
     last: Option<Tab>,
+    entered: Option<f64>,
+    show_api: bool,
+    selected_agent: Option<Agent>,
     cli_details: Option<Agent>,
     api_provider: Option<Agent>,
     api_key: String,
@@ -57,7 +62,22 @@ pub struct Prefs {
     /// A command the app should run in a terminal tab: (title, exe, args).
     pub run: Option<(String, String, Vec<String>)>,
     pub fonts_dirty: bool,
-    pub replay_tour: bool,
+    addons: Addons,
+}
+
+/// Skills fetched from a GitHub link, waiting for the user to pick and install them.
+#[derive(Default)]
+struct Addons {
+    link: String,
+    job: Option<(String, Arc<Mutex<Option<Result<Vec<crate::catalog::Found>, String>>>>)>,
+    found: Option<(String, Vec<crate::catalog::Found>, Vec<bool>)>,
+    err: String,
+    to: Option<Target>,
+    /// The skill shown in full in the browse window, and its filter.
+    sel: usize,
+    preview_files: Option<(usize, String)>,
+    filter: String,
+    installing: Option<Arc<Mutex<Option<(String, bool)>>>>,
 }
 
 struct AddMcp {
@@ -77,40 +97,105 @@ impl Default for AddMcp {
 }
 
 impl Prefs {
+    fn navigation(&mut self, ui: &mut Ui, t: &Theme) {
+        let width = (t.size * 13.5).clamp(196.0, 248.0);
+        if ui.available_width() < width + 620.0 {
+            Panel::top("settings-compact").show_separator_line(true)
+                .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(strong("Settings", t, 2.0));
+                        let (_, glyph, label) = TABS.iter().find(|x| x.0 == self.tab).unwrap();
+                        ComboBox::from_id_salt("settings-menu").width((ui.available_width() - 4.0).min(width))
+                            .selected_text(format!("{glyph}  {label}")).show_ui(ui, |ui| {
+                                for (tab, g, label) in TABS {
+                                    ui.selectable_value(&mut self.tab, tab, format!("{g}  {label}"));
+                                }
+                            });
+                    });
+                });
+            return;
+        }
+        Panel::left("settings-nav").exact_size(width).resizable(false).show_separator_line(true)
+            .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(12, 26))).show(ui, |ui| {
+                ScrollArea::vertical().id_salt("settings-sections").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(strong("  Settings", t, 6.0));
+                    for (tab, g, label) in TABS {
+                        let group = match tab {
+                            Tab::Accounts => Some("Workspace"),
+                            Tab::Defaults => Some("Agents"),
+                            Tab::Mcp => Some("Extensions"),
+                            _ => None,
+                        };
+                        if let Some(group) = group {
+                            ui.add_space(16.0);
+                            ui.label(RichText::new(format!("   {}", group.to_uppercase())).font(t.b(-2.5)).color(t.muted));
+                            ui.add_space(4.0);
+                        }
+                        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), t.size + 22.0), Sense::click());
+                        if r.clicked() { self.tab = tab; }
+                        let on = self.tab == tab;
+                        let hot = anim(ui, t, r.id, r.hovered() || r.has_focus());
+                        let active = anim(ui, t, r.id.with("selected"), on);
+                        let fill = mix(mix(t.panel, t.raised, hot), t.accent, 0.14 * active);
+                        let ink = mix(mix(t.muted, t.text, hot), t.accent, active);
+                        ui.painter().rect_filled(rect, t.r_small(), fill);
+                        ui.painter().text(rect.left_center() + vec2(20.0, 0.0), Align2::CENTER_CENTER, g, t.f(2.0), ink);
+                        ui.painter().text(rect.left_center() + vec2(39.0, 0.0), Align2::LEFT_CENTER, label, t.b(-0.5), ink);
+                        if r.has_focus() {
+                            ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(1.0, t.accent), StrokeKind::Inside);
+                        }
+                        r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
+                    }
+                });
+            });
+    }
+
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, cwd: &str) {
+        self.navigation(ui, t);
         if self.last != Some(self.tab) {
+            self.entered = (t.anim && self.last.is_some()).then(|| ui.input(|i| i.time));
             self.last = Some(self.tab);
             match self.tab {
                 Tab::Mcp => e.refresh_mcp(cwd),
                 Tab::Skills => e.refresh_skills(cwd),
+                Tab::Addons => {
+                    e.refresh_skills(cwd);
+                    e.refresh_mcp(cwd);
+                }
                 _ => {}
             }
         }
-        Panel::top("settings-nav").show_separator_line(true).frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(18,10))).show(ui,|ui|{
-            ui.label(RichText::new("Settings").font(t.b(8.)));
-            ui.add_space(5.);
-            ui.horizontal_wrapped(|ui|{
-                ui.spacing_mut().item_spacing=vec2(5.,4.);
-                for (tab,g,label) in TABS {
-                    if ui.selectable_label(self.tab==tab,format!("{g}  {label}")).clicked(){self.tab=tab;}
-                }
-            });
-        });
-        let before = ui.input(|i| !i.events.is_empty()).then(|| serde_json::to_string(&e.set).unwrap_or_default());
+        // Hover motion alone never edits preferences. Avoid serialising the full settings
+        // document on pointer movement and each animated frame.
+        let editing = ui.input(|i| i.pointer.any_down() || i.pointer.any_released()
+            || i.events.iter().any(|ev| !matches!(ev, Event::PointerMoved(_) | Event::MouseMoved(_))));
+        let before = editing.then(|| serde_json::to_string(&e.set).unwrap_or_default());
         let fonts_before = (e.set.ui_font.clone(), e.set.code_font.clone(), self.preview.clone());
         CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+            if let Some(entered) = self.entered {
+                let progress = (ui.input(|i| i.time) - entered) as f32 / 0.15;
+                if t.anim && progress < 1.0 {
+                    ui.multiply_opacity(1.0 - 0.55 * (1.0 - progress).powi(3));
+                    ui.ctx().request_repaint();
+                } else {
+                    self.entered = None;
+                }
+            }
             ScrollArea::vertical().id_salt(("prefs", self.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-                Frame::new().inner_margin(Margin { left: 20, right: 28, top: 20, bottom: 28 }).show(ui, |ui| {
-                    ui.set_max_width(780.0);
+                let pad = if ui.available_width() < 620.0 { 16 } else { 30 };
+                Frame::new().inner_margin(Margin::symmetric(pad, 26)).show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(820.0));
                     match self.tab {
                         Tab::Accounts => self.accounts(ui, t, e),
-                        Tab::Defaults => defaults(ui, t, e),
-                        Tab::Appearance => appearance(ui, t, e, &mut self.replay_tour),
+                        Tab::Defaults => defaults(ui, t, e, &mut self.selected_agent),
+                        Tab::Appearance => appearance(ui, t, e),
                         Tab::Fonts => self.fonts(ui, t, e),
-                        Tab::Personality => personality(ui, t, e),
+                        Tab::Personality => personality(ui, t, e, &mut self.selected_agent),
                         Tab::Teamwork => teamwork(ui, t, e),
                         Tab::Mcp => self.mcp(ui, t, e, cwd),
                         Tab::Skills => self.skills(ui, t, e, cwd),
+                        Tab::Addons => self.addons(ui, t, e, cwd),
                         Tab::Phone => phone(ui, t, &mut e.set),
                         Tab::General => general(ui, t, e),
                     }
@@ -126,59 +211,100 @@ impl Prefs {
     }
 
     fn accounts(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
-        title(ui, t, "Accounts", "Choose a direct API connection or a signed-in CLI for your team.");
-        self.direct_api(ui, t, e);
-        section(ui, t, "CLI connections");
-        for a in Agent::ALL.into_iter().filter(|a| a.api().is_none()) {
-            let acc = e.account[a.i()].clone();
-            let exe = e.exe(a);
-            let clis = e.clis[a.i()].clone();
-            let used = clis.iter().find(|c| Some(&c.path) == exe.as_ref()).cloned();
-            let on = !e.set.off.contains(&a) && (!a.connection() || e.set.enabled_connections.contains(&a));
-            card(ui, t, |ui| {
+        title(ui, t, "Accounts", "Choose which agents you can chat with. Open a connection to sign in or change its settings.");
+        let short = ui.available_width() < t.size * 22.0;
+        segmented(ui, t, "account-source", &mut self.show_api, &[
+            (false, if short { "CLI" } else { "CLI connections" }, t.accent),
+            (true, if short { "Direct API" } else { "Direct provider API" }, t.accent)
+        ]);
+        if self.show_api {
+            self.direct_api(ui, t, e);
+            return;
+        }
+        for (extra, heading) in [(false, "Coding agents"), (true, "Additional connections")] {
+            section(ui, t, heading);
+            Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.5, t.agent(a));
-                    let expanded = self.cli_details == Some(a);
-                    if ui.add(Button::new(strong(format!("{}  {}",if expanded{ic::CARET_DOWN}else{ic::CARET_RIGHT},a.name()),t,1.)).frame(false)).on_hover_text("Connection details and sign-in").clicked() {
-                        self.cli_details = if expanded {None} else {Some(a)};
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut want = on;
-                        if toggle(ui, t, &mut want, &format!("{} in the team", a.name())).on_hover_text("In the team").changed() {
-                            e.set.off.retain(|x| *x != a);
-                            // Somebody has to be left to talk to.
-                            if a.connection() {
-                                e.set.enabled_connections.retain(|other| *other != a);
-                                if want { e.set.enabled_connections.push(a); }
-                            } else if !want && e.team().iter().any(|other| *other != a) {
-                                e.set.off.push(a);
-                            }
-                            if want {
-                                e.start(a);
-                            }
-                        }
-                        ui.add_space(6.0);
-                        let (g, l, c) = if util::design_preview() { (ic::CIRCLE_DASHED, "Sample connection".into(), t.muted) } else if !on {
-                            (ic::CIRCLE_DASHED, "Off".into(), t.muted)
-                        } else if acc.error == crate::acp::SIGNED_OUT {
-                            (ic::CIRCLE_DASHED, "Not signed in".into(), t.muted)
-                        } else if !acc.error.is_empty() {
-                            (ic::WARNING_CIRCLE, acc.error.clone(), t.bad)
-                        } else if a.connection() && exe.is_some() {
-                            (ic::PLUGS_CONNECTED, "CLI available".into(), t.accent)
-                        } else if acc.subscription {
-                            (ic::CHECK_CIRCLE, format!("{} subscription", super::usage::plan_name(&acc.plan)), t.good)
-                        } else if acc.signed_in {
-                            (ic::WARNING, "Using an API key, not a subscription".into(), t.warn)
-                        } else {
-                            (ic::CIRCLE_DASHED, "Checking sign-in".into(), t.muted)
-                        };
-                        ui.label(txt(format!("{g}  {l}"), t, -1.0, c));
-                    });
-                });
-                if self.cli_details != Some(a) {return;}
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for a in Agent::ALL.into_iter().filter(|a| a.api().is_none() && a.connection() == extra) {
+                    ui.push_id(a, |ui| self.cli(ui, t, e, a));
+                }
+            });
+        }
+    }
+
+    fn cli(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, a: Agent) {
+        let on = !e.set.off.contains(&a) && (!a.connection() || e.set.enabled_connections.contains(&a));
+        let acc = &e.account[a.i()];
+        let (status, color) = if !on {
+            (String::new(), t.muted)
+        } else if util::design_preview() {
+            ("Preview".into(), t.muted)
+        } else if acc.error == crate::acp::SIGNED_OUT {
+            ("Sign in".into(), t.warn)
+        } else if !acc.error.is_empty() {
+            ("Needs attention".into(), t.bad)
+        } else if a.connection() && e.exe(a).is_some() {
+            ("CLI available".into(), t.accent)
+        } else if acc.subscription {
+            (format!("{} subscription", super::usage::plan_name(&acc.plan)), t.good)
+        } else if acc.signed_in {
+            ("Using an API key".into(), t.warn)
+        } else {
+            ("Checking sign-in".into(), t.muted)
+        };
+        let hint = if acc.error.is_empty() || !on { "Connection details and sign-in".to_owned() } else { acc.error.clone() };
+        ui.horizontal(|ui| {
+            let expanded = self.cli_details == Some(a);
+            let w = (ui.available_width() - 56.0).max(80.0);
+            let stacked = w < t.size * 22.0;
+            let height = if stacked { t.size * 2.0 + 24.0 } else { t.size + 26.0 };
+            let (rect, r) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+            let h = anim(ui, t, r.id, r.hovered() || r.has_focus() || expanded);
+            let pos = rect.left_center();
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, t.r_small(), mix(t.raised, t.hover(), h));
+            p.text(pos + vec2(14.0, 0.0), Align2::CENTER_CENTER, if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT }, t.f(-2.0), t.muted);
+            if on {
+                p.circle_filled(pos + vec2(34.0, 0.0), 4.0, t.agent(a));
+            } else {
+                p.circle_stroke(pos + vec2(34.0, 0.0), 3.5, Stroke::new(1.0, mix(t.muted, t.raised, 0.42)));
+            }
+            let offset = if stacked { 0.63 * t.size } else { 0.0 };
+            p.text(pos + vec2(48.0, -offset), Align2::LEFT_CENTER, a.name(), t.b(0.0), if on { t.text } else { mix(t.text, t.muted, 0.4) });
+            if stacked {
+                p.text(pos + vec2(48.0, offset), Align2::LEFT_CENTER, &status, t.f(-1.0), color);
+            } else {
+                p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, &status, t.f(-1.0), color);
+            }
+            r.widget_info(|| WidgetInfo::selected(Role::Button, true, expanded, format!("{} · {}", a.name(), if on { status.as_str() } else { "Off" })));
+            if r.on_hover_text(hint).clicked() {
+                self.cli_details = (!expanded).then_some(a);
+            }
+            let mut want = on;
+            if toggle(ui, t, &mut want, &format!("{} in the team", a.name())).on_hover_text("Available in chat").changed() {
+                e.set.off.retain(|x| *x != a);
+                if a.connection() {
+                    e.set.enabled_connections.retain(|other| *other != a);
+                    if want { e.set.enabled_connections.push(a); }
+                } else if !want && e.team().iter().any(|other| *other != a) {
+                    e.set.off.push(a);
+                }
+                if want { e.start(a); }
+            }
+        });
+        let mut details = collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.scope_id().with("details"), false);
+        details.set_open(self.cli_details == Some(a));
+        details.show_body_unindented(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                let exe = e.exe(a);
+                let clis = e.clis[a.i()].clone();
+                let used = clis.iter().find(|c| Some(&c.path) == exe.as_ref());
+                let error = &e.account[a.i()].error;
+                if !error.is_empty() && error != crate::acp::SIGNED_OUT {
+                    ui.add(Label::new(txt(error, t, -1.0, t.bad)).wrap());
+                }
                 let line = match (&used, &exe) {
                     _ if util::design_preview() => format!("{} · preview", a.program()),
                     (Some(c), _) => format!("Using {} {}", c.source, c.version),
@@ -187,7 +313,7 @@ impl Prefs {
                 };
                 ui.label(txt(line, t, -1.0, t.text)).on_hover_text(exe.as_ref().map_or(String::new(), |p| p.to_string_lossy().to_string()));
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if let Some(x) = exe {
                         let login: &[&str] = match a {
                             Agent::Claude | Agent::OpenCode | Agent::OpenCode2 => &["auth", "login"],
@@ -241,17 +367,19 @@ impl Prefs {
                     e.connect(a);
                 }
             });
-            ui.add_space(10.0);
-        }
+        });
     }
 
     fn direct_api(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
         let mut selected = self.api_provider.unwrap_or(Agent::OpenAI);
-        section(ui, t, "Direct provider API");
+        section(ui, t, "Provider");
         card(ui, t, |ui| {
             ui.set_width(ui.available_width());
-            ComboBox::from_id_salt("api-provider").selected_text(selected.name()).show_ui(ui, |ui| {
-                for p in crate::api::PROVIDERS { ui.selectable_value(&mut selected, p.agent, p.name); }
+            ComboBox::from_id_salt("api-provider").width(210.0).selected_text(selected.name()).show_ui(ui, |ui| {
+                for p in crate::api::PROVIDERS {
+                    let label = if e.set.enabled_connections.contains(&p.agent) { format!("{}  ·  On", p.name) } else { p.name.into() };
+                    ui.selectable_value(&mut selected, p.agent, label);
+                }
             });
             let p = selected.api().unwrap();
             if self.api_provider != Some(selected) {
@@ -261,45 +389,56 @@ impl Prefs {
                 if self.has_api_key && e.models[selected.i()].is_empty() { e.connect(selected); }
             }
             ui.label(txt(p.base, t, -1.5, t.muted));
+            ui.add_space(6.0);
             let mut on = e.set.enabled_connections.contains(&selected);
-            ui.horizontal(|ui| {
+            row(ui, t, "Available in chat", "", |ui| {
                 if toggle(ui, t, &mut on, "Available in chat").changed() {
                     e.set.enabled_connections.retain(|a| *a != selected);
                     if on { e.set.enabled_connections.push(selected); }
-                    e.set.save();
                 }
-                ui.label("Available in chat");
             });
             let mut tools = !e.set.api_text_only.contains(&selected);
-            if ui.checkbox(&mut tools, "Send Tandem tools with requests").changed() {
-                e.set.api_text_only.retain(|a| *a != selected);
-                if !tools { e.set.api_text_only.push(selected); }
-            }
+            row(ui, t, "Send Tandem tools with requests", "Turn off for text-only models.", |ui| {
+                if toggle(ui, t, &mut tools, "Send Tandem tools with requests").changed() {
+                    e.set.api_text_only.retain(|a| *a != selected);
+                    if !tools { e.set.api_text_only.push(selected); }
+                }
+            });
+            ui.separator();
             let demo = util::design_preview();
-            if !demo && self.has_api_key { ui.label(txt("Key available", t, -1.0, t.good)); }
-            if demo { ui.label(txt("Preview models · keys are entered in your regular workspace.", t, -1.0, t.muted)); }
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).password(true).hint_text(format!("API key or set {}", p.env)));
-                if ui.add_enabled(!demo && !self.api_key.trim().is_empty(), Button::new("Save key")).clicked() {
+                ui.label(strong("API key", t, 0.0));
+                if !demo && self.has_api_key { ui.label(txt(format!("{}  Key available", ic::CHECK_CIRCLE), t, -1.0, t.good)); }
+                if demo { ui.label(txt("Keys can be entered in your regular workspace.", t, -1.0, t.muted)); }
+            });
+            ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).password(true)
+                .hint_text(format!("Paste an API key or set {}", p.env)).desired_width(f32::INFINITY));
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled_ui(!demo && !self.api_key.trim().is_empty(), |ui| primary(ui, t, "Save key")).inner.clicked() {
                     match crate::api::save_key(p, self.api_key.trim()) {
                         Ok(()) => { self.api_key.clear(); self.has_api_key = true; e.toast("Key saved to Windows Credential Manager.", false); e.connect(selected); }
                         Err(err) => e.toast(err, true),
                     }
                 }
-                if ui.add_enabled(!demo, Button::new("Refresh models")).clicked() { e.connect(selected); }
-                if ui.add_enabled(!demo, Button::new("Forget saved key")).clicked() {
+                if ui.add_enabled(!demo, Button::new(txt("Forget saved key", t, -0.5, t.bad))).clicked() {
                     match crate::api::remove_key(p) {
                         Ok(()) => { self.has_api_key = crate::api::has_key(p); e.models[selected.i()].clear(); e.toast("Saved key cleared.", false); }
                         Err(error) => e.toast(error,true),
                     }
                 }
             });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(strong("Default model", t, 0.0));
+                if ui.add_enabled(!demo, Button::new(format!("{}  Refresh models", ic::ARROW_CLOCKWISE))).clicked() { e.connect(selected); }
+            });
             let cfg = e.set.defaults.of_mut(selected);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Default model");
                 let models = &e.models[selected.i()];
                 if !models.is_empty() {
-                    ComboBox::from_id_salt(("api-model", selected)).selected_text(if cfg.model.is_empty() { "Select a model" } else { &cfg.model }).show_ui(ui, |ui| {
+                    ComboBox::from_id_salt(("api-model", selected)).width(ui.available_width().min(280.0)).truncate()
+                        .selected_text(if cfg.model.is_empty() { "Select a model" } else { &cfg.model }).show_ui(ui, |ui| {
                         for m in models { ui.selectable_value(&mut cfg.model, m.id.clone(), &m.name); }
                     });
                 }
@@ -309,8 +448,9 @@ impl Prefs {
     }
 
     fn fonts(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
-        title(ui, t, "Fonts", "Pick from the fonts installed on this PC. Select one to preview it, then choose where to use it.");
+        title(ui, t, "Fonts", "Preview a typeface installed on this PC before applying it to text or code.");
         if self.fonts.lock().unwrap().is_none() {
+            self.sample = "The quick brown fox jumps over 13 lazy dogs".into();
             let f = self.fonts.clone();
             let c = ui.ctx().clone();
             *f.lock().unwrap() = Some(vec![]);
@@ -320,60 +460,55 @@ impl Prefs {
                 c.request_repaint();
             });
         }
-        row(ui, t, "Interface text size", "", |ui| ui.add(Slider::new(&mut e.set.font_size, 11.0..=20.0).step_by(0.5)));
-        row(ui, t, "Code text size", "", |ui| ui.add(Slider::new(&mut e.set.code_size, 10.0..=20.0).step_by(0.5)));
-        row(ui, t, "In use", "", |ui| ui.label(txt(format!("{} for text, {} for code", e.set.ui_font, e.set.code_font), t, -1.0, t.muted)));
-        if self.sample.is_empty() {
-            self.sample = "The quick brown fox jumps over 13 lazy dogs".into();
-        }
-        if !self.preview.is_empty() {
-            let pf = theme::preview();
-            card(ui, t, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+        row(ui, t, "Interface text", &e.set.ui_font, |ui| ui.add(Slider::new(&mut e.set.font_size, 11.0..=20.0).step_by(0.5).suffix(" pt")));
+        row(ui, t, "Code", &e.set.code_font, |ui| ui.add(Slider::new(&mut e.set.code_size, 10.0..=20.0).step_by(0.5).suffix(" pt")));
+        let previewing = !self.preview.is_empty();
+        card(ui, t, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                if previewing {
                     ui.label(strong(&self.preview, t, 0.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if plain(ui, t, "Use for code").clicked() {
-                            e.set.code_font = self.preview.clone();
-                        }
-                        if primary(ui, t, "Use for text").clicked() {
-                            e.set.ui_font = self.preview.clone();
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                for s in [26.0, 18.0, 14.0] {
-                    ui.add(Label::new(RichText::new(&self.sample).font(FontId::new(s, pf.clone()))).wrap());
+                    if primary(ui, t, "Use for text").clicked() { e.set.ui_font = self.preview.clone(); }
+                    if plain(ui, t, "Use for code").clicked() { e.set.code_font = self.preview.clone(); }
+                    if icon(ui, t, ic::X, "Show current fonts").clicked() { self.preview.clear(); }
+                } else {
+                    ui.label(strong("Current fonts", t, 0.0));
                 }
-                ui.add(Label::new(RichText::new("fn main() { let x = 0O1lI; println!(\"{x:?}\"); } // => != <=").font(FontId::new(e.set.code_size, pf))).wrap());
-                ui.add_space(4.0);
-                ui.add(TextEdit::singleline(&mut self.sample).hint_text("Your own sample text").desired_width(f32::INFINITY));
             });
-            ui.add_space(8.0);
-        }
-        ui.horizontal(|ui| {
+            let face = if previewing { theme::preview() } else { FontFamily::Proportional };
+            let code = if previewing { theme::preview() } else { FontFamily::Monospace };
+            for size in [e.set.font_size + 7.0, e.set.font_size] {
+                ui.add(Label::new(RichText::new(&self.sample).font(FontId::new(size, face.clone()))).wrap());
+            }
+            ui.add(Label::new(RichText::new("fn main() { let id = \"0O1lI\"; println!(\"{id}\"); } // => != <=").font(FontId::new(e.set.code_size, code)).color(t.accent)).wrap());
+            ui.add_space(4.0);
+            ui.add(TextEdit::singleline(&mut self.sample).hint_text("Your own sample text").desired_width(f32::INFINITY));
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             ui.add(TextEdit::singleline(&mut self.font_q).hint_text("Find a font").desired_width(260.0));
-            toggle(ui, t, &mut self.mono_only, "Monospaced only");
-            ui.label(txt("Monospaced only", t, -1.0, t.muted));
+            ui.checkbox(&mut self.mono_only, "Monospaced only");
         });
         ui.add_space(4.0);
         let q = self.font_q.to_lowercase();
-        let list: Vec<String> = self.fonts.lock().unwrap().iter().flatten().filter(|f| (!self.mono_only || f.1) && f.0.to_lowercase().contains(&q)).map(|f| f.0.clone()).collect();
+        let families = self.fonts.lock().unwrap();
+        let list: Vec<&str> = families.iter().flatten().filter(|f| (!self.mono_only || f.1) && (q.is_empty() || f.0.to_lowercase().contains(&q))).map(|f| f.0.as_str()).collect();
         if list.is_empty() {
-            ui.label(txt("No fonts to show yet", t, -1.0, t.muted));
+            ui.label(txt(if families.as_ref().is_none_or(Vec::is_empty) { "Loading fonts…" } else { "No matching fonts" }, t, -1.0, t.muted));
         }
         ScrollArea::vertical().id_salt("fontlist").max_height(340.0).auto_shrink([false, true]).show_rows(ui, 28.0, list.len(), |ui, r| {
-            for f in &list[r] {
+            for &f in &list[r] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                if resp.hovered() || *f == self.preview {
-                    ui.painter().rect_filled(rect, t.r_small(), t.raised);
-                }
-                let font = if *f == self.preview { FontId::new(t.size, theme::preview()) } else { t.f(0.0) };
+                let active = f == self.preview;
+                let k = anim(ui, t, resp.id, resp.hovered() || resp.has_focus() || active);
+                if k > 0.0 { ui.painter().rect_filled(rect, t.r_small(), mix(t.bg, t.raised, k)); }
+                let font = if active { FontId::new(t.size, theme::preview()) } else { t.f(0.0) };
                 ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, f, font, t.text);
-                let used = [(*f == e.set.ui_font, "text"), (*f == e.set.code_font, "code")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
+                let used = [(f == e.set.ui_font, "text"), (f == e.set.code_font, "code")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
                 ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, used, t.f(-2.0), t.accent);
+                resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, active, f));
                 if resp.clicked() {
-                    self.preview = f.clone();
+                    self.preview = f.to_string();
                 }
             }
         });
@@ -512,6 +647,335 @@ impl Prefs {
         f.open = false;
     }
 
+    fn addons(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, cwd: &str) {
+        use crate::catalog::{self, MCP, SKILLS};
+        title(ui, t, "Add-ons", "Skills and tools that every agent can use, picked from the ClaudeMod directory. They come from their authors on GitHub, so read what one does before adding it.");
+        let team = e.team();
+        // Skills live in Claude's, Codex's, Grok's and Cursor's own folders.
+        let skill_agents: Vec<Agent> = team.iter().copied().filter(|a| a.i() < 4).collect();
+        let mcp_agents: Vec<Agent> = team.iter().copied().filter(|a| !a.connection()).collect();
+
+        section(ui, t, "Tools (MCP servers)");
+        for m in MCP {
+            let have: Vec<Agent> = mcp_agents.iter().copied().filter(|a| e.mcp[a.i()].iter().any(|r| r.name.eq_ignore_ascii_case(m.name))).collect();
+            card(ui, t, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 200.0);
+                        ui.horizontal(|ui| {
+                            ui.label(strong(m.title, t, 0.0));
+                            if !have.is_empty() {
+                                let who: Vec<&str> = have.iter().map(|a| a.name()).collect();
+                                ui.label(txt(format!("{} added for {}", ic::CHECK, who.join(", ")), t, -2.0, t.good));
+                            }
+                        });
+                        ui.add(Label::new(txt(m.about, t, -1.5, t.muted)).wrap());
+                        ui.hyperlink_to(txt(format!("{} Source", ic::GITHUB_LOGO), t, -2.0, t.accent), m.link);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let lacking = have.len() < mcp_agents.len();
+                        if lacking && primary(ui, t, "Add…").on_hover_text("Opens the Add server form, filled in, for you to check").clicked() {
+                            let (exe, args) = m.launch();
+                            let to = mcp_agents.iter().filter(|a| !have.contains(a)).fold(Target(0), |acc, a| Target(acc.0 | a.target().0));
+                            self.add = AddMcp {
+                                open: true,
+                                name: m.name.into(),
+                                http: false,
+                                target: exe,
+                                args: args.join("\n"),
+                                env: m.env.iter().map(|k| format!("{k}=")).collect::<Vec<_>>().join("\n"),
+                                to,
+                                err: if m.env.is_empty() { String::new() } else { format!("Add your key after {}= before adding it", m.env[0]) },
+                            };
+                            self.tab = Tab::Mcp;
+                        }
+                        if let Some((exe, args)) = m.setup_cmd() {
+                            if plain(ui, t, "Set up").on_hover_text("Runs the one-time setup in a terminal tab").clicked() {
+                                self.run = Some((format!("{} setup", m.title), exe, args));
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        }
+
+        section(ui, t, "Skills");
+        ui.add(Label::new(txt("Skills are instructions the agents follow, and some include scripts they run. Pick a collection to see what's in it, preview any skill, then install the ones you want.", t, -1.5, t.muted)).wrap());
+        ui.add_space(6.0);
+        let mut start = None;
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add(TextEdit::singleline(&mut self.addons.link).hint_text("Or paste a GitHub link to a skill or a collection").desired_width(360.0));
+            let go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (plain(ui, t, "Look").clicked() || go) && !self.addons.link.trim().is_empty() {
+                start = Some(self.addons.link.trim().to_string());
+            }
+            ui.hyperlink_to(txt(format!("More on ClaudeMod {}", ic::ARROW_SQUARE_OUT), t, -1.5, t.accent), catalog::DIRECTORY);
+        });
+        // A fetch in progress, then what it found.
+        if let Some((link, job)) = &self.addons.job {
+            let done = job.lock().unwrap().take();
+            match done {
+                None => {
+                    ui.horizontal(|ui| {
+                        if t.anim { ui.spinner(); }
+                        ui.label(txt(format!("Downloading {}", link.trim_start_matches("https://github.com/")), t, -1.0, t.muted));
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Some(r) => {
+                    let link = link.clone();
+                    self.addons.job = None;
+                    match r {
+                        Ok(v) => {
+                            let n = v.len();
+                            self.addons.found = Some((link, v, vec![n == 1; n]));
+                            self.addons.err.clear();
+                        }
+                        Err(x) => self.addons.err = x,
+                    }
+                }
+            }
+        }
+        if !self.addons.err.is_empty() {
+            ui.label(txt(&self.addons.err, t, -1.0, t.bad));
+        }
+        self.browse_window(ui, t, e, cwd, &skill_agents);
+        ui.add_space(8.0);
+        for s in SKILLS {
+            card(ui, t, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 120.0);
+                        ui.label(strong(s.title, t, 0.0));
+                        ui.add(Label::new(txt(s.about, t, -1.5, t.muted)).wrap());
+                        ui.hyperlink_to(txt(format!("{} {}", ic::GITHUB_LOGO, s.repo.trim_start_matches("https://github.com/")), t, -2.0, t.accent), s.repo);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let busy = self.addons.job.is_some();
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if plain(ui, t, "Browse").clicked() {
+                                start = Some(s.repo.to_string());
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        }
+        if let Some(link) = start.filter(|_| self.addons.job.is_none()) {
+            let slot = Arc::new(Mutex::new(None));
+            let (s2, l2, ctx) = (slot.clone(), link.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let r = catalog::fetch(&l2);
+                *s2.lock().unwrap() = Some(r);
+                ctx.request_repaint();
+            });
+            self.addons.job = Some((link, slot));
+            self.addons.found = None;
+            self.addons.err.clear();
+            self.addons.sel = 0;
+        }
+    }
+
+    /// Opens the browse window on a folder of skills, for screenshots.
+    #[cfg(feature = "harness")]
+    pub fn test_browse(&mut self, dir: &str) {
+        let v = crate::catalog::scan(std::path::Path::new(dir));
+        let n = v.len();
+        let mut picked = vec![false; n];
+        picked.iter_mut().take(3).for_each(|p| *p = true);
+        self.addons.found = Some((format!("https://github.com/example/{}", n), v, picked));
+        self.addons.sel = 1.min(n.saturating_sub(1));
+    }
+
+    /// The skills found in a collection, in a large window: the list on the left, the
+    /// selected skill's instructions on the right, and the install choices underneath.
+    fn browse_window(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, cwd: &str, skill_agents: &[Agent]) {
+        // An install running in the background reports back here.
+        if let Some(slot) = &self.addons.installing {
+            let done = slot.lock().unwrap().take();
+            match done {
+                Some((msg, bad)) => {
+                    self.addons.installing = None;
+                    e.toast(msg, bad);
+                    e.refresh_skills(cwd);
+                }
+                None => ui.ctx().request_repaint_after(std::time::Duration::from_millis(150)),
+            }
+        }
+        let Addons { found: Some((link, found, picked)), to, filter, sel, preview_files, installing, .. } = &mut self.addons else { return };
+        let to = to.get_or_insert_with(|| Target::of(skill_agents));
+        let screen = ui.ctx().content_rect();
+        let (w, h) = ((screen.width() * 0.86).clamp(560.0, 1240.0), (screen.height() * 0.86).clamp(420.0, 900.0));
+        let have: Vec<std::collections::HashSet<&str>> = skill_agents.iter().map(|x| e.skills[x.i()].iter().map(|k| k.name.as_str()).collect()).collect();
+        let (mut close, mut install) = (false, false);
+        let q = filter.to_lowercase();
+        let shown: Vec<usize> = found.iter().enumerate().filter(|(_, f)| q.is_empty() || f.name.to_lowercase().contains(&q) || f.desc.to_lowercase().contains(&q)).map(|(n, _)| n).collect();
+        if *sel >= found.len() {
+            *sel = 0;
+        }
+        let m = Modal::new(Id::unique("addon-browse")).show(ui.ctx(), |ui| {
+            ui.set_width(w);
+            ui.set_height(h);
+            // Header.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ic::LIGHTNING).size(20.0).color(t.accent));
+                ui.label(strong(link.trim_start_matches("https://github.com/"), t, 4.0));
+                ui.label(txt(format!("{} skill{}", found.len(), if found.len() == 1 { "" } else { "s" }), t, -0.5, t.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon(ui, t, ic::X, "Close").clicked() {
+                        close = true;
+                    }
+                    ui.hyperlink_to(txt(format!("{} Open on GitHub", ic::ARROW_SQUARE_OUT), t, -1.0, t.accent), link.as_str());
+                });
+            });
+            ui.add_space(8.0);
+            // Toolbar.
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(filter).hint_text(format!("{}  Filter skills", ic::MAGNIFYING_GLASS)).desired_width(300.0));
+                let all = !shown.is_empty() && shown.iter().all(|n| picked[*n]);
+                if plain(ui, t, if all { "Pick none" } else { "Pick all" }).clicked() {
+                    for n in &shown {
+                        picked[*n] = !all;
+                    }
+                }
+                let n = picked.iter().filter(|p| **p).count();
+                ui.label(txt(format!("{n} picked"), t, -1.0, if n > 0 { t.text } else { t.muted }));
+            });
+            ui.add_space(8.0);
+            // The footer is placed first, from the bottom up, so the list and preview fill the rest.
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.label(txt("Skills are instructions the agents follow, and some include scripts they run. Read them, and install only from authors you trust.", t, -2.5, t.muted));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(txt("Install for", t, -0.5, t.muted));
+                    for x in skill_agents {
+                        let mut on = to.includes(*x);
+                        if toggle(ui, t, &mut on, &format!("Install for {}", x.name())).changed() {
+                            to.0 ^= x.target().0;
+                        }
+                        ui.label(txt(x.name(), t, -0.5, t.text));
+                        ui.add_space(6.0);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let n = picked.iter().filter(|p| **p).count();
+                        if installing.is_some() {
+                            ui.label(txt("Installing…", t, -0.5, t.muted));
+                            if t.anim { ui.spinner(); }
+                        } else {
+                            ui.add_enabled_ui(n > 0 && to.0 != 0, |ui| {
+                                install = primary(ui, t, &format!("Install {n} skill{}", if n == 1 { "" } else { "s" })).clicked();
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    let body_h = ui.available_height().max(200.0);
+                    let list_w = (ui.available_width() * 0.42).clamp(280.0, 480.0);
+                    ui.horizontal_top(|ui| {
+                        // The list, laying out only the rows on screen.
+                        ui.allocate_ui_with_layout(vec2(list_w, body_h), Layout::top_down(Align::Min), |ui| {
+                            const ROW: f32 = 66.0;
+                            ScrollArea::vertical().id_salt("addon-list").auto_shrink([false, false]).max_height(body_h).show_rows(ui, ROW, shown.len(), |ui, range| {
+                                for &n in &shown[range] {
+                                    let f = &found[n];
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW - 4.0), Sense::click());
+                                    let chosen = *sel == n;
+                                    let fill = if chosen { mix(t.raised, t.accent, 0.12) } else if resp.hovered() { t.hover() } else { t.raised };
+                                    ui.painter().rect(rect, t.r_small(), fill, Stroke::new(1.0, if chosen { mix(t.line, t.accent, 0.7) } else { t.line }), StrokeKind::Inside);
+                                    if resp.clicked() {
+                                        *sel = n;
+                                    }
+                                    let mut c = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 8.0))).layout(Layout::left_to_right(Align::Center)));
+                                    toggle(&mut c, t, &mut picked[n], &format!("Install {}", f.name));
+                                    c.add_space(6.0);
+                                    c.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(Label::new(strong(&f.name, t, -0.5)).truncate().selectable(false));
+                                            let who: Vec<&str> = skill_agents.iter().zip(&have).filter(|(_, s)| s.contains(f.name.as_str())).map(|(x, _)| x.name()).collect();
+                                            if !who.is_empty() {
+                                                ui.label(txt(format!("{} {}", ic::CHECK, who.join(", ")), t, -3.0, t.good)).on_hover_text("Already installed for these agents");
+                                            }
+                                        });
+                                        ui.add(Label::new(txt(util::one_line(&f.desc, 140), t, -2.5, t.muted)).truncate().selectable(false));
+                                    });
+                                }
+                            });
+                        });
+                        ui.separator();
+                        // The selected skill in full.
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(), body_h), Layout::top_down(Align::Min), |ui| {
+                            if let Some(f) = found.get(*sel) {
+                                ui.horizontal(|ui| {
+                                    ui.label(strong(&f.name, t, 3.0));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let mut on = picked[*sel];
+                                        toggle(ui, t, &mut on, &format!("Install {}", f.name));
+                                        picked[*sel] = on;
+                                        ui.label(txt("Install", t, -1.0, t.muted));
+                                    });
+                                });
+                                if !f.desc.is_empty() {
+                                    ui.add(Label::new(txt(&f.desc, t, -0.5, t.muted)).wrap());
+                                }
+                                if preview_files.as_ref().is_none_or(|(index, _)| *index != *sel) {
+                                    let files = std::fs::read_dir(&f.dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                                    *preview_files = Some((*sel, format!("{} {files}", ic::FOLDER)));
+                                }
+                                if let Some((_, files)) = preview_files.as_ref() {
+                                    ui.add(Label::new(txt(files, t, -2.0, t.muted)).truncate()).on_hover_text(files);
+                                }
+                                ui.add_space(6.0);
+                                Frame::new().fill(t.bg).corner_radius(t.r_small()).inner_margin(Margin::same(12)).show(ui, |ui| {
+                                    ScrollArea::vertical().id_salt(("addon-preview", *sel)).auto_shrink([false, false]).max_height(ui.available_height() - 8.0).show(ui, |ui| {
+                                        ui.add(Label::new(RichText::new(&f.body).font(FontId::monospace(12.5)).color(t.text)).wrap());
+                                    });
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+        });
+        if install && installing.is_none() {
+            let jobs: Vec<(Agent, String, std::path::PathBuf)> = found.iter().zip(picked.iter()).filter(|(_, p)| **p).flat_map(|(f, _)| to.agents().into_iter().filter(|x| skill_agents.contains(x)).map(move |x| (x, f.name.clone(), f.dir.clone()))).collect();
+            let slot = Arc::new(Mutex::new(None));
+            let (s2, ctx) = (slot.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let (mut ok, mut there) = (0, 0);
+                let mut failed = vec![];
+                for (x, name, dir) in jobs {
+                    match write_skill(x, &name, "", Some(&dir)) {
+                        Ok(_) => ok += 1,
+                        Err(m) if m.ends_with("already exists") => there += 1,
+                        Err(m) => failed.push(m),
+                    }
+                }
+                let mut msg = format!("Installed {ok} skill cop{}", if ok == 1 { "y" } else { "ies" });
+                if there > 0 {
+                    msg += &format!(", {there} already there");
+                }
+                if let Some(f) = failed.first() {
+                    msg += &format!(", {} failed: {f}", failed.len());
+                }
+                *s2.lock().unwrap() = Some((msg, ok == 0 && there == 0));
+                ctx.request_repaint();
+            });
+            *installing = Some(slot);
+        }
+        if close || m.should_close() {
+            filter.clear();
+            *sel = 0;
+            *preview_files = None;
+            self.addons.found = None;
+        }
+    }
+
     fn skills(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, cwd: &str) {
         if let Some((r, text, saved)) = &mut self.edit {
             let mut back = false;
@@ -533,11 +997,14 @@ impl Prefs {
             }
             return;
         }
-        title(ui, t, "Skills", "Reusable instructions. Switching a Claude skill off here applies inside Tandem only; ChatGPT skills are switched in Codex itself. Grok and Cursor skills are always on.");
-        ui.horizontal(|ui| {
+        title(ui, t, "Skills", "Claude switches apply in Tandem. ChatGPT switches also update Codex. Grok and Cursor skills stay on.");
+        ui.horizontal_wrapped(|ui| {
             ui.add(TextEdit::singleline(&mut self.skill_q).hint_text("Find a skill").desired_width(240.0));
-            if primary(ui, t, "New skill").clicked() {
-                self.new_skill = Some((Agent::Claude, String::new(), String::new()));
+            let agent = e.team().into_iter().find(|a| a.i() < 4);
+            if ui.add_enabled_ui(agent.is_some(), |ui| primary(ui, t, "New skill")).inner
+                .on_disabled_hover_text("Connect Claude, ChatGPT, Grok or Cursor to add a skill.").clicked()
+            {
+                self.new_skill = agent.map(|a| (a, String::new(), String::new()));
             }
             if plain(ui, t, "Refresh").clicked() {
                 e.refresh_skills(cwd);
@@ -545,15 +1012,17 @@ impl Prefs {
         });
         if let Some((a, name, desc)) = &mut self.new_skill {
             let (mut make, mut cancel) = (false, false);
-            let who: Vec<(Agent, &str, Color32)> = e.team().into_iter().map(|a| (a, a.name(), t.agent(a))).collect();
+            let who: Vec<(Agent, &str, Color32)> = e.team().into_iter().filter(|a| a.i() < 4).map(|a| (a, a.name(), t.agent(a))).collect();
             ui.add_space(6.0);
             card(ui, t, |ui| {
                 ui.set_width(ui.available_width());
-                row(ui, t, "For", "", |ui| segmented(ui, t, "nsk", a, &who));
+                if !who.is_empty() {
+                    row(ui, t, "For", "", |ui| segmented(ui, t, "nsk", a, &who));
+                }
                 row(ui, t, "Name", "Lowercase words joined by -", |ui| ui.add(TextEdit::singleline(name).desired_width(280.0)));
                 row(ui, t, "When to use it", "", |ui| ui.add(TextEdit::singleline(desc).desired_width(280.0)));
                 ui.horizontal(|ui| {
-                    let ok = !desc.trim().is_empty() && valid_name(name);
+                    let ok = who.iter().any(|(agent, _, _)| *agent == *a) && !desc.trim().is_empty() && valid_name(name);
                     ui.add_enabled_ui(ok, |ui| make = primary(ui, t, "Create").clicked());
                     cancel = plain(ui, t, "Cancel").clicked();
                 });
@@ -574,23 +1043,38 @@ impl Prefs {
             }
         }
         let q = self.skill_q.to_lowercase();
+        // Lists can run to hundreds of skills, so only the rows on screen are laid out, and
+        // which agents already have a skill is worked out once per frame.
+        let team = e.team();
+        let names: Vec<std::collections::HashSet<String>> = Agent::ALL.iter().map(|a| e.skills[a.i()].iter().map(|k| k.name.clone()).collect()).collect();
+        let row_height = (t.size * 2.8 + 30.0).max(70.0);
         for a in Agent::ALL {
-            section(ui, t, a.name());
-            let rows: Vec<SkillRow> = e.skills[a.i()].iter().filter(|r| r.name.to_lowercase().contains(&q) || r.desc.to_lowercase().contains(&q)).cloned().collect();
-            if rows.is_empty() {
+            let shown: Vec<usize> = e.skills[a.i()].iter().enumerate().filter(|(_, r)| q.is_empty() || r.name.to_lowercase().contains(&q) || r.desc.to_lowercase().contains(&q)).map(|(n, _)| n).collect();
+            if shown.is_empty() && e.skills[a.i()].is_empty() && (a.i() >= 4 || !team.contains(&a)) {
+                continue;
+            }
+            section(ui, t, &format!("{}  ·  {}", a.name(), shown.len()));
+            if shown.is_empty() {
                 ui.label(txt("None found", t, -1.0, t.muted));
             }
-            for r in rows {
-                card(ui, t, |ui| {
+            for n in shown {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let Some(r) = e.skills[a.i()].get(n).cloned() else { continue };
+                let lack: Vec<Agent> = team.iter().copied().filter(|o| *o != a && o.i() < 4 && !names[o.i()].contains(&r.name)).collect();
+                let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(rect.min, vec2(rect.width(), row_height - 4.0))).layout(Layout::top_down(Align::Min)));
+                let ui = &mut child;
+                Frame::new().fill(t.raised).stroke(Stroke::new(1., t.line)).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.set_height(row_height - 4.0 - 22.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width() - 150.0);
-                            ui.horizontal(|ui| {
-                                ui.label(strong(&r.name, t, 0.0));
-                                ui.label(txt(&r.scope, t, -2.0, t.muted));
-                            });
-                            ui.add(Label::new(txt(util::one_line(&r.desc, 160), t, -2.0, t.muted)).wrap());
+                            let name = if r.scope.is_empty() { r.name.clone() } else { format!("{}  ·  {}", r.name, r.scope) };
+                            ui.add(Label::new(strong(&name, t, 0.0)).truncate()).on_hover_text(&name);
+                            ui.add(Label::new(txt(util::one_line(&r.desc, 200), t, -2.0, t.muted)).truncate()).on_hover_text(&r.desc);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut on = r.enabled;
@@ -602,7 +1086,6 @@ impl Prefs {
                             {
                                 self.edit = Some((r.clone(), x.clone(), x));
                             }
-                            let lack: Vec<Agent> = e.team().into_iter().filter(|o| *o != a && !e.skills[o.i()].iter().any(|k| k.name == r.name)).collect();
                             if !lack.is_empty() {
                                 let b = icon(ui, t, ic::COPY_SIMPLE, "Copy to another agent");
                                 let mut to = None;
@@ -626,7 +1109,6 @@ impl Prefs {
                         });
                     });
                 });
-                ui.add_space(2.0);
             }
         }
     }
@@ -684,7 +1166,8 @@ fn cursor_entry(http: bool, target: &str, args: &[String], env: &[String]) -> se
 fn write_skill(a: Agent, name: &str, body: &str, copy_from: Option<&std::path::Path>) -> Result<String, String> {
     let home = dirs::home_dir().ok_or("No home folder")?;
     let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let dir = home.join([".claude/skills", ".codex/skills", ".grok/skills", ".cursor/skills"][a.i()]).join(slug);
+    let folder = [".claude/skills", ".codex/skills", ".grok/skills", ".cursor/skills"].get(a.i()).ok_or(format!("{} has no skills folder", a.name()))?;
+    let dir = home.join(folder).join(slug);
     if dir.exists() {
         return Err(format!("{} already exists", dir.display()));
     }
@@ -718,7 +1201,7 @@ fn copy_dir(a: &std::path::Path, b: &std::path::Path, depth: u32) -> std::io::Re
 }
 
 fn title(ui: &mut Ui, t: &Theme, s: &str, hint: &str) {
-    ui.label(RichText::new(s).font(t.b(6.0)));
+    ui.label(RichText::new(s).font(t.b(9.0)));
     if !hint.is_empty() {
         ui.add(Label::new(txt(hint, t, -0.5, t.muted)).wrap());
     }
@@ -728,8 +1211,10 @@ fn title(ui: &mut Ui, t: &Theme, s: &str, hint: &str) {
 fn pick<'a>(ui: &mut Ui, t: &Theme, id: impl std::hash::Hash + std::fmt::Debug, cur: &str, opts: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Option<String> {
     let opts: Vec<_> = opts.collect();
     let label = opts.iter().find(|o| o.0 == cur).map_or(cur, |o| o.1).to_string();
-    let _ = id;
-    let r = ui.add(Button::new(txt(format!("{label}  {}", ic::CARET_DOWN), t, -0.5, t.text)).fill(t.raised).stroke(Stroke::new(1.0, t.line)));
+    let r = ui.push_id(id, |ui| {
+        ui.add(Button::new(txt(format!("{label}  {}", ic::CARET_DOWN), t, -0.5, t.text))
+            .truncate().fill(t.raised).stroke(Stroke::new(1.0, t.line)))
+    }).inner;
     let mut out = None;
     Popup::menu(&r).width(300.0).show(|ui| {
         ui.set_width(300.0);
@@ -745,25 +1230,46 @@ fn pick<'a>(ui: &mut Ui, t: &Theme, id: impl std::hash::Hash + std::fmt::Debug, 
     out
 }
 
-fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine) {
-    title(ui, t, "New chat defaults", "Each chat can change these from its message box.");
-    for a in Agent::ALL {
-        section(ui, t, a.name());
-        let models = e.models[a.i()].clone();
-        let def = format!("{}, from your CLI settings", super::chat::default_label(e, a));
-        let extra = e.set.more_models[a.i()].clone();
+/// Keep every agent configurable, but avoid laying out dozens of full forms at once.
+fn agent_picker(ui: &mut Ui, t: &Theme, e: &Engine, selected: &mut Option<Agent>) -> Agent {
+    let team = e.team();
+    let a = selected.get_or_insert_with(|| team.first().copied().unwrap_or(Agent::Claude));
+    ui.horizontal(|ui| {
+        ui.label(strong("Agent", t, 0.0));
+        ComboBox::from_id_salt("agent-preferences").width(210.0).selected_text(a.name()).show_ui(ui, |ui| {
+            for (in_team, label) in [(true, "Your team"), (false, "Other agents")] {
+                let mut choices = Agent::ALL.into_iter().filter(|a| team.contains(a) == in_team).peekable();
+                if choices.peek().is_none() { continue; }
+                ui.label(txt(label, t, -1.5, t.muted));
+                for who in choices {
+                    ui.selectable_value(a, who, who.name());
+                }
+            }
+        });
+    });
+    ui.add_space(10.0);
+    *a
+}
+
+fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>) {
+    title(ui, t, "Chat defaults", "Choose the starting settings for each agent. You can override them in a chat.");
+    let a = agent_picker(ui, t, e, selected);
+    ui.push_id(a, |ui| {
+        let models = &e.models[a.i()];
+        let def = if a.api().is_some() { "Choose a model in Accounts or in the composer.".into() } else { format!("{}, from your CLI settings", super::chat::default_label(e, a)) };
+        let extra = &e.set.more_models[a.i()];
         let c = e.set.defaults.of_mut(a);
         row(ui, t, "Model", "", |ui| {
             let hints: Vec<String> = models.iter().map(|m| format!("{}\n{}", m.id, m.desc)).collect();
-            let it = std::iter::once(("", "Default", def.as_str()))
+            let it = std::iter::once(("", if a.api().is_some() { "Select a model" } else { "Default" }, def.as_str()))
                 .chain(models.iter().zip(&hints).map(|(m, h)| (m.id.as_str(), m.name.as_str(), h.as_str())))
                 .chain(extra.iter().map(|m| (m.as_str(), m.as_str(), "Added by you")));
-            let cur = find_model(&models, &c.model).filter(|_| !c.model.is_empty()).map_or(c.model.clone(), |m| m.id.clone());
+            let cur = find_model(models, &c.model).filter(|_| !c.model.is_empty()).map_or(c.model.clone(), |m| m.id.clone());
             if let Some(x) = pick(ui, t, ("m", a), &cur, it) {
                 c.model = x;
             }
         });
-        let ef = efforts(&models, &c.model);
+        let ef = efforts(models, &c.model);
         if !c.effort.is_empty() && !models.is_empty() && !ef.contains(&c.effort) {
             c.effort.clear();
         }
@@ -779,58 +1285,57 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine) {
                 c.perm = x;
             }
         });
-    }
-    section(ui, t, "Several together");
+    });
+    section(ui, t, "Team defaults");
     let team = e.team();
     let d = &mut e.set.defaults;
     row(ui, t, "Send to", "", |ui| super::chat::targets(ui, t, &team, &mut d.target));
-    row(ui, t, "Style", d.flow.hint(), |ui| {
-        let options = Flow::ALL.map(|flow| (flow, flow.label(), t.text));
-        segmented(ui, t, "df", &mut d.flow, &options)
+    row(ui, t, "Workflow", d.flow.hint(), |ui| {
+        ComboBox::from_id_salt("default-workflow").selected_text(d.flow.label()).show_ui(ui, |ui| {
+            for flow in Flow::ALL {
+                ui.selectable_value(&mut d.flow, flow, flow.label()).on_hover_text(flow.hint());
+            }
+        });
     });
-    let who: Vec<(Agent, &str, Color32)> = team.iter().map(|a| (*a, a.name(), t.agent(*a))).collect();
-    row(ui, t, "Goes first", "", |ui| segmented(ui, t, "dl", &mut d.lead, &who));
+    row(ui, t, "Goes first", "", |ui| {
+        ComboBox::from_id_salt("default-lead").selected_text(d.lead.name()).show_ui(ui, |ui| {
+            for a in team {
+                ui.selectable_value(&mut d.lead, a, a.name());
+            }
+        });
+    });
     row(ui, t, "Rounds at most", "", |ui| ui.add(DragValue::new(&mut d.rounds).range(1..=12)));
 }
 
-fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine, replay_tour: &mut bool) {
-    title(ui, t, "Appearance", "");
+fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
+    title(ui, t, "Appearance", "Adjust the workspace for your screen and reading comfort.");
     let s = &mut e.set;
-    section(ui, t, "Accent");
-    super::design::accent_picker(ui, t, &mut s.accent);
-    section(ui, t, "Workspace template");
-    if plain(ui, t, "Take the style tour").clicked() { *replay_tour = true; }
-    ui.horizontal_wrapped(|ui| {
-        for layout in crate::layout::Template::ALL {
-            if ui.selectable_label(s.layout == layout, layout.name()).on_hover_text(layout.description()).clicked() { layout.apply(s); }
-        }
-    });
-    section(ui, t, "Layout");
-    row(ui, t, "Interface scale", "", |ui| {
+    section(ui, t, "Size and spacing");
+    row(ui, t, "Interface scale", "Resize text, icons and controls together.", |ui| {
         // Scaling while dragging would move the slider under the pointer.
-        let mut v = ui.data(|d| d.get_temp::<f32>(Id::unique("scale"))).unwrap_or(s.scale);
-        let r = ui.add(Slider::new(&mut v, 0.8..=1.6).step_by(0.05));
+        let mut v = ui.data(|d| d.get_temp::<f32>(Id::unique("scale"))).unwrap_or(s.scale * 100.0);
+        let r = ui.add(Slider::new(&mut v, 80.0..=160.0).step_by(5.0).fixed_decimals(0).suffix("%"));
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
-            s.scale = v;
+            s.scale = v / 100.0;
         }
         ui.data_mut(|d| { if r.dragged() { d.insert_temp(Id::unique("scale"), v); } else { d.remove::<f32>(Id::unique("scale")); } });
     });
-    row(ui, t, "Corner rounding", "", |ui| ui.add(Slider::new(&mut s.radius, 0.0..=16.0).step_by(1.0)));
-    row(ui, t, "Chat width", "", |ui| ui.add(Slider::new(&mut s.chat_width, 560.0..=1400.0).step_by(20.0)));
-    row(ui, t, "Compact spacing", "", |ui| toggle(ui, t, &mut s.compact, "Compact spacing"));
-    row(ui, t, "Animations", "", |ui| toggle(ui, t, &mut s.animations, "Animations"));
+    row(ui, t, "Chat width", "Limit the line length on wider screens.", |ui| ui.add(Slider::new(&mut s.chat_width, 560.0..=1400.0).step_by(20.0).suffix(" pt")));
+    row(ui, t, "Compact spacing", "Fit more messages on screen.", |ui| toggle(ui, t, &mut s.compact, "Compact spacing"));
+    section(ui, t, "Motion");
+    row(ui, t, "Animations", "Smooth transitions between views and controls.", |ui| toggle(ui, t, &mut s.animations, "Animations"));
 }
 
-fn personality(ui: &mut Ui, t: &Theme, e: &mut Engine) {
+fn personality(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>) {
     title(ui, t, "Personality", "How each agent talks and thinks. Changes apply from its next message.");
-    for a in Agent::ALL {
-        section(ui, t, a.name());
+    let a = agent_picker(ui, t, e, selected);
+    ui.push_id(a, |ui| {
         let p = e.set.persona_mut(a);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for (n, d) in PERSONAS {
                 let on = p.preset == n;
-                let r = ui.add(Button::new(txt(n, t, -0.5, if on { t.on(t.agent(a)) } else { t.text })).fill(if on { t.agent(a) } else { t.raised }));
+                let r = ui.add(Button::new(txt(n, t, -0.5, if on { t.accent } else { t.text })).fill(if on { t.tint(t.accent, 0.15) } else { t.raised }));
                 let r = if d.is_empty() { r } else { r.on_hover_text(d) };
                 if r.clicked() {
                     p.preset = n.into();
@@ -839,28 +1344,29 @@ fn personality(ui: &mut Ui, t: &Theme, e: &mut Engine) {
         });
         ui.add_space(4.0);
         ui.add(TextEdit::multiline(&mut p.custom).id_salt(("persona", a.i())).hint_text(format!("Anything else {} should always do", a.name())).desired_rows(4).desired_width(f32::INFINITY));
-    }
+    });
     section(ui, t, "Shared rules");
     ui.add(TextEdit::multiline(&mut e.set.shared_rules).hint_text("Rules for every agent in every chat").desired_rows(5).desired_width(f32::INFINITY));
 }
 
 fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
-    title(ui, t, "Teamwork", "How the agents work with each other.");
+    title(ui, t, "Teamwork", "Choose how the agents work together and what they can share.");
     let team = e.team();
     let s = &mut e.set;
-    row(ui, t, "Share the conversation", "Each agent is told what you and the others said since its last turn", |ui| toggle(ui, t, &mut s.share_context, "Share the conversation"));
-    row(ui, t, "Let them message each other", "They can ask, tell and @mention each other at any time. A message wakes an idle agent and reaches a busy one mid-task, except Cursor, which reads it when it finishes. Each keeps its own permissions", |ui| toggle(ui, t, &mut s.peer_tools, "Let them message each other"));
-    row(ui, t, "Share tools between agents", "Every agent gets the MCP servers you set up for Claude or Cursor, and can use any agent's skills. Applies to chats started after the change", |ui| {
+    row(ui, t, "Share the conversation", "Each agent receives the messages since its last turn.", |ui| toggle(ui, t, &mut s.share_context, "Share the conversation"));
+    row(ui, t, "Agent messages", "Agents can message and @mention each other within their own permissions. Messages wake idle agents. Cursor reads them after its current turn.", |ui| toggle(ui, t, &mut s.peer_tools, "Agent messages"));
+    row(ui, t, "Share tools between agents", "In new chats, agents can use Claude and Cursor’s MCP servers and any agent’s skills.", |ui| {
         if toggle(ui, t, &mut s.share_mcp, "Share tools between agents").changed() {
             crate::mcp_share::ON.store(s.share_mcp, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    row(ui, t, "Messages between them", "How many they can send each other for each message of yours. Stops runaway back-and-forth from using up your limits", |ui| ui.add(DragValue::new(&mut s.peer_limit).range(1..=60)));
-    row(ui, t, "Let them use the browser", "They can read and click pages in the browser panel", |ui| toggle(ui, t, &mut s.browser_tools, "Let them use the browser"));
-    section(ui, t, "What you prefer each one for");
-    ui.label(txt("They hand work to each other based on this.", t, -1.0, t.muted));
+    row(ui, t, "Message limit", "Maximum messages agents can send each other for each message you send.", |ui| ui.add(DragValue::new(&mut s.peer_limit).range(1..=60)));
+    row(ui, t, "Browser access", "Agents can read and click pages in the browser panel.", |ui| toggle(ui, t, &mut s.browser_tools, "Browser access"));
+    section(ui, t, "Agent strengths");
+    ui.label(txt("Agents use these notes to decide who takes each task.", t, -1.0, t.muted));
     for a in team {
-        let hint = ["For example: writing and fixing code", "For example: ideas, planning, second opinions", "For example: fast answers, what people say on X", "For example: quick edits, other models"][a.i()];
+        // Only the first agents have a suggestion; any other agent on the team gets a general one.
+        let hint = ["For example: writing and fixing code", "For example: ideas, planning, second opinions", "For example: fast answers, what people say on X", "For example: quick edits, other models"].get(a.i()).copied().unwrap_or("For example: what it does best");
         ui.add_space(4.0);
         ui.label(RichText::new(a.name()).font(t.b(-0.5)).color(t.agent(a)));
         ui.add(TextEdit::singleline(&mut s.strengths[a.i()]).id_salt(("strength", a.i())).hint_text(hint).desired_width(f32::INFINITY));

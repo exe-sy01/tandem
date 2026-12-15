@@ -2,7 +2,7 @@ pub mod chat;
 pub mod dock;
 mod design;
 mod guild;
-mod style_tour;
+mod navigation;
 pub mod md;
 pub mod prefs;
 mod project;
@@ -20,7 +20,6 @@ use crate::util;
 use egui::*;
 use std::sync::{Arc, Mutex};
 use theme::Theme;
-use crate::layout::Template;
 use widgets::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,7 +43,8 @@ pub struct App {
     eng: Arc<Mutex<Engine>>,
     t: Theme,
     style_dims: (f32, f32),
-    layout_changed: Option<std::time::Instant>,
+    last_view: Option<(Page, Option<String>)>,
+    entered: Option<std::time::Instant>,
     styled: bool,
     cur: Option<String>,
     page: Page,
@@ -66,11 +66,12 @@ pub struct App {
     closing: bool,
     shot: Option<Shot>,
     chat_w: f32,
+    showing_inspector: bool,
     workflow: bool,
-    design_open: bool,
-    tour: Option<style_tour::Tour>,
+    index: navigation::ChatIndex,
+    picker: navigation::ProjectPicker,
     workflow_order: workflow::RecentOrder,
-    /// The project picked on the Guild rail; None shows every chat.
+    /// Optional sidebar project filter.
     server: Option<String>,
 }
 
@@ -82,14 +83,8 @@ struct Shot {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, mut set: Settings) -> anyhow::Result<Self> {
+    pub fn new(cc: &eframe::CreationContext<'_>, set: Settings) -> anyhow::Result<Self> {
         let ctx = cc.egui_ctx.clone();
-        // Switch to the Guild layout once; after that, whatever the user picks stays.
-        if !set.guild_applied && hook("TANDEM_TEMPLATE").is_none() {
-            Template::Guild.apply(&mut set);
-            set.guild_applied = true;
-            set.save();
-        }
         let c2 = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c2.request_repaint());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -103,9 +98,6 @@ impl App {
             for (p, sample) in crate::api::PROVIDERS.iter().zip(["gpt-sample", "claude-sample", "gemini-sample", "grok-sample", "deepseek-sample", "mistral-sample", "groq-sample", "router-sample", "together-sample", "fireworks-sample"]) {
                 e.models[p.agent.i()] = vec![ModelInfo { id:sample.into(),name:format!("{sample} (preview)"),..Default::default() }];
             }
-        }
-        if let Some(name) = hook("TANDEM_TEMPLATE") {
-            if let Some(layout) = Template::ALL.into_iter().find(|l| l.name() == name) { layout.apply(&mut e.set); }
         }
         let last = e.set.last_session.clone();
         let cur = e.idx(&last).map(|_| last).or_else(|| e.sessions.iter().find(|s| !s.archived).map(|s| s.id.clone()));
@@ -121,29 +113,28 @@ impl App {
                 e.start(a);
             }
         }
-        let tour = style_tour::Tour::first_run(&e.set).filter(|_| hook("TANDEM_VIEW").is_none());
         let eng = Arc::new(Mutex::new(e));
         engine::spawn(eng.clone(), rx, wake);
         let shot = hook("TANDEM_SHOT").map(|path| Shot { path, frames: 0, wait: hook("TANDEM_WAIT").and_then(|w| w.parse().ok()).unwrap_or(40) });
         let mut app = Self {
-            eng, t, style_dims: (0.,0.), layout_changed: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
+            eng, t, style_dims: (0.,0.), last_view: None, entered: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
             rename: None, confirm: None, new_open: false, new_q: String::new(), show_archived: false, chat: Default::default(),
             files: Default::default(), project: Default::default(), changes: Default::default(), browser: Default::default(), terms: Default::default(),
-            prefs: Default::default(), closing: false, shot, chat_w: 0.0, workflow: false, design_open: util::design_preview() && hook("TANDEM_VIEW").is_none(),
-            tour,
+            prefs: Default::default(), closing: false, shot, chat_w: 0.0, showing_inspector: false, workflow: false,
+            index: Default::default(), picker: Default::default(),
             workflow_order: Default::default(),
             server: None,
         };
         match hook("TANDEM_VIEW").unwrap_or_default().as_str() {
-            "gallery" => app.design_open=true,
+            "workflow" => app.workflow = true,
             "usage" => app.page = Page::Usage,
             "new" => app.new_open = true,
             "top" => app.chat.top = true,
             v if v.starts_with("prefs") => {
                 app.page = Page::Prefs;
                 use prefs::Tab::*;
-                let i = v[5..].parse::<usize>().unwrap_or(0).min(9);
-                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General][i];
+                let i = v[5..].parse::<usize>().unwrap_or(0).min(10);
+                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons][i];
                 app.prefs.preview = "Georgia".into();
                 app.prefs.fonts_dirty = true;
             }
@@ -167,6 +158,32 @@ impl App {
                 e.test_plan(i, p == "ready");
             }
         }
+        #[cfg(feature = "harness")]
+        if let (Some(at), Some(c)) = (hook("TANDEM_ASK"), &app.cur) {
+            use crate::model::{Approval, Question};
+            let mut e = app.eng.lock().unwrap();
+            if let Some(i) = e.idx(c) {
+                let q = |text: &str, opts: &[(&str, &str)], multi: bool, picked: Vec<usize>| Question {
+                    id: text.into(), text: text.into(), multi, picked, other: String::new(),
+                    options: opts.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+                };
+                let mut questions = vec![
+                    q("Which database should the save system use?", &[("SQLite (Recommended)", "One file next to the game, no server to run"), ("JSON files", "Simple and readable, but slower with many saves"), ("Cloud storage", "Saves follow the player, needs an account")], false, vec![0]),
+                    q("Which platforms should it ship on first?", &[("Windows", ""), ("macOS", ""), ("Linux", ""), ("Steam Deck", "Needs controller-only menus")], true, vec![]),
+                    q("Should old saves be migrated automatically?", &[("Yes, on first launch", "Back them up, then convert"), ("Ask the player", "Show a prompt with the choice")], false, vec![]),
+                ];
+                if at == "one" { questions.truncate(1); }
+                e.sessions[i].approvals.push(Approval { agent: Agent::Claude, req: serde_json::json!(1), method: "test".into(), title: String::new(), detail: String::new(), raw: serde_json::Value::Null, questions });
+                drop(e);
+                if let Ok(n) = at.parse::<usize>() {
+                    app.chat.test_question_page = Some(n);
+                }
+            }
+        }
+        #[cfg(feature = "harness")]
+        if let Some(dir) = hook("TANDEM_BROWSE") {
+            app.prefs.test_browse(&dir);
+        }
         if let (Some(p), Some(c)) = (hook("TANDEM_ATTACH"), &app.cur) {
             let mut e = app.eng.lock().unwrap();
             if let Some(i) = e.idx(c) {
@@ -181,6 +198,9 @@ impl App {
         if let Some(i) = e.idx(id) {
             let cwd = e.sessions[i].cwd.clone();
             e.refresh_skills(&cwd);
+            if self.server.as_ref().is_some_and(|k| *k != guild::server_of(&cwd)) {
+                self.server = None;
+            }
         }
         self.cur = Some(id.into());
         self.page = Page::Chat;
@@ -189,11 +209,6 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context, e: &mut Engine) {
-        if util::design_preview() {
-            for (key,delta) in [(Key::ArrowLeft,-1),(Key::ArrowRight,1)] {
-                if ctx.input_mut(|i|i.consume_key(Modifiers::ALT,key)){self.cycle_template(e,delta);}
-            }
-        }
         let hit = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
         if hit(Key::N) {
             self.new_open = true;
@@ -202,21 +217,24 @@ impl App {
             self.chat.find.open = true;
             self.chat.find.focus = true;
         }
+        let narrow = ctx.content_rect().width() < 1050.;
         if hit(Key::K) {
-            self.page=Page::Chat; self.workflow=false;
-            if ctx.content_rect().width()<1020. { e.set.dock_open=false; }
-            e.set.side_open = true;
-            self.search_focus = true;
+            if narrow { e.set.dock_open=false; e.set.plan_open=false; }
+            self.reveal_chats(e,true);
         }
         if hit(Key::B) {
-            self.page=Page::Chat;
-            e.set.side_open = !e.set.side_open;
-            if ctx.content_rect().width()<1020. && e.set.side_open {e.set.dock_open=false;}
+            if self.page != Page::Chat || (narrow && (e.set.dock_open || e.set.plan_open)) {
+                if narrow { e.set.dock_open=false; e.set.plan_open=false; }
+                self.reveal_chats(e,false);
+            } else {
+                e.set.side_open = !e.set.side_open;
+            }
         }
         if hit(Key::J) {
             e.set.term_open = !e.set.term_open;
         }
         if hit(Key::E) {
+            self.page = Page::Chat;
             e.set.dock_open = !e.set.dock_open;
         }
         if hit(Key::Comma) {
@@ -236,267 +254,6 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, e: &mut Engine) {
-        let t = self.t;
-        let guild = t.layout == Template::Guild;
-        if guild {
-            let name = match &self.server {
-                Some(k) => e.sessions.iter().find(|s| guild::server_of(&s.cwd) == *k).map_or("Chats".to_string(), |s| util::place(&s.cwd)),
-                None => "All chats".into(),
-            };
-            ui.add_space(2.0);
-            ui.add(Label::new(RichText::new(name).font(t.b(1.0)).color(t.text)).truncate());
-            ui.add_space(8.0);
-        } else {
-            ui.add_space(6.0);
-            ui.label(RichText::new(if t.layout == Template::Console {"Session history"} else {"Conversations"}).font(if t.layout == Template::Console {t.mono()} else {t.b(5.0)}));
-            ui.add_space(10.0);
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let w = ui.available_width() - 32.0;
-            let r = ui.add(TextEdit::singleline(&mut self.search).id(Id::unique("search")).hint_text("Search chats").desired_width(w).margin(Margin::symmetric(8, 5)));
-            if std::mem::take(&mut self.search_focus) {
-                r.request_focus();
-            }
-            if r.changed() {
-                self.hits = if self.search.trim().len() > 1 { e.store.search(self.search.trim()) } else { vec![] };
-            }
-            if icon(ui, &t, ic::SIDEBAR_SIMPLE, "Hide sidebar (Ctrl+B)").clicked() {
-                e.set.side_open = false;
-            }
-        });
-        ui.add_space(4.0);
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-        let h = anim(ui, &t, r.id, r.hovered());
-        ui.painter().rect_filled(rect, t.r_small(), theme::mix(t.raised, t.accent, 0.10 + h * 0.10));
-        ui.painter().text(rect.left_center() + vec2(18.0, 0.0), Align2::CENTER_CENTER, ic::PLUS, FontId::proportional(16.0), t.accent);
-        ui.painter().text(rect.left_center() + vec2(34.0, 0.0), Align2::LEFT_CENTER, "New chat", t.b(-0.5), t.text);
-        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New chat"));
-        if r.clicked() {
-            self.new_open = true;
-        }
-        ui.add_space(4.0);
-        Panel::bottom("side-foot").show_separator_line(false).frame(Frame::new().inner_margin(Margin { top: 8, ..Margin::ZERO })).show(ui, |ui| self.footer(ui, e));
-        let q = self.search.trim().to_lowercase();
-        let mut groups: Vec<(String, Vec<usize>)> = vec![];
-        let mut order: Vec<usize> = (0..e.sessions.len()).collect();
-        order.sort_by_key(|i| std::cmp::Reverse(e.sessions[*i].updated));
-        for i in order {
-            let s = &e.sessions[i];
-            let found = q.is_empty() || s.title.to_lowercase().contains(&q) || s.cwd.to_lowercase().contains(&q) || self.hits.contains(&s.id);
-            if !found || (s.archived && !self.show_archived && q.is_empty()) {
-                continue;
-            }
-            if guild && q.is_empty() && self.server.as_ref().is_some_and(|k| guild::server_of(&s.cwd) != *k) {
-                continue;
-            }
-            let g = if s.archived {
-                "Archived".to_string()
-            } else if s.pinned {
-                "Pinned".into()
-            } else if guild && self.server.is_some() {
-                if s.cfg.talk { "Conversations".into() } else { "Chats".into() }
-            } else {
-                util::place(&s.cwd)
-            };
-            match groups.iter_mut().find(|x| x.0 == g) {
-                Some(x) => x.1.push(i),
-                None => groups.push((g, vec![i])),
-            }
-        }
-        groups.sort_by_key(|g| if g.0 == "Pinned" { 0 } else if g.0 == "Archived" { 2 } else { 1 });
-        let mut pick = None;
-        let mut act: Option<(usize, &str)> = None;
-        ScrollArea::vertical().id_salt("sessions").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            if groups.is_empty() {
-                let (a, b) = if q.is_empty() { ("No chats yet", "Start one with New chat") } else { ("No matches", "Titles, folders and messages are searched") };
-                empty(ui, &t, ic::CHATS_CIRCLE, a, b);
-            }
-            for (g, l) in &groups {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    if guild {
-                        ui.add(Label::new(RichText::new(g.to_uppercase()).font(t.b(-3.5)).color(t.muted)).truncate());
-                    } else {
-                        ui.add(Label::new(txt(g, &t, -2.0, t.muted)).truncate());
-                    }
-                });
-                for i in l {
-                    let s = &e.sessions[*i];
-                    if let Some((id, name)) = &mut self.rename
-                        && *id == s.id
-                    {
-                        let r = ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
-                        if !r.has_focus() && !r.lost_focus() {
-                            r.request_focus();
-                        }
-                        if r.lost_focus() {
-                            act = Some((*i, "renamed"));
-                        }
-                        continue;
-                    }
-                    let on = self.cur.as_deref() == Some(&s.id) && self.page == Page::Chat;
-                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let h = anim(ui, &t, r.id, on || r.hovered() || r.has_focus());
-                    ui.painter().rect_filled(rect, t.r_small(), if on { t.raised } else { t.raised.gamma_multiply(h * 0.7) });
-                    let y = rect.center().y;
-                    let mut right = rect.right() - 10.0;
-                    let busy: Vec<Agent> = Agent::ALL.into_iter().filter(|a| s.busy(*a)).collect();
-                    if !s.approvals.is_empty() {
-                        ui.painter().text(pos2(right - 5.0, y), Align2::CENTER_CENTER, ic::HAND_PALM, FontId::proportional(15.0), t.warn);
-                        right -= 20.0;
-                    } else if !busy.is_empty() {
-                        for a in busy {
-                            dot(ui, &t, pos2(right - 4.0, y), t.agent(a), true);
-                            right -= 12.0;
-                        }
-                    } else if s.unread && !on {
-                        ui.painter().circle_filled(pos2(right - 4.0, y), 3.5, t.accent);
-                        right -= 14.0;
-                    } else {
-                        let g = ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, util::ago(s.updated), t.f(-3.0), t.muted);
-                        right = g.left() - 4.0;
-                    }
-                    let clip = Rect::from_min_max(rect.min, pos2(right - 4.0, rect.bottom())).intersect(ui.clip_rect());
-                    let ink = if on || s.unread { t.text } else { theme::mix(t.text, t.muted, 0.35) };
-                    let mut x = rect.left() + 10.0;
-                    if guild {
-                        // Like a channel: what kind it is, then its name.
-                        let g = if s.cfg.talk { ic::CHAT_CIRCLE } else { ic::HASH };
-                        ui.painter().text(pos2(x + 6.0, y), Align2::CENTER_CENTER, g, FontId::proportional(15.0), t.muted);
-                        x += 20.0;
-                    }
-                    let font = if guild && s.unread && !on { t.b(-0.5) } else { t.f(-0.5) };
-                    ui.painter().with_clip_rect(clip).text(pos2(x, y), Align2::LEFT_CENTER, &s.title, font, ink);
-                    r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &s.title));
-                    if r.clicked() {
-                        pick = Some(s.id.clone());
-                    }
-                    if r.double_clicked() {
-                        act = Some((*i, "rename"));
-                    }
-                    r.on_hover_ui(|ui| {
-                        ui.label(strong(&s.title, &t, 0.0));
-                        ui.label(txt(&s.cwd, &t, -2.0, t.muted));
-                        if !s.preview.is_empty() {
-                            ui.add(Label::new(txt(&s.preview, &t, -1.0, t.text)).wrap());
-                        }
-                    })
-                    .context_menu(|ui| {
-                        for (g, l, k) in [
-                            (ic::PENCIL_SIMPLE, "Rename", "rename"),
-                            (ic::PUSH_PIN, if s.pinned { "Unpin" } else { "Pin" }, "pin"),
-                            (ic::ARCHIVE, if s.archived { "Restore" } else { "Archive" }, "archive"),
-                            (ic::EXPORT, "Export as Markdown", "export"),
-                        ] {
-                            if menu_item(ui, &t, g, l) {
-                                act = Some((*i, k));
-                            }
-                        }
-                        if menu_item_c(ui, &t, ic::TRASH, "Delete", t.bad) {
-                            act = Some((*i, "delete"));
-                        }
-                    });
-                }
-            }
-            let n = e.sessions.iter().filter(|s| s.archived).count();
-            if n > 0 && q.is_empty() {
-                ui.add_space(10.0);
-                let l = if self.show_archived { "Hide archived".to_string() } else { format!("Show archived ({n})") };
-                if ui.add(Button::new(txt(l, &t, -2.0, t.muted)).fill(Color32::TRANSPARENT)).clicked() {
-                    self.show_archived = !self.show_archived;
-                }
-            }
-        });
-        if let Some(p) = pick {
-            self.select(e, &p);
-        }
-        if let Some((i, k)) = act {
-            let id = e.sessions[i].id.clone();
-            match k {
-                "rename" => self.rename = Some((id, e.sessions[i].title.clone())),
-                "renamed" => {
-                    if let Some((_, n)) = self.rename.take()
-                        && !n.trim().is_empty()
-                    {
-                        e.set_title(&id, &n);
-                    }
-                }
-                "pin" => {
-                    e.sessions[i].pinned ^= true;
-                    e.mark(&id);
-                }
-                "archive" => {
-                    e.sessions[i].archived ^= true;
-                    e.mark(&id);
-                }
-                "export" => {
-                    e.load(&id);
-                    let name: String = e.sessions[i].title.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '-' } else { c }).collect();
-                    if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{name}.md")).save_file() {
-                        match std::fs::write(p, e.export(&id)) {
-                            Ok(()) => e.toast("Chat exported", false),
-                            Err(x) => e.toast(format!("Could not export: {x}"), true),
-                        }
-                    }
-                }
-                _ => self.confirm = Some(Confirm::Delete(id, e.sessions[i].title.clone())),
-            }
-        }
-    }
-
-    fn footer(&mut self, ui: &mut Ui, e: &mut Engine) {
-        let t = self.t;
-        let team = e.team();
-        // The rail already has usage and settings.
-        let guild = t.layout == Template::Guild;
-        if guild && team.len() > 4 {
-            return;
-        }
-        if team.len() > 4 {
-            if menu_item_c(ui,&t,ic::USERS_THREE,&format!("{} agents · Usage",team.len()),t.text) { self.page = Page::Usage; e.refresh_usage(); }
-            if menu_item_c(ui,&t,ic::GEAR_SIX,"Settings",t.text) { self.page = Page::Prefs; }
-            return;
-        }
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0 + 20.0 * team.len() as f32), Sense::click());
-        let h = anim(ui, &t, r.id, r.hovered());
-        ui.painter().rect_filled(rect, t.r_small(), t.raised.gamma_multiply(h));
-        for (n, a) in team.into_iter().enumerate() {
-            let y = rect.top() + 15.0 + n as f32 * 20.0;
-            ui.painter().text(pos2(rect.left() + 10.0, y), Align2::LEFT_CENTER, a.name(), t.f(-2.0), t.muted);
-            // The tightest window is the one that will stop you first.
-            let top = e.limits[a.i()].iter().max_by(|a, b| a.used.total_cmp(&b.used));
-            let acc = &e.account[a.i()];
-            let none = if !acc.error.is_empty() { "offline" } else if a == Agent::Cursor && acc.signed_in { "on" } else { "…" };
-            let label = top.map_or(none.to_string(), |l| format!("{:.0}%", l.used));
-            ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, label, t.f(-2.0), t.muted);
-            let track = Rect::from_min_max(pos2(rect.left() + 74.0, y - 2.5), pos2(rect.right() - 48.0, y + 2.5));
-            if top.is_some() || a != Agent::Cursor {
-                ui.painter().rect_filled(track, 2.5, t.line);
-            }
-            if let Some(l) = top {
-                let mut f = track;
-                f.set_width(track.width() * (l.used / 100.0).clamp(0.02, 1.0));
-                ui.painter().rect_filled(f, 2.5, if l.used >= 90.0 { t.bad } else if l.used >= 75.0 { t.warn } else { t.agent(a) });
-            }
-        }
-        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Usage and limits"));
-        let r = r.on_hover_text("Usage and limits");
-        if r.clicked() {
-            self.page = if self.page == Page::Usage { Page::Chat } else { Page::Usage };
-            e.refresh_usage();
-        }
-        if !guild && menu_item_c(ui, &t, ic::GEAR_SIX, "Settings", if self.page == Page::Prefs { t.accent } else { t.text }) {
-            self.page = if self.page == Page::Prefs { Page::Chat } else { Page::Prefs };
-        }
-    }
-
     fn dock(&mut self, ui: &mut Ui, e: &mut Engine, si: usize) {
         let t = self.t;
         let mut d = match e.set.dock.as_str() {
@@ -506,18 +263,27 @@ impl App {
             _ => 0,
         };
         ui.horizontal(|ui| {
-            ui.label(strong(if t.layout == Template::Bench {"Evidence desk"} else {"Inspector"}, &t, 3.));
+            ui.label(strong("Inspector", &t, 2.));
             ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
                 if icon(ui,&t,ic::X,"Close inspector (Ctrl+E)").clicked(){e.set.dock_open=false;}
             });
         });
         ui.add_space(5.);
-        ui.horizontal(|ui| {
-            segmented(ui, &t, "dock", &mut d, &[(0, "Files", t.text), (1, "Changes", t.text), (2, "Browser", t.text), (3, "Project", t.text)]);
-
-        });
+        let tools = [("Files",ic::FOLDER_SIMPLE),("Changes",ic::GIT_BRANCH),("Browser",ic::GLOBE),("Project",ic::BOOK_OPEN)];
+        let short = ui.available_width() < 6. + tools.iter().map(|(name,_)| ui.painter().layout_no_wrap((*name).into(),t.f(-1.),t.text).size().x + 22.).sum::<f32>();
+        if short {
+            ui.horizontal(|ui| {
+                for (index, (name, glyph)) in tools.iter().enumerate() {
+                    if icon_on(ui,&t,glyph,name,d==index).clicked(){d=index;}
+                }
+                ui.label(txt(tools[d].0,&t,-1.,t.muted));
+            });
+        } else {
+            segmented(ui, &t, "dock", &mut d, &[(0, "Files", t.accent), (1, "Changes", t.accent), (2, "Browser", t.accent), (3, "Project", t.accent)]);
+        }
         ui.add_space(6.0);
-        e.set.dock = ["files", "changes", "browser", "project"][d].into();
+        let tool = ["files", "changes", "browser", "project"][d];
+        if e.set.dock != tool { e.set.dock = tool.into(); }
         let mut open = None;
         match d {
             1 => self.changes.show(ui, &t, e, si, &mut open),
@@ -544,91 +310,78 @@ impl App {
         let t = self.t;
         let mut go: Option<String> = None;
         let mut talk = false;
-        let m = Modal::new(Id::unique("new-chat")).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
-            ui.set_width(460.0);
+        let style = Frame::window(&ctx.global_style()).inner_margin(20).corner_radius(17);
+        let m = Modal::new(Id::unique("new-chat")).frame(style).backdrop_color(Color32::from_black_alpha(148)).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width()-80.).clamp(280.,490.));
             ui.horizontal(|ui| {
-                ui.label(strong("Choose a project", &t, 3.0));
+                ui.label(strong("New chat", &t, 6.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon(ui, &t, ic::X, "Close").clicked() {
-                        ui.close();
-                    }
-                    if primary(ui, &t, "Browse folders").clicked()
-                        && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    {
-                        go = Some(p.to_string_lossy().to_string());
-                    }
-                    if plain(ui, &t, &format!("{}  Just talk", ic::CHATS)).on_hover_text("A conversation with all your agents, in no project. Good for thinking a project through before building it").clicked() {
-                        talk = true;
-                    }
+                    if icon(ui, &t, ic::X, "Close").clicked() { ui.close(); }
                 });
             });
-            ui.add_space(4.0);
-            let r = ui.add(TextEdit::singleline(&mut self.new_q).hint_text("Find a project, or paste a folder path").desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
-            if !r.has_focus() && !r.lost_focus() {
-                r.request_focus();
+            ui.add_space(8.);
+            (go, talk) = navigation::start_actions(ui,&t);
+            ui.add_space(10.);
+            ui.label(strong("Projects",&t,0.));
+            let r=ui.add(TextEdit::singleline(&mut self.new_q).hint_text("Find a project or paste a folder path")
+                .desired_width(f32::INFINITY).margin(Margin::symmetric(12,9)));
+            if self.picker.update(ui, &e.set, &self.new_q) { r.request_focus(); }
+            let list = &self.picker;
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !list.matches.is_empty() {
+                go=Some(list.entry(0).0.to_owned());
             }
-            let q = self.new_q.trim().trim_matches('"').to_string();
-            let ql = q.to_lowercase();
-            let mut list: Vec<(String, &str)> = e.set.recent.iter().map(|r| (r.clone(), ic::CLOCK_COUNTER_CLOCKWISE)).collect();
-            if !e.set.projects_root.is_empty() {
-                let mut subs: Vec<String> = std::fs::read_dir(&e.set.projects_root).into_iter().flatten().flatten().filter(|x| x.file_type().is_ok_and(|f| f.is_dir())).map(|x| x.path().to_string_lossy().to_string()).collect();
-                subs.sort_by_key(|s| s.to_lowercase());
-                for s in subs {
-                    if !list.iter().any(|l| l.0.eq_ignore_ascii_case(&s)) {
-                        list.push((s, ic::FOLDER));
-                    }
-                }
-            }
-            list.retain(|l| ql.is_empty() || l.0.to_lowercase().contains(&ql));
-            if std::path::Path::new(&q).is_absolute() && std::path::Path::new(&q).is_dir() {
-                list.retain(|l| !l.0.eq_ignore_ascii_case(&q));
-                list.insert(0, (q.clone(), ic::FOLDER_OPEN));
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                go = list.first().map(|l| l.0.clone());
-            }
-            ui.add_space(4.0);
-            ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                if list.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(txt("Browse to a folder to begin. Set a projects folder in Settings to list yours here.", &t, -1.0, t.muted));
-                    ui.add_space(12.0);
-                }
-                for (p, g) in &list {
-                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-                    if r.hovered() || r.has_focus() {
-                        ui.painter().rect_filled(rect, t.r_small(), t.hover());
-                    }
-                    let pn = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                    pn.text(rect.left_center() + vec2(18.0, 0.0), Align2::CENTER_CENTER, g, FontId::proportional(17.0), t.muted);
-                    pn.text(rect.left_center() + vec2(38.0, -9.0), Align2::LEFT_CENTER, util::base_name(p), t.f(-0.5), t.text);
-                    pn.text(rect.left_center() + vec2(38.0, 9.0), Align2::LEFT_CENTER, p, t.f(-3.0), t.muted);
-                    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, p));
-                    if r.clicked() {
-                        go = Some(p.clone());
-                    }
-                }
-            });
-        });
-        if talk {
-            let id = e.create_talk();
-            self.select(e, &id);
-            self.new_open = false;
-            self.new_q.clear();
-        }
-        if let Some(p) = go {
-            if std::path::Path::new(&p).is_dir() {
-                let id = e.create(&p);
-                self.select(e, &id);
+            let height = (ctx.content_rect().height()-294.).clamp(56.,330.);
+            if list.matches.is_empty() {
+                let msg = if list.scanning() { "Looking for projects…" }
+                    else if self.new_q.trim().is_empty() { "Recent folders will appear here." }
+                    else { "No matching folders" };
+                ui.add_space(6.);
+                ui.label(txt(msg,&t,-1.,t.muted));
             } else {
-                e.toast("That folder no longer exists", true);
+                ui.spacing_mut().item_spacing.y=2.;
+                ScrollArea::vertical().max_height(height).auto_shrink([false,true]).show_rows(ui, 50., list.matches.len(), |ui,range| {
+                    for pos in range {
+                        let (path, glyph) = list.entry(pos);
+                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(),50.),Sense::click());
+                        let k = anim(ui,&t,response.id,response.hovered() || response.has_focus());
+                        ui.painter().rect_filled(rect,t.r(),t.hover().gamma_multiply(k));
+                        ui.painter().text(rect.left_center()+vec2(18.,0.),Align2::CENTER_CENTER,glyph,FontId::proportional(18.),theme::mix(t.muted,t.accent,k));
+                        navigation::clipped(ui,&util::base_name(path),rect.left_center()+vec2(39.,-10.),rect.width()-50.,t.b(-0.5),t.text);
+                        navigation::clipped(ui,path,rect.left_center()+vec2(39.,10.),rect.width()-50.,t.f(-2.),t.muted);
+                        response.widget_info(||WidgetInfo::labeled(Role::Button,true,path));
+                        if response.on_hover_text(path).clicked() {go=Some(path.to_owned());}
+                    }
+                });
             }
-            self.new_open = false;
-            self.new_q.clear();
+        });
+        if talk || go.is_some() {
+            if self.start_chat(e, go) {
+                self.new_open=false;
+            }
         } else if m.should_close() {
-            self.new_open = false;
+            self.new_open=false;
         }
+        if !self.new_open {
+            self.picker=Default::default();
+            self.new_q.clear();
+        }
+    }
+
+    fn start_chat(&mut self, e:&mut Engine, folder: Option<String>) -> bool {
+        let id=match folder {
+            Some(p) if std::path::Path::new(&p).is_dir() => e.create(&p),
+            Some(_) => {
+                e.toast("That folder could not be opened",true);
+                return false;
+            }
+            None => e.create_talk(),
+        };
+        self.search.clear();
+        self.hits.clear();
+        self.workflow=false;
+        self.chat.focus=true;
+        self.select(e,&id);
+        true
     }
 
     fn dialogs(&mut self, ctx: &Context, e: &mut Engine) {
@@ -691,10 +444,16 @@ impl App {
             Area::new(Id::unique("toasts")).anchor(Align2::RIGHT_TOP, vec2(-16.0, 56.0)).order(Order::Foreground).show(ctx, |ui| {
                 let mut rm = None;
                 for (n, (m, err, at)) in e.toasts.iter().enumerate() {
-                    let k = (at.elapsed().as_secs_f32() / 0.18).min(1.0);
-                    ui.set_opacity(if t.anim { k } else { 1.0 });
-                    if k < 1.0 {
-                        ctx.request_repaint();
+                    if t.anim {
+                        let age = at.elapsed().as_secs_f32();
+                        let left = engine::toast_lifetime(*err).as_secs_f32() - age;
+                        let progress = (age.min(left) / 0.18).clamp(0.,1.);
+                        ui.set_opacity(1. - (1. - progress).powi(3));
+                        if progress < 1. && left > 0. {
+                            ctx.request_repaint();
+                        } else if left > 0.18 {
+                            ctx.request_repaint_after_secs(left - 0.18);
+                        }
                     }
                     let col = if *err { t.bad } else { t.good };
                     let r = Frame::popup(ui.style()).fill(t.raised).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -771,7 +530,6 @@ impl eframe::App for App {
         let next = Theme::new(&e.set);
         let dims = (e.set.scale, e.set.chat_width);
         if self.t != next || self.style_dims != dims || !self.styled {
-            if self.t.layout != next.layout { self.layout_changed = Some(std::time::Instant::now()); }
             self.style_dims = dims;
             self.styled = true;
             self.t = next;
@@ -783,9 +541,9 @@ impl eframe::App for App {
             theme::load_fonts(&ctx, &e.set, &self.prefs.preview);
             self.chat.reset_heights();
         }
-        if self.tour.is_none() {
+        if !self.new_open && self.confirm.is_none() {
             self.shortcuts(&ctx, e);
-            self.drops(&ctx, e);
+            if self.page == Page::Chat && !self.new_open { self.drops(&ctx, e); }
         }
         if let Some(d) = e.show.take() {
             e.set.dock = d;
@@ -794,28 +552,7 @@ impl eframe::App for App {
         if std::mem::take(&mut e.attention) && e.set.notify && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
-        if let Some(tour) = &mut self.tour {
-            self.browser.hide(e);
-            if let Some(choice) = tour.show(root, self.t) {
-                tour.finish(&mut e.set, choice);
-                e.set.save();
-                self.tour = None;
-                if choice == style_tour::Choice::Apply {
-                    self.design_open = false;
-                    self.page = Page::Chat;
-                    self.workflow = false;
-                    self.chat.reset_heights();
-                }
-            }
-        } else if self.design_open {
-            self.gallery(root, e);
-            self.browser.hide(e);
-        } else {
-            self.workspace_view(root, e);
-            if std::mem::take(&mut self.prefs.replay_tour) {
-                self.tour = Some(style_tour::Tour::new(&e.set));
-            }
-        }
+        self.workspace_view(root, e);
         if let Some((title, exe, args)) = self.prefs.run.take() {
             e.set.term_open = true;
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -888,4 +625,82 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.eng.lock().unwrap().shutdown();
     }
+}
+
+#[cfg(all(test, feature = "harness"))]
+#[test]
+fn workspace_interactions() {
+    // Keep the test's database, worker threads, and offline flag in a private
+    // process. The parent test suite may be running other engine tests.
+    if std::env::var_os("TANDEM_TEST_UI_PROCESS").is_none() {
+        let data = std::env::temp_dir().join(format!("tandem-ui-{}", uuid::Uuid::new_v4()));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("TANDEM_") {
+                command.env_remove(key);
+            }
+        }
+        let status = command.args(["--exact", "ui::workspace_interactions", "--nocapture"])
+            .env("TANDEM_TEST_UI_PROCESS", "1")
+            .env("TANDEM_DATA", &data)
+            .env("TANDEM_OFFLINE", "1")
+            .status().unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(hook("TANDEM_OFFLINE").as_deref(), Some("1"));
+    assert!(!std::path::Path::new(&std::env::var_os("TANDEM_DATA").unwrap()).exists());
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(&cc, Settings::default()).unwrap();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.;
+    let mut draw = |app: &mut App, events| {
+        time += 1. / 60.;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 720.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        // There is no GPU in this interaction test.
+        output.textures_delta.clear();
+    };
+    for _ in 0..3 { draw(&mut app, vec![]); }
+    let mut click = |app: &mut App, x, y| {
+        let pos = pos2(x,y);
+        draw(app,vec![Event::PointerMoved(pos)]);
+        for pressed in [true,false] {
+            draw(app,vec![Event::PointerButton {
+                pos, pressed, button:PointerButton::Primary, modifiers:Modifiers::NONE,
+            }]);
+        }
+        for _ in 0..16 { draw(app,vec![]); }
+    };
+    click(&mut app, 90., 78.);
+    assert!(app.new_open);
+    click(&mut app, 660., 320.);
+    assert!(!app.new_open);
+    let first = app.cur.clone().expect("Just talk created a chat");
+    assert!(app.eng.lock().unwrap().sessions[0].cfg.talk);
+    click(&mut app, 245., 28.);
+    assert!(!app.eng.lock().unwrap().set.side_open);
+    assert!(app.chat_w > 960.);
+    click(&mut app, 28., 118.);
+    assert!(app.eng.lock().unwrap().set.side_open);
+    click(&mut app, 90., 78.);
+    click(&mut app, 660., 320.);
+    assert_ne!(app.cur.as_deref(), Some(first.as_str()));
+    click(&mut app, 96., 245.);
+    assert_eq!(app.cur.as_deref(), Some(first.as_str()));
+    click(&mut app, 1016., 28.);
+    assert!(app.eng.lock().unwrap().set.plan_open);
+    assert!(app.chat_w < 500.);
+    click(&mut app, 81., 690.);
+    assert!(app.page == Page::Prefs);
+    click(&mut app, 28., 28.);
+    assert!(app.page == Page::Chat);
+    app.eng.lock().unwrap().shutdown();
 }

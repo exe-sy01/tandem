@@ -2,6 +2,45 @@ use super::theme::{Theme, mix};
 use egui::*;
 pub use egui_phosphor::regular as ic;
 
+/// Two interlocking links. The window, phone icon and UI use the same artwork.
+pub fn brand_pixels(n: u32) -> image::RgbaImage {
+    use resvg::{tiny_skia, usvg};
+    const MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
+        <g fill="none" stroke-width="10" stroke-linecap="round" transform="rotate(-32 40 40)">
+            <path stroke="#9584f6" d="M46 56 H61 A16 16 0 0 0 61 24 H43 A16 16 0 0 0 27 40"/>
+            <path stroke="#c6bbff" d="M34 24 H19 A16 16 0 0 0 19 56 H37 A16 16 0 0 0 53 40"/>
+        </g>
+    </svg>"##;
+    let tree = usvg::Tree::from_data(MARK, &usvg::Options::default()).expect("built-in mark");
+    let mut pix = tiny_skia::Pixmap::new(n, n).unwrap();
+    let scale = n as f32 / 80.;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pix.as_mut());
+    let mut rgba = image::RgbaImage::new(n, n);
+    for (pixel, src) in rgba.pixels_mut().zip(pix.pixels()) {
+        let c = src.demultiply();
+        *pixel = image::Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    rgba
+}
+
+pub fn brand(ui: &Ui, rect: Rect, _accent: Color32) {
+    // Rasterize once per physical size. Sampling the large icon at 29 pt
+    // skips antialiasing on the thin diagonal links.
+    let ppp = ui.ctx().pixels_per_point();
+    let n = (rect.width() * ppp).round().max(1.) as u32;
+    let key = Id::unique(("tandem-mark", n));
+    let mark = ui.data(|d| d.get_temp::<TextureHandle>(key)).unwrap_or_else(|| {
+        let pixels = brand_pixels(n);
+        let image = ColorImage::from_rgba_unmultiplied([n as usize; 2], &pixels);
+        let mark = ui.ctx().load_texture("tandem", image, TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(key, mark.clone()));
+        mark
+    });
+    let origin = pos2((rect.min.x*ppp).round()/ppp, (rect.min.y*ppp).round()/ppp);
+    let rect = Rect::from_min_size(origin, Vec2::splat(n as f32/ppp));
+    ui.painter().image(mark.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+}
+
 pub fn txt(s: impl Into<String>, t: &Theme, d: f32, c: Color32) -> RichText {
     RichText::new(s).font(t.f(d)).color(c)
 }
@@ -17,13 +56,14 @@ pub fn icon_on(ui: &mut Ui, t: &Theme, glyph: &str, tip: &str, on: bool) -> Resp
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
-        let fill = if on { t.hover() } else { t.hover().gamma_multiply(h) };
-        ui.painter().rect_filled(rect, t.r_small(), fill);
+        let down = anim(ui, t, resp.id.with("pressed"), resp.is_pointer_button_down_on());
+        let fill = if on { t.tint(t.accent, 0.17 + h * 0.08) } else { t.hover().gamma_multiply(h) };
+        ui.painter().rect_filled(rect.shrink(1.4 * down), t.r_small(), fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
         let col = if !ui.is_enabled() { t.muted.gamma_multiply(0.5) } else if on { t.accent } else { mix(t.muted, t.text, h) };
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), col);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0 - down), col);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
     resp.on_hover_text(tip)
@@ -44,14 +84,33 @@ pub fn anim(ui: &Ui, t: &Theme, id: Id, on: bool) -> f32 {
     if t.anim { ui.ctx().animate_bool_responsive(id.with("a"), on) } else { on as u8 as f32 }
 }
 
+fn action(ui: &mut Ui, t: &Theme, label: &str, fill: Option<Color32>) -> Response {
+    // Use the native button for focus, wrapping, accessibility and disabled state.
+    let id = ui.next_auto_id();
+    let previous = ui.read_response(id);
+    let hot = previous.as_ref().is_some_and(|r| r.hovered() || r.has_focus());
+    let down = previous.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+    let h = anim(ui, t, id, hot);
+    let k = anim(ui, t, id.with("down"), down);
+    let (font, ink, face, line) = if let Some(color) = fill {
+        let face = mix(mix(color, Color32::WHITE, 0.13*h), t.bg, 0.14*k);
+        (t.b(-0.5), t.on(color), face, Stroke::NONE)
+    } else {
+        let face = mix(t.raised, t.hover(), h);
+        (t.f(-0.5), t.text, mix(face,t.panel,k*0.32), Stroke::new(1., mix(t.line,t.muted,0.44*h)))
+    };
+    let line = if previous.as_ref().is_some_and(|r| r.has_focus()) {Stroke::new(1.3, t.text)} else {line};
+    ui.add(Button::new(RichText::new(label).font(font).color(ink)).fill(face).stroke(line).corner_radius(t.r_small()))
+}
+
 pub fn primary(ui: &mut Ui, t: &Theme, label: &str) -> Response {
-    ui.add(Button::new(RichText::new(label).font(t.b(-0.5)).color(t.on(t.accent))).fill(t.accent).corner_radius(t.r_small()))
+    action(ui, t, label, Some(t.accent))
 }
 pub fn danger(ui: &mut Ui, t: &Theme, label: &str) -> Response {
-    ui.add(Button::new(RichText::new(label).font(t.b(-0.5)).color(t.on(t.bad))).fill(t.bad).corner_radius(t.r_small()))
+    action(ui, t, label, Some(t.bad))
 }
 pub fn plain(ui: &mut Ui, t: &Theme, label: &str) -> Response {
-    ui.add(Button::new(txt(label, t, -0.5, t.text)).fill(t.raised).stroke(Stroke::new(1.0, t.line)).corner_radius(t.r_small()))
+    action(ui, t, label, None)
 }
 
 /// A row of exclusive choices sharing one track.
@@ -76,7 +135,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, t: &Theme, id: &str, cur: &mu
         let r = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[i], 28.0));
         let resp = ui.interact(r, base.with(i), Sense::click());
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, i == sel, o.1));
-        let col = if i == sel { o.2 } else if resp.hovered() { t.text } else { t.muted };
+        let k = anim(ui,t,resp.id,resp.hovered() || resp.has_focus());
+        let col = if i == sel { o.2 } else { mix(t.muted, t.text, k) };
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, t.r_small(), Stroke::new(1., t.accent), StrokeKind::Inside);
+        }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, o.1, font.clone(), col);
         if resp.clicked() && i != sel {
             *cur = o.0;
@@ -120,19 +183,25 @@ pub fn card<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// Two-part settings row: what it is on the left, its control on the right.
 pub fn row<R>(ui: &mut Ui, t: &Theme, title: &str, hint: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let r = ui
-        .horizontal(|ui| {
-            let w = ui.available_width();
+    let lead = |ui: &mut Ui| {
+        ui.label(txt(title, t, 0.0, t.text));
+        if !hint.is_empty() {
+            ui.label(txt(hint, t, -1.5, t.muted));
+        }
+    };
+    let w = ui.available_width();
+    let r = if w < 600. {
+        lead(ui);
+        ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), add).inner).inner
+    } else {
+        ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_width((w * 0.5).min(w - 120.0).max(80.0));
-                ui.label(txt(title, t, 0.0, t.text));
-                if !hint.is_empty() {
-                    ui.label(txt(hint, t, -1.5, t.muted));
-                }
+                ui.set_width(w * 0.48);
+                lead(ui);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), add).inner
-        })
-        .inner;
+        }).inner
+    };
     ui.add_space(6.0);
     r
 }
@@ -142,8 +211,9 @@ pub fn menu_item(ui: &mut Ui, t: &Theme, glyph: &str, label: &str) -> bool {
 }
 pub fn menu_item_c(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, col: Color32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(150.0), 28.0), Sense::click());
-    if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(rect, t.r_small(), t.hover());
+    let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
+    if h > 0. {
+        ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
     }
     ui.painter().text(rect.left_center() + vec2(16.0, 0.0), Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), if col == t.text { t.muted } else { col });
     ui.painter().text(rect.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, label, t.f(-0.5), col);
@@ -162,8 +232,9 @@ pub fn choice(ui: &mut Ui, t: &Theme, on: bool, title: &str, hint: &str, col: Co
     let hg = ui.painter().layout(hint.into(), t.f(-2.5), t.muted, w - 40.0);
     let h = 12.0 + tg.size().y + if hint.is_empty() { 0.0 } else { hg.size().y + 1.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(rect, t.r_small(), t.hover());
+    let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
+    if h > 0. {
+        ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
     }
     if on {
         ui.painter().text(rect.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, ic::CHECK, FontId::proportional(14.0), col);
@@ -176,6 +247,41 @@ pub fn choice(ui: &mut Ui, t: &Theme, on: bool, title: &str, hint: &str, col: Co
     resp.clicked()
 }
 
+/// A large, numbered answer to a question an agent asks: a bordered row that wraps its text.
+pub fn answer_option(ui: &mut Ui, t: &Theme, n: usize, on: bool, multi: bool, title: &str, hint: &str, col: Color32) -> bool {
+    let w = ui.available_width();
+    let text_w = (w - 64.0).max(80.0);
+    let tg = ui.painter().layout(title.into(), t.f(0.5), t.text, text_w);
+    let hg = (!hint.is_empty()).then(|| ui.painter().layout(hint.into(), t.f(-1.5), t.muted, text_w));
+    let h = (22.0 + tg.size().y + hg.as_ref().map_or(0.0, |g| g.size().y + 3.0)).max(48.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let lit = resp.hovered() || resp.has_focus();
+    let h = anim(ui, t, resp.id, lit);
+    let k = anim(ui, t, resp.id.with("picked"), on);
+    let fill = mix(mix(t.raised, t.hover(), h), mix(t.raised, col, 0.14), k);
+    let edge = mix(t.line, col, k.max(h * 0.45));
+    ui.painter().rect(rect, t.r_small(), fill, Stroke::new(if on { 1.5 } else { 1.0 }, edge), StrokeKind::Inside);
+    // The number badge, or a tick once picked.
+    let badge = rect.left_top() + vec2(26.0, 11.0 + tg.size().y.min(24.0) / 2.0 + 0.5);
+    if multi {
+        let b = Rect::from_center_size(badge, vec2(18.0, 18.0));
+        ui.painter().rect(b, 4.0, if on { col } else { Color32::TRANSPARENT }, Stroke::new(1.2, if on { col } else { t.muted }), StrokeKind::Inside);
+        if on {
+            ui.painter().text(badge, Align2::CENTER_CENTER, ic::CHECK, FontId::proportional(12.0), t.bg);
+        }
+    } else {
+        ui.painter().circle(badge, 11.0, if on { col } else { t.hover() }, Stroke::NONE);
+        let mark = if on { ic::CHECK.to_string() } else { (n + 1).to_string() };
+        ui.painter().text(badge, Align2::CENTER_CENTER, mark, FontId::proportional(12.0), if on { t.bg } else { t.muted });
+    }
+    ui.painter().galley(rect.min + vec2(48.0, 11.0), tg.clone(), t.text);
+    if let Some(hg) = hg {
+        ui.painter().galley(rect.min + vec2(48.0, 14.0 + tg.size().y), hg, t.muted);
+    }
+    resp.widget_info(|| WidgetInfo::selected(if multi { Role::CheckBox } else { Role::RadioButton }, true, on, title));
+    resp.clicked()
+}
+
 pub fn section(ui: &mut Ui, t: &Theme, title: &str) {
     ui.add_space(10.0);
     ui.label(RichText::new(title).font(t.b(1.0)).color(t.text));
@@ -185,7 +291,7 @@ pub fn section(ui: &mut Ui, t: &Theme, title: &str) {
 /// Pulsing dot for work in progress; still when animations are off.
 pub fn dot(ui: &Ui, t: &Theme, p: Pos2, col: Color32, live: bool) {
     let mut r = 3.5;
-    if live && t.anim {
+    if live && t.anim && ui.clip_rect().expand(7.).contains(p) {
         let k = (ui.input(|i| i.time) * 4.0).sin() as f32 * 0.5 + 0.5;
         r = 2.8 + k * 1.4;
         ui.painter().circle_filled(p, r + 2.5, col.gamma_multiply(0.18 * k));

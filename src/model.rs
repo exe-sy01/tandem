@@ -217,9 +217,13 @@ pub enum Flow {
     Plan,
     /// A group chat: each answers the user in turn, seeing what the others said.
     Chat,
+    /// Everyone answers at once without seeing the others, then the lead combines the answers.
+    Merge,
+    /// One works alone; the project's checks run on each snapshot until they pass.
+    Fix,
 }
 impl Flow {
-    pub const ALL: [Flow; 5] = [Flow::Chat, Flow::Parallel, Flow::Discuss, Flow::Review, Flow::Plan];
+    pub const ALL: [Flow; 7] = [Flow::Chat, Flow::Parallel, Flow::Merge, Flow::Discuss, Flow::Review, Flow::Fix, Flow::Plan];
     pub fn label(self) -> &'static str {
         match self {
             Flow::Chat => "Chat",
@@ -227,6 +231,8 @@ impl Flow {
             Flow::Discuss => "Discuss",
             Flow::Review => "Build & review",
             Flow::Plan => "Plan together",
+            Flow::Merge => "Answer & combine",
+            Flow::Fix => "Fix until green",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -236,6 +242,8 @@ impl Flow {
             Flow::Discuss => "They talk it through in turns until they agree",
             Flow::Review => "One builds, the others review, then the first fixes",
             Flow::Plan => "Everyone contributes and branches questions before you approve a plan",
+            Flow::Merge => "Everyone answers at the same time without seeing the others, then the lead combines the answers into one",
+            Flow::Fix => "One works alone; the project's checks run on each snapshot and failures go back until they all pass",
         }
     }
 }

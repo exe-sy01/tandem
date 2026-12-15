@@ -364,8 +364,7 @@ fn syn() -> &'static (SyntaxSet, ThemeSet) {
 struct Hl;
 impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
     fn compute(&mut self, (lang, code, key): (&str, &str, u64)) -> LayoutJob {
-        let dark = key & 1 == 1;
-        let size = (key >> 1) as f32 / 8.0;
+        let size = key as f32 / 8.0;
         let (ss, ts) = syn();
         // Near relatives for languages the bundled grammar set does not have.
         let lang = match lang.to_ascii_lowercase().as_str() {
@@ -380,10 +379,10 @@ impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
         };
         let font = FontId::new(size, FontFamily::Monospace);
         let sx = ss.find_syntax_by_token(&lang).unwrap_or_else(|| ss.find_syntax_plain_text());
-        let th = &ts.themes[if dark { "base16-ocean.dark" } else { "InspiredGitHub" }];
+        let th = &ts.themes["base16-ocean.dark"];
         let mut h = HighlightLines::new(sx, th);
         let mut j = LayoutJob::default();
-        let base = if dark { Color32::from_rgb(205, 211, 220) } else { Color32::from_rgb(40, 44, 52) };
+        let base = Color32::from_rgb(205, 211, 220);
         for line in code.split_inclusive('\n') {
             // Very long lines are usually minified data; colouring them is slow and useless.
             match (line.len() < 2000).then(|| h.highlight_line(line, ss)) {
@@ -401,7 +400,7 @@ impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
     }
 }
 pub fn highlight(ui: &Ui, t: &Theme, lang: &str, code: &str) -> LayoutJob {
-    let key = ((t.code_size * 8.0) as u64) << 1 | t.dark as u64;
+    let key = (t.code_size * 8.0) as u64;
     ui.memory_mut(|m| m.caches.cache::<egui::cache::FrameCache<LayoutJob, Hl>>().get((lang, code, key)).clone())
 }
 

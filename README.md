@@ -6,28 +6,15 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 
 In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
 
-In a chat, **API provider** selects the provider and its adjacent model control. Each provider retains its model selection. Use the team picker to target multiple providers. Requests go directly to the selected provider. Direct connections support conversation history, images for supported models, planning questions, artifacts, and Tandem tools. Turn off **Send Tandem tools with requests** for models that only accept text or images. Replies appear after each provider response. Direct API connections can propose patches as artifacts. Local edits and build commands run through coding CLIs.
+In a chat, use the sliders button in the composer to open model controls. **API provider** selects the provider and its adjacent model control. Each provider retains its model selection. Use the team picker to target multiple providers. Requests go directly to the selected provider. Direct connections support conversation history, images for supported models, planning questions, artifacts, and Tandem tools. Turn off **Send Tandem tools with requests** for models that only accept text or images. Replies appear after each provider response. Direct API connections can propose patches as artifacts. Local edits and build commands run through coding CLIs.
 
 **CLI connections** use the installed provider program. The built-in subscription routes are Claude Code, Codex, Grok and Cursor. Additional presets launch GitHub Copilot, Google Antigravity, Kiro, Mistral Vibe and Kimi Code with the CLI’s configured account. Account eligibility and model access are managed by the provider. Sign in with the CLI first. OpenCode and OpenCode 2 are independently selectable connections for its provider catalog. **Custom ACP** accepts an executable and one argument per line for other stdio ACP providers. Additional connections are opt-in.
 
-## First-run style tour
+## Workspace
 
-On the first launch of this version, Tandem opens a two-step tour. Select any of the six styles to preview its layout, then choose an accent and motion preference. **Enter workspace** saves the selection. **Skip tour** keeps your current setup. You can switch styles at any time from the workspace’s layout-name button, or replay the tour from the gallery or **Settings → Appearance → Take the style tour**. The design demo remembers its tour separately.
+Tandem opens straight into a single dark workspace. Use **Ctrl+N** to start a chat, **Ctrl+K** to search across projects, and **Ctrl+B** to collapse or expand the sidebar. The conversation toolbar opens the plan, inspector (**Ctrl+E**), terminal (**Ctrl+J**) and in-chat search (**Ctrl+F**). **Settings** (**Ctrl+,**) includes text size, spacing, reading width and a motion switch.
 
-## Interactive UI preview
-
-Open **Design Preview.cmd** beside Tandem.exe for a six-template gallery using the native app and an isolated sample workspace. Select a card to enter it. The template-name button reopens the gallery. The arrow buttons and **Alt+Left / Alt+Right** cycle templates in the demo. In your regular workspace, the same gallery is available from the template-name button.
-
-| Template | Workspace |
-| --- | --- |
-| Index | Left chat index and time-stamped reply rows |
-| Relay | Timeline with jumps to the latest reply by each participant |
-| Mosaic | Tabbed conversations and collapsible reply cards in columns |
-| Workbench | Project evidence on the left, with shortcuts to artifacts and changes |
-| Console | Top command entry, compact timestamped log and right-side history |
-| Folio | Document typography, margin bylines, large-type control and bottom navigation |
-
-All six use the same monochrome surfaces. Change the accent independently from the gallery, the palette button or **Settings → Appearance**. The gallery's **Motion** switch controls animated transitions. Each template has its own notes. Composer messages in the demo are added to the active template’s feedback, and **Copy feedback** exports the notes for comparison.
+Open **Design Preview.cmd** beside Tandem.exe to try the interface with sample conversations in a separate workspace. Messages you type there stay in the preview.
 
 ## Build
 
@@ -42,6 +29,11 @@ builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). 
 ## Working with agents
 
 - **Build & review** gives reviewers a pinned patch, the file contents at the captured revision, and the builder's recorded command results. Verdicts apply to one snapshot. With Separate Copies, an unapplied conflict stays in Changes so it can be retried.
+- **Answer & combine** sends the message to every selected agent at once. They answer without seeing each other, and then the lead combines the answers into one, saying where they agree and settling where they differ.
+- **Fix until green** gives the task to one agent and runs the project's checks (set in the Project panel) on a snapshot after each turn. Failures and their output go back to the agent until every check passes or the cycles run out (**Cycles at most**).
+- **Run as tasks** appears on a finished shared plan when the lead has split it into tasks with `plan_tasks`. Each task goes to its agent once the tasks it depends on are done. Tasks without dependencies run at the same time. A failed task cancels the tasks that need it, and the chat reports when all of them are finished.
+- **Review lenses** give each reviewer a different primary focus when a Build & review has two or more: correctness and tests, security and data safety, design and maintainability, performance and reliability. Each still approves the snapshot as a whole.
+- **Project memory** lets any agent save short notes about a project folder with `memory_save`, find them with `memory_recall` and delete them with `memory_forget`. Notes are shared by every agent and every chat in that folder. Each turn sees only their titles. The chat shows a notice whenever an agent saves or deletes one.
 - **Queue and recovery** saves unsent prompts and offers Resume or Dismiss for interrupted work. Prompts for independent idle agents can run while an earlier prompt waits. Delegated tasks have their own IDs and status.
 - **MCP tools** include `workspace_status` and `conversation_read` for agent state, worktrees, decisions, and incremental chat history. `delegate_task`, `task_status`, and `wait_task` support nonblocking handoffs. The browser supports tab-scoped element references and `browser_wait` for dynamic pages.
 - **Working folder** should be the source project for Build & Review. Tandem skips undo checkpoints in detected build caches and continues ordinary turns when a checkpoint exceeds its time budget.
