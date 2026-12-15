@@ -1306,7 +1306,9 @@ impl Chat {
                         if primary(ui, t, "Allow once").clicked() {
                             decided = Some(Decision::Allow);
                         }
-                        let can_session = p.agent == Agent::Codex && !p.method.contains("elicitation") || p.raw["permission_suggestions"].as_array().is_some_and(|a| !a.is_empty());
+                        let can_session = p.agent == Agent::Codex && !p.method.contains("elicitation")
+                            || p.agent.api().is_some() && p.method == "project_terminal"
+                            || p.raw["permission_suggestions"].as_array().is_some_and(|a| !a.is_empty());
                         if can_session && plain(ui, t, "Allow for this chat").clicked() {
                             decided = Some(Decision::AllowSession);
                         }
@@ -1589,7 +1591,7 @@ impl Chat {
                     let mut tip = "Models, skills, permissions and connections".to_owned();
                     let mut elevated = false;
                     for &agent in &recipients {
-                        let (permission, risky, _) = permission_display(s, agent);
+                        let (permission, risky, _) = permission_display(s, agent, &e.set);
                         elevated |= risky;
                         tip.push('\n');
                         tip.push_str(agent.name());
@@ -1643,6 +1645,24 @@ impl Chat {
                     }
                     if sliders.clicked() {
                         self.model_controls ^= true;
+                    }
+                    if let [a] = recipients.as_slice()
+                        && a.api().is_some() && !e.sessions[si].cfg.talk
+                    {
+                        let locked = e.sessions[si].api_read_only_turn(*a) || e.set.api_text_only.contains(a);
+                        let write = !locked && e.sessions[si].cfg.of(*a).perm == "write";
+                        let label = if write { "Read & write" } else { "Read only" };
+                        let button = ui.add_enabled_ui(!locked, |ui| {
+                            if ui.available_width() > 410.0 {
+                                ui.selectable_label(write, label)
+                            } else {
+                                icon_on(ui, t, if write { ic::PENCIL_SIMPLE } else { ic::EYE }, label, write)
+                            }
+                        }).inner;
+                        if button.on_disabled_hover_text("File edits require a tool-enabled model outside planning and review.")
+                            .on_hover_text(if write { "Turn off project edits for this chat now" } else { "Allow project edits in this chat from the next request" }).clicked() {
+                            e.set_perm(&id, *a, if write { "read" } else { "write" });
+                        }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1957,7 +1977,11 @@ fn target_menu(ui: &mut Ui, t: &Theme, team: &[Agent], cur: &mut Target, max_wid
 }
 
 /// Keep the collapsed warning and expanded chip in sync, including actual fallback mode.
-fn permission_display(session: &crate::engine::Session, a: Agent) -> (&'static str, bool, bool) {
+fn permission_display(session: &crate::engine::Session, a: Agent, settings: &crate::settings::Settings) -> (&'static str, bool, bool) {
+    if a.api().is_some() && !session.cfg.talk {
+        if settings.api_text_only.contains(&a) { return ("Text only", false, false); }
+        if session.api_read_only_turn(a) { return ("Read only", false, false); }
+    }
     let cfg = session.cfg.of(a);
     let live = &session.run[a.i()].perm_live;
     let fallback = a == Agent::Claude && cfg.perm == "auto" && !live.is_empty() && live != "auto";
@@ -2014,7 +2038,7 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
     let name = if cfg.model.is_empty() { def.clone() } else { model_name(models, &cfg.model) };
     let effort = if cfg.effort.is_empty() { String::new() } else { format!(" · {}", cfg.effort) };
     let ctx = run.ctx;
-    let (perm, risky, fell_back) = permission_display(&e.sessions[si], a);
+    let (perm, risky, fell_back) = permission_display(&e.sessions[si], a, &e.set);
     let label = format!("{name}{effort} · {perm}");
     let mut job = text::LayoutJob::default();
     let f = |c| text::TextFormat::simple(t.f(-2.0), c);

@@ -364,8 +364,14 @@ impl Turn {
                     return Err(format!("Unavailable tool requested: {name}"));
                 }
                 let item_id = format!("api-{}-{}-{id}", self.run, uuid::Uuid::new_v4());
-                self.event(Ev::ToolStart { id: item_id.clone(), name: name.clone(), title: name.clone(), input: args.to_string() });
-                let value = if name == "parallel_analysis" {
+                let terminal = name == "project_terminal";
+                if terminal {
+                    let input = args["command"].as_str().unwrap_or_default().to_owned();
+                    self.event(Ev::ToolStart { id: item_id.clone(), name: "Run".into(), title: crate::util::one_line(&input, 100), input });
+                } else {
+                    self.event(Ev::ToolStart { id: item_id.clone(), name: name.clone(), title: name.clone(), input: args.to_string() });
+                }
+                let mut value = if name == "parallel_analysis" {
                     self.analyze(&client, key, &args, &mut remaining).await
                 } else {
                     let (reply, rx) = mpsc::channel();
@@ -376,11 +382,18 @@ impl Turn {
                             tool: name.clone(), args, reply,
                         },
                     }).map_err(|_| "Tandem closed")?;
-                    tokio::task::spawn_blocking(move || rx.recv_timeout(crate::hub::reply_timeout(&name)))
-                        .await.map_err(|e| e.to_string())?.map_err(|_| "Tandem tool timed out")?
+                    let timeout = crate::hub::reply_timeout(&name);
+                    // Approval may take longer than a normal tool call. The runner enforces
+                    // its own deadline and drops the reply channel when the turn ends.
+                    tokio::task::spawn_blocking(move || if terminal { rx.recv().ok() } else { rx.recv_timeout(timeout).ok() })
+                        .await.map_err(|e| e.to_string())?.ok_or("Tandem tool timed out or was cancelled")?
                 };
+                let mut diffs = vec![];
+                if name == "project_write" && let Some(diff) = value.as_object_mut().and_then(|v| v.remove("_diff")) {
+                    diffs.push(serde_json::from_value(diff).map_err(|e| e.to_string())?);
+                }
                 let result = value.to_string();
-                self.event(Ev::ToolEnd { id: item_id, output: result.clone(), ok: value.get("error").is_none(), diffs: vec![] });
+                self.event(Ev::ToolEnd { id: item_id, output: result.clone(), ok: value.get("error").is_none(), diffs });
                 if anthropic {
                     results.push(json!({"type":"tool_result","tool_use_id":id,"content":result}));
                 } else {

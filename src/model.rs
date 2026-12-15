@@ -395,7 +395,7 @@ pub struct SessionCfg {
     pub codex: AgentCfg,
     pub grok: AgentCfg,
     pub cursor: AgentCfg,
-    #[serde(deserialize_with = "fill")]
+    #[serde(deserialize_with = "connection_configs")]
     pub connections: [AgentCfg; N - 4],
     pub target: Target,
     pub flow: Flow,
@@ -411,6 +411,16 @@ pub struct SessionCfg {
     /// A conversation, as in the agents' own chat apps, rather than work on code.
     pub talk: bool,
 }
+fn connection_configs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[AgentCfg; N - 4], D::Error> {
+    let mut configs: [AgentCfg; N - 4] = fill(d)?;
+    // Older API chats only had the placeholder "ask" (workspace tools).
+    for (agent, cfg) in Agent::ALL[4..].iter().zip(&mut configs) {
+        if agent.api().is_some() && matches!(cfg.perm.as_str(), "" | "ask") {
+            cfg.perm = "write".into();
+        }
+    }
+    Ok(configs)
+}
 impl Default for SessionCfg {
     fn default() -> Self {
         Self {
@@ -418,7 +428,7 @@ impl Default for SessionCfg {
             codex: AgentCfg { perm: "full".into(), ..Default::default() },
             grok: AgentCfg { perm: "auto".into(), ..Default::default() },
             cursor: AgentCfg { perm: "auto".into(), model: "grok-4.7".into(), ..Default::default() },
-            connections: std::array::from_fn(|_| AgentCfg { perm: "ask".into(), ..Default::default() }),
+            connections: std::array::from_fn(|i| AgentCfg { perm: if Agent::ALL[i+4].api().is_some() { "write" } else { "ask" }.into(), ..Default::default() }),
             target: Target::PAIR,
             flow: Flow::Chat,
             rounds: 3,
@@ -501,7 +511,10 @@ pub fn perms(a: Agent) -> &'static [Choice] {
         Agent::Cursor => &CURSOR_PERMS,
         Agent::GeminiCli => &GEMINI_PERMS,
         Agent::Antigravity => &ANTIGRAVITY_PERMS,
-        a if a.api().is_some() => &[("ask", "Workspace tools", "Chat and Tandem workspace tools")],
+        a if a.api().is_some() => &[
+            ("write", "Read & write", "Read, create and edit text files in this project"),
+            ("read", "Read only", "List and read files without editing them"),
+        ],
         _ => &[("ask", "CLI permissions", "Use the provider CLI permission settings"), ("plan", "Plan only", "Require the CLI planning mode")],
     }
 }

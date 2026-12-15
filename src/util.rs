@@ -96,7 +96,11 @@ pub fn wait_with_deadline(child: Child, deadline: Instant) -> std::io::Result<st
     wait_with_deadline_limited(child, deadline, None)
 }
 
-pub fn wait_with_deadline_limited(mut child: Child, deadline: Instant, limit: Option<usize>) -> std::io::Result<std::process::Output> {
+pub fn wait_with_deadline_limited(child: Child, deadline: Instant, limit: Option<usize>) -> std::io::Result<std::process::Output> {
+    wait_cancellable(child, deadline, limit, || false)
+}
+
+pub fn wait_cancellable(mut child: Child, deadline: Instant, limit: Option<usize>, cancelled: impl Fn() -> bool) -> std::io::Result<std::process::Output> {
     use std::io::{Error, ErrorKind, Read};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 
@@ -121,6 +125,10 @@ pub fn wait_with_deadline_limited(mut child: Child, deadline: Instant, limit: Op
     let stdout = drain_pipe(child.stdout.take().expect("stdout must be piped"), limit);
     let stderr = drain_pipe(child.stderr.take().expect("stderr must be piped"), limit);
     let status = loop {
+        if cancelled() {
+            kill_tree(&mut child);
+            return Err(Error::new(ErrorKind::Interrupted, "Command cancelled"));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
@@ -135,10 +143,16 @@ pub fn wait_with_deadline_limited(mut child: Child, deadline: Instant, limit: Op
         }
     };
     let read = |rx: Receiver<std::io::Result<Vec<u8>>>| {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|error| match error {
-            RecvTimeoutError::Timeout => Error::new(ErrorKind::TimedOut, "The program did not close its output"),
-            RecvTimeoutError::Disconnected => Error::new(ErrorKind::BrokenPipe, "Could not read program output"),
-        })?
+        loop {
+            if cancelled() { return Err(Error::new(ErrorKind::Interrupted, "Command cancelled")); }
+            let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100));
+            match rx.recv_timeout(wait) {
+                Ok(data) => return data,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(RecvTimeoutError::Timeout) => return Err(Error::new(ErrorKind::TimedOut, "The program did not close its output")),
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::new(ErrorKind::BrokenPipe, "Could not read program output")),
+            }
+        }
     };
     Ok(std::process::Output { status, stdout: read(stdout)?, stderr: read(stderr)? })
 }

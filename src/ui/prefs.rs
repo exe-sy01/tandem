@@ -480,6 +480,23 @@ impl Prefs {
                     if !tools { e.set.api_text_only.push(selected); }
                 }
             });
+            let cfg = e.set.defaults.of_mut(selected);
+            let mut write = cfg.perm == "write";
+            row(ui, t, "Project write access", "Default for new chats. Allows creating and editing project text files in Code mode.", |ui| {
+                if ui.add_enabled_ui(tools, |ui| toggle(ui, t, &mut write, "Project write access")).inner.changed() {
+                    cfg.perm = if write { "write" } else { "read" }.into();
+                }
+            });
+            let mut terminal = !e.set.api_terminal_off.contains(&selected);
+            row(ui, t, "Terminal access", "For writable Code chats. Approve commands once or for the chat. Commands run as you and output goes to this provider.", |ui| {
+                if toggle(ui, t, &mut terminal, "Terminal access").changed() {
+                    e.set.api_terminal_off.retain(|a| *a != selected);
+                    if !terminal { e.set.api_terminal_off.push(selected); }
+                }
+            });
+            if !tools || !on || !terminal {
+                e.revoke_api_terminal(selected);
+            }
             ui.separator();
             let demo = util::design_preview();
             ui.horizontal_wrapped(|ui| {

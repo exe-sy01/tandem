@@ -2,6 +2,7 @@
 
 mod acp;
 mod api;
+mod api_files;
 mod browser;
 mod catalog;
 mod claude;
