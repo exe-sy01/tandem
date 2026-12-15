@@ -2,6 +2,21 @@
 
 Tandem is a native Windows workspace for conversations, collaborative planning, artifacts and code review.
 
+![Claude and ChatGPT replying in the same Tandem conversation, with recent chats in the sidebar](docs/screenshots/workspace.png)
+
+<details>
+<summary>View the project inspector and usage dashboard</summary>
+
+**Project inspector** — Review the project brief and open artifacts alongside the conversation.
+
+![The Project tab showing a shared brief and an acceptance checklist beside the chat](docs/screenshots/inspector.png)
+
+**Usage and limits** — Compare daily token usage and check session and weekly limits for each provider.
+
+![Sample usage dashboard with a 14-day token chart and account limits for Claude and ChatGPT](docs/screenshots/usage.png)
+
+</details>
+
 ## Model connections
 
 In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
