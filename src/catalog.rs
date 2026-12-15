@@ -29,6 +29,7 @@ pub const MCP: &[McpPick] = &[
     McpPick { name: "firecrawl", title: "Firecrawl", about: "Scrape and crawl websites into structured text. Needs a Firecrawl key.", link: "https://github.com/firecrawl/firecrawl-mcp-server", run: &["npx", "-y", "firecrawl-mcp"], env: &["FIRECRAWL_API_KEY"], setup: &[] },
     McpPick { name: "exa", title: "Exa Search", about: "Web search tuned for agents. Needs an Exa key.", link: "https://github.com/exa-labs/exa-mcp-server", run: &["npx", "-y", "exa-mcp-server"], env: &["EXA_API_KEY"], setup: &[] },
     McpPick { name: "notion", title: "Notion", about: "Search, read and write pages in your Notion workspace. Needs a Notion integration token.", link: "https://github.com/makenotion/notion-mcp-server", run: &["npx", "-y", "@notionhq/notion-mcp-server"], env: &["NOTION_TOKEN"], setup: &[] },
+    #[cfg(not(windows))]
     McpPick { name: "voicemode", title: "VoiceMode", about: "Talk with the agents out loud: speech to text and text to speech, run on this PC with Whisper and Kokoro. Run Set up once first to install the local voice services.", link: "https://github.com/mbailey/voicemode", run: &["uvx", "--refresh", "--from", "voice-mode", "voicemode-mcp-launcher"], env: &[], setup: &["uvx", "voice-mode-install"] },
 ];
 

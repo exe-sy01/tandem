@@ -3,6 +3,7 @@ pub mod dock;
 mod design;
 mod guild;
 mod navigation;
+mod office;
 pub mod md;
 pub mod prefs;
 mod project;
@@ -188,6 +189,25 @@ impl App {
             let mut e = app.eng.lock().unwrap();
             if let Some(i) = e.idx(c) {
                 e.sessions[i].attach.push(p);
+            }
+        }
+        #[cfg(feature = "harness")]
+        if util::design_preview() && let Some(view) = hook("TANDEM_OFFICE") && let Some(c) = &app.cur {
+            let mut e = app.eng.lock().unwrap();
+            if let Some(i) = e.idx(c) {
+                let s = &mut e.sessions[i];
+                s.run[0].state = engine::State::Working;
+                s.run[0].started = Some(std::time::Instant::now());
+                s.todos[0].push(("Checking the provider picker".into(), "in_progress".into()));
+                s.run[1].state = engine::State::Working;
+                s.run[1].asking = Some(Agent::Claude);
+                s.handoff(Agent::Codex, Agent::Claude);
+                if matches!(view.as_str(), "shared" | "many") {
+                    s.work.active.push(crate::work::Prompt::new(engine::Outgoing {
+                        target: Target::of(if view=="many" { &Agent::ALL } else { &Agent::ALL[..4] }),
+                        text: "Office preview".into(), files: vec![],
+                    }));
+                }
             }
         }
         Ok(app)
@@ -553,6 +573,41 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
         self.workspace_view(root, e);
+        #[cfg(windows)]
+        {
+            let active = self.cur.as_deref().filter(|id| self.page == Page::Chat && e.idx(id).is_some());
+            let result = e.voice.poll(active);
+            if result.is_some() {
+                ctx.request_repaint();
+            }
+            match result {
+                Some(Ok(text)) if text.is_empty() => e.toast("Whisper is ready. Click the microphone to dictate.", false),
+                Some(Ok(text)) => {
+                    if let Some(i) = active.and_then(|id| e.idx(id)) {
+                        let edit = Id::unique(("composer-text", &e.sessions[i].id));
+                        let draft = &mut e.sessions[i].draft;
+                        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+                            draft.push(' ');
+                        }
+                        draft.push_str(&text);
+                        if let Some(mut state) = TextEdit::load_state(&ctx, edit) {
+                            let end = text::CCursor::new(draft.chars().count());
+                            state.cursor.set_char_range(Some(text::CCursorRange::one(end)));
+                            TextEdit::store_state(&ctx, edit, state);
+                        }
+                        self.chat.focus = true;
+                    }
+                }
+                Some(Err(err)) => e.toast(format!("Dictation · {err:#}"), true),
+                None => (),
+            }
+            if !matches!(e.voice.phase, crate::voice::Phase::Idle) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        if self.page != Page::Chat || self.cur.is_none() || !self.chat.office.open {
+            self.chat.office.hide();
+        }
         if let Some((title, exe, args)) = self.prefs.run.take() {
             e.set.term_open = true;
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -623,6 +678,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.chat.office.shutdown();
         self.eng.lock().unwrap().shutdown();
     }
 }
@@ -685,6 +741,18 @@ fn workspace_interactions() {
     assert!(!app.new_open);
     let first = app.cur.clone().expect("Just talk created a chat");
     assert!(app.eng.lock().unwrap().sessions[0].cfg.talk);
+    #[cfg(windows)]
+    {
+        let mut e = app.eng.lock().unwrap();
+        e.sessions[0].draft = "Please".into();
+        e.voice.mock_transcript(first.clone(), "review this.");
+        drop(e);
+        click(&mut app, 400., 40.);
+        let mut e = app.eng.lock().unwrap();
+        assert_eq!(e.sessions[0].draft, "Please review this.");
+        assert!(!e.sessions[0].any_busy());
+        e.sessions[0].draft.clear();
+    }
     click(&mut app, 245., 28.);
     assert!(!app.eng.lock().unwrap().set.side_open);
     assert!(app.chat_w > 960.);
@@ -695,6 +763,36 @@ fn workspace_interactions() {
     assert_ne!(app.cur.as_deref(), Some(first.as_str()));
     click(&mut app, 96., 245.);
     assert_eq!(app.cur.as_deref(), Some(first.as_str()));
+    // An offer opens the office without changing the run, and the toolbar can reopen it.
+    {
+        let mut e = app.eng.lock().unwrap();
+        let i = e.idx(&first).unwrap();
+        let s = &mut e.sessions[i];
+        s.run[Agent::Claude.i()].state = engine::State::Working;
+        s.run[Agent::GeminiCli.i()].state = engine::State::Starting;
+        s.run[Agent::Claude.i()].asking = Some(Agent::OpenRouter);
+        let visible = app.chat.office.roster(s);
+        assert!(visible.contains(&Agent::GeminiCli) && visible.contains(&Agent::OpenRouter));
+        let old = s.cfg.target;
+        s.cfg.target = Target::of(&Agent::ALL);
+        assert_eq!(app.chat.office.roster(s), Agent::ALL);
+        s.cfg.target = old;
+    }
+    click(&mut app, 400., 40.);
+    click(&mut app, 775., 180.);
+    assert!(app.chat.office.open, "Watch live opens the office");
+    click(&mut app, 978., 80.);
+    assert!(!app.chat.office.open);
+    click(&mut app, 888., 28.);
+    assert!(app.chat.office.open);
+    click(&mut app, 888., 28.);
+    assert!(!app.chat.office.open);
+    {
+        let mut e = app.eng.lock().unwrap();
+        let i = e.idx(&first).unwrap();
+        assert!(e.sessions[i].busy(Agent::Claude));
+        e.sessions[i].run = Default::default();
+    }
     click(&mut app, 1016., 28.);
     assert!(app.eng.lock().unwrap().set.plan_open);
     assert!(app.chat_w < 500.);

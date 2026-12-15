@@ -27,6 +27,10 @@ impl Chat {
                         self.find.open ^= true;
                         self.find.focus = self.find.open;
                     }
+                    if icon_on(ui, t, ic::EYE, "Watch agents work in the team office", self.office.open).clicked() {
+                        self.find.open = false;
+                        self.office.toggle(&e.sessions[si].id);
+                    }
                     ui.add_space(8.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;

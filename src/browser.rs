@@ -13,6 +13,7 @@ use tungstenite::{Message, WebSocket};
 
 pub enum Cmd {
     Open(String),
+    Office(Value),
     Back,
     Forward,
     Reload,
@@ -44,26 +45,84 @@ pub struct View {
 pub struct Browser {
     pub view: Arc<Mutex<View>>,
     tx: Sender<Cmd>,
+    worker: std::thread::JoinHandle<()>,
 }
+
+// A pending Windows receive can surface as ERROR_IO_PENDING instead of a
+// socket timeout. Keep the same decoder (and its partial frame). Never
+// resubmit a command or acknowledgement when its write outcome is unknown.
+fn read_frame<S: std::io::Read + std::io::Write>(ws: &mut WebSocket<S>) -> tungstenite::Result<Message> {
+    for delay in [1, 2, 4, 8, 16] {
+        match ws.read() {
+            Err(tungstenite::Error::Io(e)) if cfg!(windows) && e.raw_os_error() == Some(997) => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    ws.read()
+}
+
 impl Browser {
     pub fn start(chrome: PathBuf, home: String, wake: impl Fn() + Send + 'static) -> Self {
+        Self::spawn(chrome, home, false, wake)
+    }
+    pub fn office(chrome: PathBuf) -> Self {
+        // The canvas polls at its frame cap. A renderer waiting for the UI
+        // event loop during application shutdown could not release its profile.
+        Self::spawn(chrome, "about:blank".into(), true, || {})
+    }
+    fn spawn(chrome: PathBuf, home: String, office: bool, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = channel();
         let view: Arc<Mutex<View>> = Default::default();
         let v2 = view.clone();
-        std::thread::spawn(move || {
-            let profile = crate::util::data_dir().join("browser");
-            let r = Worker::launch(chrome, v2.clone(), profile).and_then(|mut w| w.run(rx, home, &wake));
+        let worker = std::thread::spawn(move || {
+            let r = (|| {
+                let (profile, _lease) = if office {
+                    let (path, lease) = office_profile().map_err(|e| e.to_string())?;
+                    (path, Some(lease))
+                } else {
+                    (crate::util::data_dir().join("browser"), None)
+                };
+                let mut worker = Worker::launch(chrome, v2.clone(), profile, office)?;
+                worker.run(rx, home, &wake)
+            })();
             let mut v = v2.lock().unwrap();
             v.running = false;
             v.error = r.err().unwrap_or_else(|| "The browser closed.".into());
             drop(v);
             wake();
         });
-        Self { view, tx }
+        Self { view, tx, worker }
+    }
+    // Give the isolated renderer time to exit before Windows closes the job. Ordinary
+    // view switches just drop the sender and never block the UI thread.
+    pub fn close_on_exit(self) {
+        drop(self.tx);
+        let until = Instant::now() + Duration::from_millis(650);
+        while !self.worker.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     pub fn send(&self, c: Cmd) -> bool {
         self.tx.send(c).is_ok()
     }
+}
+
+// Use a stable, isolated cache even if Windows exits while Chromium still
+// holds files. Concurrent views must never connect to each other's sessions.
+fn office_profile() -> std::io::Result<(PathBuf, std::fs::File)> {
+    let root = crate::util::data_dir().join("office-cache");
+    std::fs::create_dir_all(&root)?;
+    for slot in 0..8 {
+        let file = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(format!("{slot}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => return Ok((root.join(slot.to_string()), file)),
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("All office views are in use"))
 }
 
 struct Worker {
@@ -81,6 +140,7 @@ struct Worker {
     events: Vec<Value>,
     size: (u32, u32, f32),
     visible: bool,
+    office: bool,
 }
 
 struct BrowserError {
@@ -115,21 +175,32 @@ struct WaitRequest {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.ws.send(Message::text(json!({"id":999999,"method":"Browser.close"}).to_string()));
-        std::thread::sleep(Duration::from_millis(150));
+        // Allow the office to flush its profile and exit before escalating.
+        if self.office {
+            for _ in 0..40 {
+                if let Ok(Some(_)) = self.child.try_wait() { return; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(150));
+        }
         crate::util::kill_tree(&mut self.child);
     }
 }
 
 impl Worker {
-    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf) -> Result<Self, String> {
+    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf, office: bool) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&profile);
         let port_file = profile.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
         let mut c = Command::new(&chrome);
         c.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "--mute-audio=false"]);
+        if office {
+            c.args(["--incognito", "--disable-background-networking", "--disable-extensions", "--disable-component-update", "--disable-sync"]);
+        }
         c.arg(format!("--user-data-dir={}", profile.display())).arg("about:blank");
         crate::util::quiet(&mut c).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let child = c.spawn().map_err(|e| format!("Could not start Chrome: {e}"))?;
+        let mut child = c.spawn().map_err(|e| format!("Could not start Chrome: {e}"))?;
         crate::util::adopt(&child);
         let t = Instant::now();
         let (port, path) = loop {
@@ -140,21 +211,26 @@ impl Worker {
                 break (p, path.trim().to_string());
             }
             if t.elapsed() > Duration::from_secs(15) {
-                let mut child = child;
                 crate::util::kill_tree(&mut child);
                 return Err("Chrome did not start. Close any other copy using the Tandem profile and try again.".into());
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let sock = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-        let cfg = tungstenite::protocol::WebSocketConfig::default().max_message_size(None).max_frame_size(None);
-        let (ws, _) = tungstenite::client::client_with_config(format!("ws://127.0.0.1:{port}{path}"), sock, Some(cfg)).map_err(|e| e.to_string())?;
+        let connect = || {
+            let sock = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+            let cfg = tungstenite::protocol::WebSocketConfig::default().max_message_size(None).max_frame_size(None);
+            tungstenite::client::client_with_config(format!("ws://127.0.0.1:{port}{path}"), sock, Some(cfg)).map_err(|e| e.to_string())
+        };
+        let (ws, _) = connect().inspect_err(|_| {
+            // No Worker exists yet to close the process on a failed handshake.
+            crate::util::kill_tree(&mut child);
+        })?;
         let _ = ws.get_ref().set_nodelay(true);
         let _ = ws.get_ref().set_write_timeout(Some(Duration::from_secs(3)));
         let mut w = Self {
             child, ws, view, id: 0, session: String::new(), target: String::new(), sessions: HashMap::new(),
             worlds: HashMap::new(), latest: HashMap::new(), waits: vec![],
-            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true,
+            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, office,
         };
         let _ = w.call("Target.setDiscoverTargets", json!({"discover":true}), false);
         Ok(w)
@@ -201,7 +277,7 @@ impl Worker {
 
     fn read(&mut self, ms: u64) -> Result<Option<Value>, String> {
         self.ws.get_ref().set_read_timeout(Some(Duration::from_millis(ms))).ok();
-        match self.ws.read() {
+        match read_frame(&mut self.ws) {
             Ok(Message::Text(t)) => Ok(serde_json::from_str(t.as_str()).ok()),
             Ok(Message::Close(_)) => Err("The browser closed.".into()),
             Ok(_) => Ok(None),
@@ -287,7 +363,13 @@ impl Worker {
         };
         self.attach(&first)?;
         self.view.lock().unwrap().running = true;
-        let mut started = false;
+        if self.office {
+            self.call("Network.enable", json!({}), true)?;
+            self.call("Network.setBlockedURLs", json!({"urls":["*"]}), true)?;
+            let source = concat!("/* ", include_str!("../assets/habblaud/LICENSE"), " */\n", include_str!("../assets/habblaud/office.min.js"));
+            self.office_eval(source)?;
+        }
+        let mut started = self.office;
         loop {
             let mut busy = false;
             for _ in 0..16 {
@@ -296,6 +378,9 @@ impl Worker {
                         busy = true;
                         started |= matches!(c, Cmd::Open(_) | Cmd::Tool(..) | Cmd::NewTab(_));
                         if let Err(e) = self.cmd(c) {
+                            if self.office {
+                                return Err(e);
+                            }
                             // A page that cannot be reached is not a dead browser.
                             self.view.lock().unwrap().error = e;
                             wake();
@@ -368,6 +453,10 @@ impl Worker {
             }
             "Runtime.exceptionThrown" if here => {
                 let d = &p["exceptionDetails"];
+                if self.office {
+                    self.view.lock().unwrap().error = crate::util::clip(d["exception"]["description"].as_str().unwrap_or("Office rendering failed"), 180);
+                    wake();
+                }
                 self.console.push(format!("[error] {}", d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("")));
             }
             "Target.targetCreated" | "Target.targetInfoChanged" => {
@@ -375,6 +464,9 @@ impl Worker {
                 if t["type"] == "page" {
                     let (id, title) = (t["targetId"].as_str().unwrap_or("").to_string(), t["title"].as_str().unwrap_or("").to_string());
                     let opener = t["openerId"].as_str().is_some_and(|o| o == self.target);
+                    if self.office && id == self.target {
+                        self.view.lock().unwrap().title = title.clone();
+                    }
                     let is_new = {
                         let mut view = self.view.lock().unwrap();
                         match view.tabs.iter_mut().find(|x| x.0 == id) {
@@ -422,8 +514,21 @@ impl Worker {
         Ok(())
     }
 
+    fn office_eval(&mut self, source: &str) -> Result<(), String> {
+        let result = self.call("Runtime.evaluate", json!({"expression":source}), true)?;
+        if let Some(e) = result.get("exceptionDetails") {
+            return Err(crate::util::clip(e["exception"]["description"].as_str().unwrap_or("Office failed to load"), 180));
+        }
+        Ok(())
+    }
+
     fn cmd(&mut self, c: Cmd) -> Result<(), String> {
         match c {
+            Cmd::Office(data) => {
+                if self.office {
+                    self.office_eval(&format!("window.tandemOffice({data})"))?;
+                }
+            }
             Cmd::Open(u) => {
                 self.view.lock().unwrap().error.clear();
                 self.navigate(&u)?;
@@ -854,6 +959,31 @@ pub fn normalize(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn pending_receive_preserves_partial_office_frame() {
+        use std::io::{self, Read, Write};
+        struct Stream(u8);
+        impl Read for Stream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => (&b"\x81\x05he"[..]).read(buf),
+                    2 | 3 => Err(io::Error::from_raw_os_error(997)),
+                    4 => (&b"llo"[..]).read(buf),
+                    _ => Err(io::ErrorKind::ConnectionReset.into()),
+                }
+            }
+        }
+        impl Write for Stream {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> { panic!("unexpected write") }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let mut ws = WebSocket::from_raw_socket(Stream(0), tungstenite::protocol::Role::Client, None);
+        assert_eq!(read_frame(&mut ws).unwrap(), Message::text("hello"));
+        assert!(matches!(read_frame(&mut ws), Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset));
+    }
+
     #[test]
     fn addresses() {
         assert_eq!(normalize("example.com/a"), "https://example.com/a");
@@ -891,7 +1021,7 @@ mod tests {
         let (tx, rx) = channel();
         let profile = dir.join("profile");
         let browser = std::thread::spawn(move || {
-            let mut worker = Worker::launch(chrome, Default::default(), profile).unwrap();
+            let mut worker = Worker::launch(chrome, Default::default(), profile, false).unwrap();
             worker.run(rx, "about:blank".into(), &|| {}).unwrap();
         });
         let request = |name: &str, args: Value, caller: &str| {

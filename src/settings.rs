@@ -58,6 +58,7 @@ pub struct Settings {
     pub chat_width: f32,
     pub compact: bool,
     pub animations: bool,
+    pub offer_office: bool,
 
     pub defaults: SessionCfg,
     pub persona_claude: Personality,
@@ -137,6 +138,7 @@ impl Default for Settings {
             chat_width: 820.0,
             compact: false,
             animations: true,
+            offer_office: true,
             defaults: SessionCfg::default(),
             persona_claude: Personality::default(),
             persona_codex: Personality::default(),

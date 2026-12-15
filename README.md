@@ -5,7 +5,11 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 ![Claude and ChatGPT replying in the same Tandem conversation, with recent chats in the sidebar](docs/screenshots/workspace.png)
 
 <details>
-<summary>View the project inspector and usage dashboard</summary>
+<summary>View the team office, project inspector and usage dashboard</summary>
+
+**Team office** — In this sample chat, Claude is checking the provider picker while ChatGPT waits for Claude.
+
+![Tandem agents in a shared Habblaud office with the chat composer below](docs/screenshots/team-office.png)
 
 **Project inspector** — Review the project brief and open artifacts alongside the conversation.
 
@@ -31,7 +35,27 @@ Tandem opens straight into a single dark workspace. Use **Ctrl+N** to start a ch
 
 Open **Design Preview.cmd** beside Tandem.exe to try the interface with sample conversations in a separate workspace. Messages you type there stay in the preview.
 
+### Dictate on Windows
+
+Click the **microphone** in any chat to start dictating. Click it again to add the transcript to your draft. Review the text and send it to your selected agents as usual. **×** discards the recording, as does leaving the chat. Recording stops automatically after two minutes.
+
+If Whisper is missing, the first click downloads the [multilingual Base model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin) (148 MB). Click again when it’s ready to start recording. You can also install or repair the model in **Settings → Add-ons → VoiceMode**. If recording fails, check the default input device and allow desktop apps to access the microphone in Windows privacy settings.
+
+Inspired by [VoiceMode](https://github.com/mbailey/voicemode), Tandem runs [whisper.cpp](https://github.com/ggml-org/whisper.cpp) directly. Audio stays in memory on your PC. Dictation works offline after setup and requires no MCP server or API key.
+
+### Watch agents work
+
+Choose **Watch live** when a chat starts working, or click the **eye** in the chat toolbar. The agents in that conversation share a [Habblaud](https://github.com/marmottajr/habblaud) office. When an agent sends a message or hands off a task, its character can walk over to a teammate. Idle characters explore the building and socialise. These activities are visual only and use no model calls.
+
+Click a name to follow an agent and inspect its activity. **Team** keeps the group in view and **Overview** shows the building. The composer, approvals and stop button stay available. **Back to chat** closes the watcher without interrupting work. You can disable the invitation in **Settings → Appearance → Team office**.
+
+The animation uses Chrome, Edge or Brave in a private window with a dedicated cache separate from the browser panel. Tandem supplies local activity summaries and teammate events. No Habblaud server, provider hooks or Node installation is needed to watch. With animations disabled, the office shows a text summary.
+
+The [bundled client](assets/habblaud/) uses Habblaud’s renderer, pathfinding and social simulation under the [MIT licence](assets/habblaud/LICENSE). To rebuild it after changing the adapter, run `node assets/habblaud/rebuild.mjs` from the repository root with Node 22.12+, npm and Git installed.
+
 ## Build
+
+For Windows builds, install the Rust MSVC toolchain, Visual Studio C++ build tools, CMake and LLVM with libclang for the Whisper bindings.
 
     .\build.ps1            # release build
     .\build.ps1 test       # tests

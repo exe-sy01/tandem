@@ -23,6 +23,8 @@ mod term;
 mod work;
 mod ui;
 mod util;
+#[cfg(windows)]
+mod voice;
 mod workspace;
 
 fn main() -> eframe::Result {

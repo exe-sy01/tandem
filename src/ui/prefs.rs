@@ -655,6 +655,27 @@ impl Prefs {
         let skill_agents: Vec<Agent> = team.iter().copied().filter(|a| a.i() < 4).collect();
         let mcp_agents: Vec<Agent> = team.iter().copied().filter(|a| !a.connection()).collect();
 
+        #[cfg(windows)]
+        {
+            section(ui, t, "VoiceMode · Local dictation");
+            card(ui, t, |ui| {
+                ui.label(txt("Click the microphone in any chat to dictate into your draft. Whisper runs on this PC. Audio stays in memory and you decide when to send.", t, -1.5, t.muted));
+                ui.horizontal_wrapped(|ui| {
+                    let ready = e.voice.ready();
+                    if let crate::voice::Phase::Downloading(percent) = e.voice.phase {
+                        ui.label(txt(format!("Downloading Whisper · {percent}%"), t, -1.0, t.accent));
+                    } else {
+                        if ready {
+                            ui.label(txt(format!("{}  Whisper installed", ic::CHECK), t, -1.0, t.good));
+                        }
+                        if plain(ui, t, if ready { "Reinstall (148 MB)" } else { "Set up (148 MB)" }).clicked() {
+                            e.voice.start(None);
+                        }
+                    }
+                    ui.hyperlink_to("VoiceMode inspiration", "https://github.com/mbailey/voicemode");
+                });
+            });
+        }
         section(ui, t, "Tools (MCP servers)");
         for m in MCP {
             let have: Vec<Agent> = mcp_agents.iter().copied().filter(|a| e.mcp[a.i()].iter().any(|r| r.name.eq_ignore_ascii_case(m.name))).collect();
@@ -1322,6 +1343,10 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     });
     row(ui, t, "Chat width", "Limit the line length on wider screens.", |ui| ui.add(Slider::new(&mut s.chat_width, 560.0..=1400.0).step_by(20.0).suffix(" pt")));
     row(ui, t, "Compact spacing", "Fit more messages on screen.", |ui| toggle(ui, t, &mut s.compact, "Compact spacing"));
+    section(ui, t, "Team office");
+    row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The eye button always opens the office.", |ui| {
+        toggle(ui, t, &mut s.offer_office, "Offer to watch agents work")
+    });
     section(ui, t, "Motion");
     row(ui, t, "Animations", "Smooth transitions between views and controls.", |ui| toggle(ui, t, &mut s.animations, "Animations"));
 }

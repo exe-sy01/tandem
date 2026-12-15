@@ -65,7 +65,7 @@ pub struct Run {
     retried: bool,
     stopping: bool,
     stop_at: Option<Instant>,
-    turn_no: u64,
+    pub(crate) turn_no: u64,
     user_request: Option<String>,
     peer_task: Option<String>,
     /// Running subagents: id, and the turn if it has its own.
@@ -231,6 +231,8 @@ pub struct Session {
     pub preview: String,
     pub items: Vec<Item>,
     pub grouping_revision: u64,
+    /// Short-lived, content-free events for the office. Never persisted.
+    pub handoffs: std::collections::VecDeque<(Instant, Agent, Agent)>,
     pub loaded: bool,
     pub run: [Run; N],
     pub flow: Option<FlowRun>,
@@ -271,6 +273,11 @@ pub struct MergeRun {
 }
 
 impl Session {
+    pub(crate) fn handoff(&mut self, from: Agent, to: Agent) {
+        if from == to { return }
+        if self.handoffs.len() >= 48 { self.handoffs.pop_front(); }
+        self.handoffs.push_back((Instant::now(), from, to));
+    }
     pub fn busy(&self, a: Agent) -> bool {
         self.run[a.i()].state != State::Idle
     }
@@ -301,7 +308,7 @@ impl Session {
             ids: r.ids, seen: r.seen, cfg: r.cfg, preview: r.preview,
             items: vec![], loaded: false, run: Default::default(), flow: None, work, work_dirty, flow_request: None, task_waiters: vec![], pumping: false, approvals: vec![],
             todos: Default::default(), notes: Default::default(), asks: vec![], asks_left: 0, delivered: Default::default(),
-            grouping_revision: 0, live_ids: HashMap::new(), dirty: BTreeSet::new(), row_dirty: false, unread: false, draft: String::new(), attach: vec![], checkpoints: vec![], copy_changes: Default::default(), merge: None,
+            grouping_revision: 0, handoffs: Default::default(), live_ids: HashMap::new(), dirty: BTreeSet::new(), row_dirty: false, unread: false, draft: String::new(), attach: vec![], checkpoints: vec![], copy_changes: Default::default(), merge: None,
         }
     }
     pub fn work_status(&self) -> Value {
@@ -524,6 +531,8 @@ pub fn clean_tags(t: &str) -> String {
 }
 
 pub struct Engine {
+    #[cfg(windows)]
+    pub voice: crate::voice::Voice,
     pub set: Settings,
     pub store: Store,
     pub tx: Sender<Msg>,
@@ -574,6 +583,8 @@ impl Engine {
             }
         }
         Ok(Self {
+            #[cfg(windows)]
+            voice: Default::default(),
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
             attention: false, hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
@@ -2674,6 +2685,7 @@ impl Engine {
                 None => json!({ "text": if text.is_empty() { "(no reply text)".to_string() } else { clean_tags(&text) } }),
             });
             s.run[o.i()].asking = None;
+            if error.is_none() && !stopped { s.handoff(a, o); }
             // The asker already has this reply as its tool result.
             if let Some(it) = s.items.iter().rev().find(|x| x.author == a.author() && matches!(x.body, Body::Text { .. })) {
                 s.delivered[o.i()].insert(it.id.clone());
@@ -3094,6 +3106,7 @@ impl Engine {
             task.from.name(), task.id, task.title, task.message,
             if task.resumed { "This task was interrupted. Inspect existing work and prior actions before continuing." } else { "Include what you checked and any open issues." }
         ) };
+        self.sessions[i].handoff(task.from, task.to);
         self.sessions[i].run[task.to.i()].peer_task = Some(task.id);
         self.start_turn(i, task.to, prompt, vec![], None);
         true
@@ -3107,6 +3120,8 @@ impl Engine {
             task.result = util::clip(&result, 12_000);
         }
         let board = task.board.clone();
+        let recipient = task.from;
+        if state == TaskState::Completed { self.sessions[i].handoff(agent, recipient); }
         self.persist_work(i);
         if let Some(board) = board { self.board_report(i, &board); }
         self.check_task_waiters(i);
@@ -3231,6 +3246,7 @@ impl Engine {
     fn push_peer(&mut self, i: usize, from: Agent, to: Agent, text: &str) {
         let mut it = Item::new(from.author(), Body::Text { text: text.into(), to: Some(to.target()), files: vec![], peer: true });
         it.rev = 1;
+        self.sessions[i].handoff(from, to);
         self.sessions[i].push(it);
     }
 
@@ -3343,6 +3359,7 @@ impl Engine {
         }
         let id = s.items[n].id.clone();
         for o in &to {
+            s.handoff(a, *o);
             s.delivered[o.i()].insert(id.clone());
         }
         s.touch(n);
@@ -3873,6 +3890,8 @@ pub(in crate::engine) mod tests {
         }
         set.off = vec![Agent::Grok, Agent::Cursor];
         let mut e = Engine {
+            #[cfg(windows)]
+            voice: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
             attention: false, hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
@@ -4364,6 +4383,7 @@ pub(in crate::engine) mod tests {
         e.sessions[0].run[1].reply_to = Some((Agent::Claude, tx));
         tell(&mut e, Agent::Codex, "42");
         assert_eq!(rx.try_recv().unwrap()["text"], "42");
+        assert_eq!(e.sessions[0].handoffs.front().map(|&(_,a,b)| (a,b)), Some((Agent::Codex, Agent::Claude)));
         // The rest of that turn is not a second answer.
         say(&mut e, Agent::Codex, "done");
         e.turn_done(0, Agent::Codex, None);
@@ -4616,6 +4636,8 @@ pub(in crate::engine) mod tests {
         let completed = result.try_recv().unwrap();
         assert_eq!(completed["structured"]["state"], "completed");
         assert_eq!(completed["structured"]["result"], "Build passed");
+        let visits: Vec<_> = e.sessions[0].handoffs.iter().map(|&(_, from, to)| (from, to)).collect();
+        assert_eq!(visits, [(Agent::Claude, Agent::Codex), (Agent::Codex, Agent::Claude)]);
         assert_eq!(e.store.sessions().unwrap()[0].work.as_ref().unwrap().tasks[0].state, TaskState::Completed);
     }
     #[test]

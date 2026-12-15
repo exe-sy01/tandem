@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Chat {
+    pub(super) office: super::office::Office,
     // Offscreen rows provide scroll estimates. Visible rows always measure at the current width.
     heights: HashMap<String, (f32, u64)>,
     md: HashMap<String, (u32, Arc<Vec<md::Block>>)>,
@@ -150,6 +151,9 @@ impl Chat {
         let Some(si) = e.idx(id) else { return };
         if self.session != id {
             self.session = id.into();
+            self.office.switch();
+            #[cfg(feature = "harness")]
+            if util::design_preview() && super::hook("TANDEM_OFFICE").is_some_and(|v| v!="invite") { self.office.toggle(id); }
             self.heights.clear();
             self.grouped = None;
             self.arriving = None;
@@ -182,6 +186,15 @@ impl Chat {
             .show_separator_line(false)
             .frame(Frame::new().fill(t.bg).inner_margin(Margin { left: inset, right: inset, top: 6, bottom: inset }))
             .show(ui, |ui| self.composer(ui, t, e, si, room));
+        if self.find.open {
+            self.office.open = false;
+        }
+        if self.office.open {
+            self.jump = false;
+            self.office.show(ui, t, &e.sessions[si], &e.set.chrome_path);
+            return;
+        }
+        if !self.find.open { self.office.invitation(ui, t, &e.sessions[si], &mut e.set); }
         self.find_bar(ui, t, e, si);
         self.pins_bar(ui, t, e, si);
         self.transcript(ui, t, e, si, open_file);
@@ -960,6 +973,7 @@ impl Chat {
         });
         if r.response.interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.jump = true;
+            self.office.open = false;
         }
         ui.add_space(6.0);
     }
@@ -1486,6 +1500,28 @@ impl Chat {
                 }
                 let s = &mut e.sessions[si];
                 let count = s.cfg.target.0.count_ones();
+                #[cfg(windows)]
+                {
+                    use crate::voice::Phase;
+                    let status = match e.voice.phase {
+                        Phase::Idle => None,
+                        Phase::Downloading(n) => Some(format!("Downloading Whisper · {n}%")),
+                        Phase::Starting => Some("Starting microphone…".into()),
+                        Phase::Listening(start) => {
+                            let sec = start.elapsed().as_secs();
+                            Some(format!("Listening · {}:{:02} / 2:00", sec / 60, sec % 60))
+                        }
+                        Phase::Processing => Some("Transcribing locally…".into()),
+                    };
+                    if let Some(status) = status {
+                        ui.horizontal(|ui| {
+                            ui.label(txt(status, t, -1.0, t.accent));
+                            if icon(ui, t, ic::X, "Cancel dictation").clicked() {
+                                e.voice.cancel();
+                            }
+                        });
+                    }
+                }
                 let who = if count > 2 { format!("{count} agents") } else { s.cfg.target.label() };
                 let hint = if s.cfg.talk { format!("Talk with {who}…") } else { format!("Message {who}…") };
                 let draft_height = (ui.ctx().content_rect().height() * 0.22).clamp(80.0, 220.0);
@@ -1539,6 +1575,25 @@ impl Chat {
                             if r.clicked() {
                                 steer = Some(a);
                             }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        use crate::voice::Phase;
+                        match e.voice.phase {
+                            Phase::Idle => {
+                                let ready = e.voice.ready();
+                                let tip = if ready { "Dictate locally · click again to transcribe" } else { "Download Whisper for local dictation (148 MB)" };
+                                if icon(ui, t, ic::MICROPHONE, tip).clicked() {
+                                    e.voice.start(ready.then(|| id.clone()));
+                                }
+                            }
+                            Phase::Listening(_) => {
+                                if round(ui, t, ic::MICROPHONE, "Finish dictation and add to draft", t.bad).clicked() {
+                                    e.voice.finish();
+                                }
+                            }
+                            _ => { ui.spinner(); }
                         }
                     }
                     let sliders = icon_on(ui, t, ic::SLIDERS_HORIZONTAL, &tip, self.model_controls);
