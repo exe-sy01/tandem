@@ -118,11 +118,26 @@ impl ProjectPanel {
         ui.add_space(2.);
         let mut run = None;
         let mut import = false;
+        let mut toggle_index = false;
+        let progress = engine.indexing.get(&crate::snap::folder_key(cwd));
         let mut save_error = None;
         ui.horizontal_wrapped(|ui| {
             if plain(ui, t, "Edit preset").clicked() { self.editor = Some((id.clone(), preset.clone())); }
+            if !s.cfg.talk {
+                let action = if progress.is_some() { "Stop indexing" } else { "Index project" };
+                toggle_index = plain(ui, t, action)
+                    .on_hover_text("Refresh searchable file paths for agents and prepare Git checkpoints locally. Runs for up to 3 minutes. Large projects may use several GB of disk space.")
+                    .clicked();
+            }
             import = plain(ui, t, "Import evidence").clicked();
         });
+        if let Some(progress) = progress {
+            let left = crate::snap::index::WINDOW.saturating_sub(progress.started.elapsed()).as_secs();
+            let count = progress.count();
+            let status = if count == 0 { "Scanning files".to_owned() } else { format!("{count} searchable · Preparing Git cache") };
+            ui.label(txt(format!("{status} · {}:{:02} left", left / 60, left % 60), t, -1., t.muted));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
         ui.add_space(4.);
         ui.separator();
         ScrollArea::vertical().id_salt(("project", &id)).auto_shrink([false, false]).show(ui, |ui| {
@@ -200,6 +215,7 @@ impl ProjectPanel {
                 if !found { ui.label(txt("No matching enabled skills.", t, -1.0, t.muted)); }
             });
         });
+        if toggle_index { engine.toggle_index(i); }
         if let Some(error) = save_error { engine.toast(error, true); }
         if let Some(n) = run { engine.run_verified_check(i, &self.snapshot, n); }
         if import {

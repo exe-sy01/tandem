@@ -72,7 +72,7 @@ pub fn verify(artifact: &crate::snap::ReviewArtifact, check: &Check) -> CheckRes
         }
         cmd.args(["--git-dir", &artifact.git_dir, "-c", "core.hooksPath=/dev/null"]).args(args)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd.spawn().and_then(|p| util::wait_with_deadline(p, Instant::now() + Duration::from_secs(30)))
+        cmd.spawn().and_then(|p| util::wait_with_deadline(p, Instant::now() + crate::snap::REVIEW_BUDGET))
     };
     let added = git_cmd(&["worktree", "add", "--quiet", "--detach", &checkout, &artifact.revision]);
     let cwd = folder.canonicalize().ok().and_then(|root| {

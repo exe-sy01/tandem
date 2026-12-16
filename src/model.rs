@@ -672,6 +672,7 @@ pub struct SnapshotChanges {
 }
 
 pub enum Msg {
+    Indexed { key: String, started: std::time::Instant, result: Result<usize, String> },
     Agent { session: String, agent: Agent, run: u64, ev: Ev },
     /// Codex shares one process; the engine maps threads to sessions.
     Thread { thread: String, ev: Ev },

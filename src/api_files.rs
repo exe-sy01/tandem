@@ -26,7 +26,7 @@ pub fn tools(write: bool) -> Vec<Value> {
     tools
 }
 
-fn allowed(name: &str) -> bool {
+pub(crate) fn allowed(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let base = lower.split('.').next().unwrap_or("");
     !name.is_empty()

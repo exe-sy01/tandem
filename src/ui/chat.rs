@@ -1036,6 +1036,8 @@ impl Chat {
             let secs = run.started.map_or(0, |x| x.elapsed().as_secs());
             if s.approvals.iter().any(|p| p.agent == a) {
                 "needs your approval".to_string()
+            } else if s.saving_baseline(a) {
+                format!("saving review baseline · {secs}s")
             } else if let Some(o) = run.asking {
                 format!("waiting for {}", o.name())
             } else if let Some(now) = s.todos[a.i()].iter().find(|x| x.1 == "in_progress") {

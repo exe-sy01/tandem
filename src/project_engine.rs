@@ -37,6 +37,65 @@ impl Engine {
         if self.persist_work(i) { self.pump(i); }
     }
 
+    pub(crate) fn watch_project(&mut self, i: usize) {
+        let session = &self.sessions[i];
+        let cwd = &session.cwd;
+        if self.snap.is_none() || session.cfg.talk || session.archived || util::design_preview()
+            || util::is_talk_dir(cwd) { return; }
+        let key = crate::snap::folder_key(cwd);
+        if self.watches.contains_key(&key) { return; }
+        let Ok(root) = std::fs::canonicalize(cwd) else { return };
+        if !root.is_dir() || root.parent().is_none() || crate::snap::is_build_cache(cwd)
+            || util::data_dir().canonicalize().is_ok_and(|data| data.starts_with(&root)) { return; }
+        let folder = cwd.clone();
+        match crate::snap::index::Watch::open(&folder) {
+            Ok(watch) => { self.watches.insert(key.clone(), watch); }
+            Err(error) => self.toast(format!("Live indexing unavailable for {folder}. {error}"), true),
+        }
+        self.queue_index(key, folder, Vec::new());
+    }
+
+    fn queue_index(&mut self, key: String, folder: String, changes: Vec<String>) {
+        if self.indexing.contains_key(&key) { return; }
+        let (progress, job) = crate::snap::index::automatic(folder, self.tx.clone(), changes);
+        if self.snap.as_ref().is_some_and(|w| w.send(job).is_ok()) {
+            self.indexing.insert(key, progress);
+        }
+    }
+
+    pub(super) fn refresh_indexes(&mut self) {
+        self.watches.retain(|key, watch| {
+            let active = self.sessions.iter().any(|s| s.loaded && !s.cfg.talk && !s.archived
+                && (s.cwd == watch.cwd || crate::snap::folder_key(&s.cwd) == *key));
+            if !active { self.indexing.remove(key); }
+            active
+        });
+        let ready: Vec<_> = self.watches.iter().filter(|(key, _)| !self.indexing.contains_key(*key))
+            .filter_map(|(key, watch)| Some((key.clone(), watch.cwd.clone(), watch.ready()?))).collect();
+        for (key, cwd, changes) in ready {
+            self.queue_index(key, cwd, changes);
+        }
+    }
+
+    pub fn toggle_index(&mut self, i: usize) {
+        let session = &self.sessions[i];
+        let cwd = &session.cwd;
+        let key = crate::snap::folder_key(cwd);
+        if self.indexing.remove(&key).is_some() {
+            return self.toast("Indexing stopped. Previously saved paths remain available.", false);
+        }
+        if session.cfg.talk || util::is_talk_dir(cwd) || util::design_preview()
+            || !std::path::Path::new(cwd).is_dir() || crate::snap::is_build_cache(cwd) {
+            return self.toast("Choose a project source folder to index.", true);
+        }
+        let (progress, job) = crate::snap::index::start(cwd.clone(), self.tx.clone());
+        if self.snap.as_ref().is_some_and(|worker| worker.send(job).is_ok()) {
+            self.indexing.insert(key, progress);
+        } else {
+            self.toast("Indexing needs Git and a running snapshot worker.", true);
+        }
+    }
+
     pub fn project_preset(&self, cwd: &str) -> Option<&Preset> {
         self.set.project_presets.get(&crate::project::key(cwd))
     }
@@ -59,6 +118,10 @@ impl Engine {
     pub(super) fn project_context(&self, i: usize, agent: Agent, prompt: &str) -> String {
         let session = &self.sessions[i];
         let mut text = String::new();
+        if !session.cfg.talk && !self.set.api_text_only.contains(&agent)
+            && crate::snap::index::available(&session.cwd_of(agent)) {
+            text += "Use project_index to find relevant paths on demand. The saved list may be stale. Verify current files before editing.\n";
+        }
         if let Some(preset) = self.project_preset(&session.cwd) {
             let brief = util::clip(&preset.brief, 5000);
             if !brief.is_empty() || !preset.build.is_empty() || !preset.launch.is_empty() {

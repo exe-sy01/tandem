@@ -553,6 +553,7 @@ impl App {
                 }
                 "archive" => {
                     e.sessions[i].archived ^= true;
+                    if !e.sessions[i].archived && e.sessions[i].loaded { e.watch_project(i); }
                     e.mark(&id);
                 }
                 "export" => {

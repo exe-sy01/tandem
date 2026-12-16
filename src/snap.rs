@@ -4,6 +4,10 @@
 //! repository, if it has one, is never touched. The project's .gitignore files apply, so build
 //! output and dependencies are left out.
 use crate::util;
+#[path = "project_index.rs"]
+pub mod index;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -11,6 +15,16 @@ use std::time::{Duration, Instant};
 
 /// Folders that are rebuilt rather than written, and are often not ignored.
 const SKIP: &[&str] = &["node_modules/", "target/", ".venv/", "venv/", "__pycache__/", "dist/", "build/", ".next/", "Library/", "Temp/", "obj/", "*.exe", "*.dll", "*.pdb"];
+
+// A cold source capture can include tens of thousands of binary assets.
+pub const REVIEW_BUDGET: Duration = Duration::from_secs(15 * 60);
+const UNREAL_OUTPUTS: &[&str] = &["Saved", "Intermediate", "DerivedDataCache", "Binaries", ".vs"];
+
+fn unreal(root: &Path) -> bool {
+    std::fs::read_dir(root).into_iter().flatten().flatten().any(|e| {
+        e.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("uproject"))
+    })
+}
 
 pub fn git() -> Option<PathBuf> {
     util::which(if cfg!(windows) { "git.exe" } else { "git" })
@@ -33,10 +47,13 @@ pub fn is_build_cache(cwd: &str) -> bool {
 
 /// The store for one project folder.
 pub fn store(cwd: &str) -> PathBuf {
-    util::data_dir().join("snapshots").join(folder_key(cwd))
+    let normal = util::data_dir().join("snapshots").join(folder_key(cwd));
+    let legacy = legacy_review_store(cwd);
+    // Keep old references resolvable. New reviews and undo share the same object database.
+    if !normal.exists() && legacy.join("HEAD").is_file() { legacy } else { normal }
 }
 
-fn folder_key(cwd: &str) -> String {
+pub(crate) fn folder_key(cwd: &str) -> String {
     let key = cwd.replace('\\', "/").trim_end_matches('/').to_lowercase();
     // FNV-1a: stable across runs and versions, unlike the standard hasher.
     let h = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
@@ -49,6 +66,8 @@ struct Git {
     cwd: PathBuf,
     index: PathBuf,
     deadline: Option<Instant>,
+    unreal: bool,
+    owner: Option<Weak<()>>,
 }
 impl Git {
     fn open(exe: &Path, cwd: &str, index: &str) -> Result<Self, String> {
@@ -56,7 +75,7 @@ impl Git {
     }
 
     fn open_in(exe: &Path, cwd: &str, index: &str, dir: PathBuf, deadline: Option<Instant>) -> Result<Self, String> {
-        let g = Self { exe: exe.into(), dir: dir.clone(), cwd: cwd.into(), index: dir.join(format!("index-{index}")), deadline };
+        let g = Self { exe: exe.into(), dir: dir.clone(), cwd: cwd.into(), index: dir.join(format!("index-{index}")), deadline, owner: None, unreal: unreal(Path::new(cwd)) };
         if !dir.join("HEAD").is_file() || !dir.join("project.txt").is_file() {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             g.run(&["init", "--bare", "--quiet", &dir.to_string_lossy()], None)?;
@@ -71,9 +90,12 @@ impl Git {
     }
 
     fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
-        const TIMEOUT: &str = "The Git checkpoint exceeded its time limit.";
+        if self.owner.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            return Err("Checkpoint cancelled.".into());
+        }
+        let timeout = || format!("Git checkpoint timed out at git {} in {}.", args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"command"), self.cwd.display());
         if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(TIMEOUT.into());
+            return Err(timeout());
         }
         let mut c = std::process::Command::new(&self.exe);
         util::quiet(&mut c);
@@ -88,20 +110,26 @@ impl Git {
         }
         c.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
         c.env("GIT_AUTHOR_NAME", "Tandem").env("GIT_AUTHOR_EMAIL", "tandem@localhost").env("GIT_COMMITTER_NAME", "Tandem").env("GIT_COMMITTER_EMAIL", "tandem@localhost");
-        c.args(["-c", "core.hooksPath=NUL"]).args(args).current_dir(&self.cwd);
+        c.args(["-c", "core.hooksPath=NUL", "-c", if self.unreal { "core.looseCompression=0" } else { "core.looseCompression=1" }]).args(args).current_dir(&self.cwd);
         c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut ch = c.spawn().map_err(|e| e.to_string())?;
-        if let (Some(i), Some(mut si)) = (input, ch.stdin.take()) {
+        // Drain output and observe cancellation even when Git is reading a
+        // large list of paths slowly on stdin.
+        let writer = input.zip(ch.stdin.take()).map(|(bytes, mut stdin)| {
             use std::io::Write;
-            si.write_all(i).map_err(|e| e.to_string())?;
-        }
+            let bytes = bytes.to_vec();
+            std::thread::spawn(move || stdin.write_all(&bytes))
+        });
         let o = match self.deadline {
-            Some(deadline) => util::wait_with_deadline(ch, deadline),
+            Some(deadline) => util::wait_cancellable(ch, deadline, None, || self.owner.as_ref().is_some_and(|w| w.strong_count() == 0)),
             None => ch.wait_with_output(),
         }.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut { TIMEOUT.to_owned() } else { error.to_string() }
+            if error.kind() == std::io::ErrorKind::TimedOut { timeout() } else { error.to_string() }
         })?;
         if o.status.success() {
+            if let Some(writer) = writer {
+                writer.join().map_err(|_| "Git input failed")?.map_err(|e| e.to_string())?;
+            }
             Ok(o.stdout)
         } else {
             Err(util::one_line(&String::from_utf8_lossy(&o.stderr), 300))
@@ -110,13 +138,56 @@ impl Git {
     fn text(&self, args: &[&str]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&self.run(args, None)?).trim().to_string())
     }
+    fn cache(&self) -> PathBuf {
+        self.dir.join(if self.unreal { "index-unreal-v1" } else { "index-source-v1" })
+    }
+
+    // Each job owns its index. Reuse Git's file stats, never a previous job's
+    // change list. Re-evaluate ignore rules before staging additions and deletions.
+    fn stage(&self, review: bool) -> Result<(), String> {
+        let cache = self.cache();
+        if std::fs::copy(&cache, &self.index).is_ok() {
+            match self.run(&["ls-files", "--cached", "--ignored", "--exclude-standard", "-z"], None) {
+                Ok(paths) if !paths.is_empty() => {
+                    self.run(&["update-index", "--force-remove", "-z", "--stdin"], Some(&paths))?;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_file(&self.index);
+                    self.run(&["read-tree", "--empty"], None)?;
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&self.index);
+            self.run(&["read-tree", "--empty"], None)?;
+        }
+        let mut args = vec!["add", "--all"];
+        if !review { args.push("--ignore-errors"); }
+        args.extend(["--", "."]);
+        // A content folder can legitimately be called Saved or Binaries.
+        let exclusions: Vec<_> = UNREAL_OUTPUTS.iter().flat_map(|d| [
+            format!(":(exclude,glob){d}/**"),
+            format!(":(exclude,glob)Plugins/**/{d}/**"),
+        ]).collect();
+        if self.unreal { args.extend(exclusions.iter().map(String::as_str)); }
+        match self.run(&args, None) {
+            Err(e) if !review && (e.contains("unable to index file") || e.contains("Permission denied")) => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    fn publish_index(&self) -> Result<(), String> {
+        std::fs::rename(&self.index, self.cache()).map_err(|e| e.to_string())
+    }
+
     /// Everything in the folder now, as a commit kept by a name of its own.
     fn take(&self, name: &str) -> Result<String, String> {
         // Files that cannot be read just now, such as locked ones, are left as they were.
-        self.run(&["add", "--all", "--ignore-errors", "--", "."], None).or_else(|e| if e.contains("unable to") || e.contains("Permission denied") { Ok(vec![]) } else { Err(e) })?;
+        self.stage(false)?;
         let tree = self.text(&["write-tree"])?;
         let commit = self.text(&["commit-tree", &tree, "-m", name])?;
         self.run(&["update-ref", &format!("refs/tandem/{name}"), &commit], None)?;
+        let _ = self.publish_index();
         Ok(commit)
     }
     /// The file at a snapshot, or None if it was not there.
@@ -128,7 +199,7 @@ impl Git {
 
 /// What changed between two snapshots: paths, relative to the project.
 pub fn changed(exe: &Path, cwd: &str, pre: &str, post: &str) -> Result<Vec<String>, String> {
-    let g = Git::open_in(exe, cwd, "diff", store(cwd), Some(Instant::now() + Duration::from_secs(3)))?;
+    let g = Git::open_in(exe, cwd, "diff", store(cwd), Some(Instant::now() + Duration::from_secs(30)))?;
     changed_in(&g, pre, post)
 }
 
@@ -159,33 +230,44 @@ pub struct ReviewArtifact {
 }
 
 fn review_tree(g: &Git, name: &str, tracked_repo: bool) -> Result<String, String> {
-    g.run(&["add", "--all", "--", "."], None)?;
+    g.stage(true)?;
+    let mut forced = false;
     if tracked_repo {
         // A tracked file remains part of a review even when it now matches an ignore rule.
         let tracked = crate::copies::tracked(&g.cwd)?;
+        let staged = g.run(&["ls-files", "-z"], None)?;
+        let present: std::collections::HashSet<_> = staged.split(|b| *b == 0).collect();
         let mut paths = Vec::new();
-        for path in tracked.into_iter().filter(|p| std::fs::symlink_metadata(g.cwd.join(p)).is_ok()) {
+        for path in tracked.into_iter().filter(|p| !present.contains(p.as_bytes()) && std::fs::symlink_metadata(g.cwd.join(p)).is_ok()) {
             paths.extend(path.as_bytes());
             paths.push(0);
         }
         if !paths.is_empty() {
-            g.run(&["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&paths))?;
+            // Keep review-only files out of the reusable undo index. Force-read
+            // them on every review, even inside a generated directory.
+            let pending = g.index.with_extension("cache");
+            if std::fs::copy(&g.index, &pending).is_ok() {
+                let _ = std::fs::rename(&pending, g.cache());
+            }
+            let _ = std::fs::remove_file(pending);
+            forced = true;
+            g.run(&["update-index", "--add", "--replace", "-z", "--stdin"], Some(&paths))?;
         }
     }
     let tree = g.text(&["write-tree"])?;
     let revision = g.text(&["commit-tree", &tree, "-m", name])?;
     g.run(&["update-ref", &format!("refs/tandem/{name}"), &revision], None)?;
+    if !forced { let _ = g.publish_index(); }
     Ok(revision)
 }
 
-fn review_base(exe: &Path, cwd: &str, id: &str) -> Result<ReviewBase, String> {
+fn review_base(owner: Option<Weak<()>>, exe: &Path, cwd: &str, id: &str) -> Result<ReviewBase, String> {
     let repo = crate::copies::owning_repo(cwd);
     let root = repo.as_deref().unwrap_or_else(|| Path::new(cwd)).to_string_lossy().into_owned();
     let index = format!("review-{id}");
-    let g = Git::open_in(exe, &root, &index, review_store(&root), Some(Instant::now() + Duration::from_secs(30)))?;
-    // A cleared index also keeps the review independent of checkpoints and earlier review runs.
-    let revision = using_review_index(&g, || {
-        g.run(&["read-tree", "--empty"], None)?;
+    let mut g = Git::open_in(exe, &root, &index, review_store(&root), Some(Instant::now() + REVIEW_BUDGET))?;
+    g.owner = owner;
+    let revision = using_index(&g, || {
         review_tree(&g, &format!("reviews/{id}-base"), repo.is_some())
     })?;
     let subdirectory = Path::new(cwd).canonicalize().ok().and_then(|cwd| {
@@ -195,7 +277,7 @@ fn review_base(exe: &Path, cwd: &str, id: &str) -> Result<ReviewBase, String> {
     Ok(ReviewBase { revision, root, tracked_repo: repo.is_some(), subdirectory })
 }
 
-fn review_artifact(exe: &Path, base: &ReviewBase, id: &str) -> Result<ReviewArtifact, String> {
+fn review_artifact(owner: Option<Weak<()>>, exe: &Path, base: &ReviewBase, id: &str) -> Result<ReviewArtifact, String> {
     let folder = util::data_dir().join("reviews");
     let path = folder.join(format!("{id}.patch"));
     let manifest = folder.join(format!("{id}.json"));
@@ -207,9 +289,9 @@ fn review_artifact(exe: &Path, base: &ReviewBase, id: &str) -> Result<ReviewArti
         return Ok(artifact);
     }
     let index = format!("review-{id}");
-    let g = Git::open_in(exe, &base.root, &index, review_store(&base.root), Some(Instant::now() + Duration::from_secs(30)))?;
-    let revision = using_review_index(&g, || {
-        g.run(&["read-tree", &base.revision], None)?;
+    let mut g = Git::open_in(exe, &base.root, &index, review_store(&base.root), Some(Instant::now() + REVIEW_BUDGET))?;
+    g.owner = owner;
+    let revision = using_index(&g, || {
         review_tree(&g, &format!("reviews/{id}"), base.tracked_repo)
     })?;
     let files = changed_in(&g, &base.revision, &revision)?;
@@ -224,10 +306,15 @@ fn review_artifact(exe: &Path, base: &ReviewBase, id: &str) -> Result<ReviewArti
 }
 
 fn review_store(cwd: &str) -> PathBuf {
+    let legacy = legacy_review_store(cwd);
+    if legacy.join("HEAD").is_file() { legacy } else { store(cwd) }
+}
+
+fn legacy_review_store(cwd: &str) -> PathBuf {
     util::data_dir().join("reviews").join("revisions").join(folder_key(cwd))
 }
 
-fn using_review_index<T>(g: &Git, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn using_index<T>(g: &Git, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let result = work();
     let _ = std::fs::remove_file(&g.index);
     let _ = std::fs::remove_file(g.index.with_extension("lock"));
@@ -269,10 +356,11 @@ pub fn restore(exe: &Path, cwd: &str, pre: &str, post: Option<&str>, paths: &[St
 
 /// Snapshots older than this are let go.
 pub fn prune(exe: &Path, days: i64) {
-    let root = util::data_dir().join("snapshots");
+    let data = util::data_dir();
+    let roots = [data.join("snapshots"), data.join("reviews/revisions")];
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).timestamp();
     let deadline = Instant::now() + Duration::from_secs(5);
-    for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+    for e in roots.into_iter().filter_map(|root| std::fs::read_dir(root).ok()).flatten().flatten() {
         if Instant::now() >= deadline {
             break;
         }
@@ -280,38 +368,48 @@ pub fn prune(exe: &Path, days: i64) {
         if !Path::new(&cwd).is_dir() {
             continue;
         }
-        let Ok(g) = Git::open_in(exe, &cwd, "prune", e.path(), Some(deadline)) else { continue };
+        let Ok(mut g) = Git::open_in(exe, &cwd, "prune", e.path(), Some(deadline)) else { continue };
+        // Git must keep the objects referenced by the incremental index.
+        g.index = g.cache();
         let Ok(refs) = g.text(&["for-each-ref", "--format=%(refname) %(committerdate:unix)", "refs/tandem/"]) else { continue };
-        let old: Vec<&str> = refs.lines().filter_map(|l| l.split_once(' ')).filter(|(_, t)| t.parse::<i64>().is_ok_and(|t| t < cutoff)).map(|(r, _)| r).collect();
+        let old: Vec<&str> = refs.lines().filter_map(|l| l.split_once(' ')).filter(|(r, t)| !r.starts_with("refs/tandem/reviews/") && t.parse::<i64>().is_ok_and(|t| t < cutoff)).map(|(r, _)| r).collect();
         if old.is_empty() {
             continue;
         }
         let input: String = old.iter().map(|r| format!("delete {r}\n")).collect();
         let _ = g.run(&["update-ref", "--stdin"], Some(input.as_bytes()));
-        let _ = g.run(&["gc", "--prune=now", "--quiet"], None);
+        let _ = g.run(&["gc", "--quiet"], None);
     }
 }
 
 /// A request to the worker. Snapshots of one project must not run at once, so they go through it in turn.
 pub enum Job {
+    Index(index::Request),
     Take { cwd: String, name: String, deadline: Instant, reply: Box<dyn FnOnce(Result<String, String>) + Send> },
     Prune,
-    ReviewBase { cwd: String, id: String, reply: Box<dyn FnOnce(Result<ReviewBase, String>) + Send> },
-    ReviewArtifact { base: ReviewBase, id: String, reply: Box<dyn FnOnce(Result<ReviewArtifact, String>) + Send> },
+    ReviewBase { owner: Weak<()>, cwd: String, id: String, reply: Box<dyn FnOnce(Result<ReviewBase, String>) + Send> },
+    ReviewArtifact { owner: Weak<()>, base: ReviewBase, id: String, reply: Box<dyn FnOnce(Result<ReviewArtifact, String>) + Send> },
 }
 
 pub fn worker() -> Option<Sender<Job>> {
     let exe = git()?;
     let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
     std::thread::spawn(move || {
+        // Only serialize jobs sharing a project. A large first capture must
+        // never use up another project's pre-turn deadline.
+        let queues = Arc::new(Mutex::new(HashMap::<String, VecDeque<Job>>::new()));
         let mut prune_at: Option<Instant> = None;
         loop {
             let j = match prune_at {
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => {
-                        prune_at = None;
-                        prune(&exe, 14);
+                        if queues.lock().unwrap().is_empty() {
+                            prune_at = None;
+                            prune(&exe, 14);
+                        } else {
+                            prune_at = Some(Instant::now() + Duration::from_secs(30));
+                        }
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -321,27 +419,52 @@ pub fn worker() -> Option<Sender<Job>> {
                     Err(_) => break,
                 },
             };
-            match j {
-                Job::Take { cwd, name, deadline, reply } => {
-                    let r = if Instant::now() >= deadline {
-                        Err("The Git checkpoint expired before it could start.".into())
-                    } else {
-                        let index = format!("tandem-{}", std::process::id());
-                        Git::open_in(&exe, &cwd, &index, store(&cwd), Some(deadline)).and_then(|g| {
-                            let result = g.take(&name);
-                            if Instant::now() >= deadline {
-                                // The worker is the sole owner of this process-specific index.
-                                let _ = std::fs::remove_file(g.dir.join(format!("index-{index}.lock")));
-                            }
-                            result
-                        })
-                    };
-                    reply(r);
+            let key = match &j {
+                Job::Prune => {
+                    prune_at = Some(Instant::now() + Duration::from_secs(30));
+                    continue;
                 }
-                Job::Prune => prune_at = Some(Instant::now() + Duration::from_secs(30)),
-                Job::ReviewBase { cwd, id, reply } => reply(review_base(&exe, &cwd, &id)),
-                Job::ReviewArtifact { base, id, reply } => reply(review_artifact(&exe, &base, &id)),
+                Job::Index(request) => folder_key(&request.cwd),
+                Job::ReviewArtifact { base, .. } => folder_key(&base.root),
+                Job::ReviewBase { cwd, .. } => crate::copies::owning_repo(cwd)
+                    .map_or_else(|| folder_key(cwd), |root| folder_key(&root.to_string_lossy())),
+                Job::Take { cwd, .. } => folder_key(cwd),
+            };
+            {
+                let mut all = queues.lock().unwrap();
+                if let Some(queue) = all.get_mut(&key) {
+                    queue.push_back(j);
+                    continue;
+                }
+                all.insert(key.clone(), VecDeque::from([j]));
             }
+            let (queues, exe) = (Arc::clone(&queues), exe.clone());
+            std::thread::spawn(move || loop {
+                let job = {
+                    let mut all = queues.lock().unwrap();
+                    let Some(job) = all.get_mut(&key).and_then(VecDeque::pop_front) else {
+                        all.remove(&key);
+                        break;
+                    };
+                    job
+                };
+                match job {
+                    Job::Index(request) => request.run(&exe),
+                    Job::Take { cwd, name, deadline, reply } => {
+                        let result = if Instant::now() >= deadline {
+                            Err(format!("The Git checkpoint for {cwd} expired in the queue."))
+                        } else {
+                            let index = format!("tandem-{}", std::process::id());
+                            Git::open_in(&exe, &cwd, &index, store(&cwd), Some(deadline))
+                                .and_then(|g| using_index(&g, || g.take(&name)))
+                        };
+                        reply(result);
+                    }
+                    Job::ReviewBase { owner, cwd, id, reply } => reply(review_base(Some(owner), &exe, &cwd, &id)),
+                    Job::ReviewArtifact { owner, base, id, reply } => reply(review_artifact(Some(owner), &exe, &base, &id)),
+                    Job::Prune => unreachable!(),
+                }
+            });
         }
     });
     Some(tx)
@@ -351,6 +474,93 @@ pub fn worker() -> Option<Sender<Job>> {
 mod tests {
     use super::*;
     #[test]
+    fn a_busy_project_only_queues_its_own_jobs() {
+        let Some(worker) = worker() else { return };
+        let dir = std::env::temp_dir().join(format!("tandem-queue-{}", uuid::Uuid::new_v4()));
+        let project = |name: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (a, b) = (project("a"), project("b"));
+        let (tx, rx) = channel();
+        let (release, hold) = channel();
+        for (cwd, name, gate) in [(&a, "first", Some(hold)), (&a, "second", None), (&b, "other", None)] {
+            let tx = tx.clone();
+            worker.send(Job::Take {
+                cwd: cwd.clone(), name: name.into(), deadline: Instant::now() + Duration::from_secs(30),
+                reply: Box::new(move |result| {
+                    result.unwrap();
+                    tx.send(name).unwrap();
+                    if let Some(gate) = gate { gate.recv_timeout(Duration::from_secs(20)).unwrap(); }
+                }),
+            }).unwrap();
+        }
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut first = [next(), next()];
+        first.sort();
+        assert_eq!(first, ["first", "other"]);
+        release.send(()).unwrap();
+        assert_eq!(next(), "second");
+        for cwd in [a, b] { let _ = std::fs::remove_dir_all(store(&cwd)); }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreal_cache_refreshes_assets_deletions_and_ignores() {
+        let Some(exe) = git() else { return };
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("tandem-ue-{id}"));
+        for folder in ["Content", "Saved", "Plugins/Test/Intermediate", "DerivedDataCache", "Binaries"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("A.uasset"), [0, 1]).unwrap();
+        }
+        let cwd = dir.to_string_lossy();
+        std::fs::write(dir.join("Game.uproject"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("Content/Saved")).unwrap();
+        std::fs::write(dir.join("Content/Saved/Map.umap"), [0, 9]).unwrap();
+        std::fs::write(dir.join("old"), "delete").unwrap();
+        std::fs::write(dir.join("scratch"), "ignore later").unwrap();
+        let g = Git::open(&exe, &cwd, "ue").unwrap();
+        let pre = g.take("pre").unwrap();
+        assert_eq!(g.text(&["ls-tree", "-r", "--name-only", &pre]).unwrap(), "Content/A.uasset\nContent/Saved/Map.umap\nGame.uproject\nold\nscratch");
+        std::fs::remove_file(dir.join("old")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "scratch\n").unwrap();
+        std::fs::write(dir.join("Content/A.uasset"), [0, 2]).unwrap();
+        let base = review_base(None, &exe, &cwd, &id).unwrap();
+        assert_eq!(changed_in(&g, &pre, &base.revision).unwrap(), [".gitignore", "Content/A.uasset", "old", "scratch"]);
+        std::fs::write(g.cache(), "broken").unwrap();
+        let post = g.take("post").unwrap();
+        assert!(changed_in(&g, &base.revision, &post).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(g.dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "set TANDEM_REVIEW_PROBE to a local project to time real captures"]
+    fn live_review_capture() {
+        let exe = git().unwrap();
+        let cwd = std::env::var("TANDEM_REVIEW_PROBE").unwrap();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let start = Instant::now();
+        let base = review_base(None, &exe, &cwd, &id).unwrap();
+        println!("baseline {:?} {}", start.elapsed(), base.root);
+        let start = Instant::now();
+        let artifact = review_artifact(None, &exe, &base, &id).unwrap();
+        println!("handoff {:?} {} changes", start.elapsed(), artifact.files.len());
+        let g = Git::open(&exe, &base.root, &id).unwrap();
+        let start = Instant::now();
+        g.take(&id).unwrap();
+        println!("undo {:?}", start.elapsed());
+        g.run(&["update-ref", "-d", &format!("refs/tandem/{id}")], None).unwrap();
+        let review = Git::open_in(&exe, &base.root, &id, review_store(&base.root), None).unwrap();
+        for suffix in ["", "-base"] {
+            review.run(&["update-ref", "-d", &format!("refs/tandem/reviews/{id}{suffix}")], None).unwrap();
+        }
+        std::fs::remove_file(Path::new(&artifact.patch_path).with_extension("json")).unwrap();
+        std::fs::remove_file(artifact.patch_path).unwrap();
+    }
+    #[test]
     fn review_patch_and_revision_stay_pinned_after_source_changes() {
         let Some(exe) = git() else { return };
         let dir = std::env::temp_dir().join(format!("tandem-review-{}", uuid::Uuid::new_v4()));
@@ -359,15 +569,15 @@ mod tests {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let base_file = dir.join("builder.txt");
         std::fs::write(&base_file, "baseline\n").unwrap();
-        let base = review_base(&exe, &cwd, &id).unwrap();
+        let base = review_base(None, &exe, &cwd, &id).unwrap();
         std::fs::write(&base_file, "reviewed version\n").unwrap();
         std::fs::write(dir.join("new.txt"), "added\n").unwrap();
-        let artifact = review_artifact(&exe, &base, &id).unwrap();
+        let artifact = review_artifact(None, &exe, &base, &id).unwrap();
         std::fs::write(&base_file, "later edits\n").unwrap();
         let g = Git::open_in(&exe, &cwd, "verify", review_store(&cwd), None).unwrap();
         assert_eq!(artifact.files, ["builder.txt", "new.txt"]);
         assert_eq!(g.blob(&artifact.revision, "builder.txt").unwrap(), b"reviewed version\n");
-        assert_eq!(review_artifact(&exe, &base, &id).unwrap().revision, artifact.revision);
+        assert_eq!(review_artifact(None, &exe, &base, &id).unwrap().revision, artifact.revision);
         let patch = std::fs::read_to_string(&artifact.patch_path).unwrap();
         assert!(patch.contains("-baseline\n+reviewed version\n") && patch.contains("+added\n"));
         assert!(!patch.contains("later edits"));
@@ -409,9 +619,9 @@ mod tests {
         let build = crate::copies::create(&root, &id, crate::model::Agent::Claude).unwrap();
         let reviewer = crate::copies::create(&root, &id, crate::model::Agent::Codex).unwrap();
         let build_cwd = build.cwd();
-        let base = review_base(&exe, &build_cwd, &id).unwrap();
+        let base = review_base(None, &exe, &build_cwd, &id).unwrap();
         std::fs::write(Path::new(&build_cwd).join("tracked.bin"), [0, 2]).unwrap();
-        let artifact = review_artifact(&exe, &base, &id).unwrap();
+        let artifact = review_artifact(None, &exe, &base, &id).unwrap();
         assert_eq!(artifact.files, ["tracked.bin"]);
         assert_eq!(std::fs::read(Path::new(&reviewer.cwd()).join("tracked.bin")).unwrap(), [0, 1]);
         assert!(std::fs::read_to_string(&artifact.patch_path).unwrap().contains("GIT binary patch"));

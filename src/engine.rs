@@ -161,6 +161,8 @@ struct ReviewFlow {
     #[serde(skip)]
     baseline_job: Option<String>,
     #[serde(skip)]
+    snapshot_owner: std::sync::Arc<()>,
+    #[serde(skip)]
     artifact_job: Option<String>,
     capture: Option<ReviewCapture>,
     handoff: Option<ReviewHandoff>,
@@ -295,6 +297,10 @@ impl Session {
         if self.handoffs.len() >= 48 { self.handoffs.pop_front(); }
         self.handoffs.push_back((Instant::now(), from, to));
     }
+    pub fn saving_baseline(&self, a: Agent) -> bool {
+        self.flow.as_ref().is_some_and(|f| f.lead == a && f.review.baseline_job.is_some())
+    }
+
     pub fn busy(&self, a: Agent) -> bool {
         self.run[a.i()].state != State::Idle
     }
@@ -588,6 +594,8 @@ pub struct Engine {
     pub attention: bool,
     hub: Option<Hub>,
     snap: Option<Sender<crate::snap::Job>>,
+    watches: HashMap<String, crate::snap::index::Watch>,
+    pub indexing: HashMap<String, crate::snap::index::Progress>,
     codex: Option<Codex>,
     info: Option<claude::Info>,
     reload_session: Option<String>,
@@ -621,7 +629,7 @@ impl Engine {
             updater: Default::default(),
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            attention: false, hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
+            attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
         })
     }
@@ -878,6 +886,7 @@ impl Engine {
         s.row_dirty = true;
         let id = s.id.clone();
         self.sessions.insert(0, s);
+        self.watch_project(0);
         self.set.add_recent(cwd);
         self.set.save();
         self.flush(true);
@@ -914,6 +923,7 @@ impl Engine {
         }
         s.row_dirty = true;
         s.notice(Author::System, if on { "Talking from here on: the agents chat with you and touch no files." } else { "Working on code from here on." }, false);
+        if !on { self.watch_project(i); }
     }
 
     /// Carry a conversation into a project: the agents start there, with what was said.
@@ -936,8 +946,14 @@ impl Engine {
         }
         s.row_dirty = true;
         s.notice(Author::System, format!("Moved into {}. The agents work there from now on, and have been given this conversation.", util::base_name(folder)), false);
+        self.watch_project(i);
         self.set.add_recent(folder);
         self.set.save();
+    }
+
+    pub fn open_chat(&mut self, id: &str) {
+        self.load(id);
+        if let Some(i) = self.idx(id) { self.watch_project(i); }
     }
 
     pub fn load(&mut self, id: &str) {
@@ -1603,8 +1619,10 @@ impl Engine {
         let name = format!("{session}/{}-{turn}-{}", a.name().to_lowercase().replace(' ', "-"), if before { "pre" } else { "post" });
         let pre = s.checkpoints.iter().find(|c| c.agent == a && c.turn == turn).map(|c| c.pre.clone());
         s.run[a.i()].snapping = before;
-        let deadline = Instant::now() + Duration::from_secs(if before { 5 } else { 12 });
-        s.run[a.i()].snapshot_deadline = before.then_some(deadline);
+        // Let a cold index finish warming after an ordinary turn stops waiting.
+        // snapped() ignores that late result, so it can never be used for undo.
+        let deadline = Instant::now() + crate::snap::REVIEW_BUDGET;
+        s.run[a.i()].snapshot_deadline = before.then(|| Instant::now() + Duration::from_secs(12));
         let c2 = cwd.clone();
         let shared = s.run[a.i()].shared;
         let reply = Box::new(move |result: Result<String, String>| {
@@ -2293,6 +2311,20 @@ impl Engine {
                     }
                 } else { let _ = request.reply.send(json!({"error":"Turn has ended"})); }
             }
+            Msg::Indexed { key, started, result } => {
+                if let Some(progress) = self.indexing.get(&key).filter(|p| p.started == started) {
+                    let automatic = progress.automatic;
+                    let name = util::place(&progress.cwd);
+                    let count = progress.count();
+                    self.indexing.remove(&key);
+                    match result {
+                        Ok(_) if automatic => {}
+                        Ok(n) => self.toast(format!("{name} indexed · {n} searchable files"), false),
+                        Err(error) if count > 0 => self.toast(format!("{name} · {count} files searchable. Git cache incomplete. {error}"), true),
+                        Err(error) => self.toast(format!("{name} · {error}"), true),
+                    }
+                }
+            }
             Msg::Snap { session, agent, turn, result, changes } => self.snapped(&session, agent, turn, result, changes),
             Msg::ReviewBase { session, agent, turn, id, result } => self.review_baseline_ready(&session, agent, turn, &id, result),
             Msg::ReviewArtifact { session, agent, id, result } => {
@@ -2698,7 +2730,7 @@ impl Engine {
                         "ExitPlanMode" => Some(Decision::Deny),
                         "mcp__tandem__plan_ask" | "mcp__tandem__artifact_create" | "mcp__tandem__artifact_read"
                         | "mcp__tandem__artifact_list" | "mcp__tandem__workspace_status" | "mcp__tandem__skills_find" | "mcp__tandem__skill_read" | "mcp__tandem__skill_toggle"
-                        | "mcp__tandem__conversation_read" | "mcp__tandem__check_results" | "mcp__tandem__services_find" => Some(Decision::Allow),
+                        | "mcp__tandem__conversation_read" | "mcp__tandem__project_index" | "mcp__tandem__check_results" | "mcp__tandem__services_find" => Some(Decision::Allow),
                         _ => None,
                     };
                     if let Some(decision) = decision {
@@ -2934,7 +2966,7 @@ impl Engine {
         let (tx, session, turn) = (self.tx.clone(), s.id.clone(), s.run[a.i()].turn_no);
         f.review.turn = turn;
         f.review.baseline_job = Some(id.clone());
-        let job = crate::snap::Job::ReviewBase { cwd, id: id.clone(), reply: Box::new(move |result| {
+        let job = crate::snap::Job::ReviewBase { owner: std::sync::Arc::downgrade(&f.review.snapshot_owner), cwd, id: id.clone(), reply: Box::new(move |result| {
             let _ = tx.send(Msg::ReviewBase { session, agent: a, turn, id, result });
         }) };
         if w.send(job).is_err() {
@@ -3006,7 +3038,7 @@ impl Engine {
         let id = capture.id.clone();
         let (tx, session, a) = (self.tx.clone(), s.id.clone(), f.lead);
         f.review.artifact_job = Some(id.clone());
-        let job = crate::snap::Job::ReviewArtifact { base, id: id.clone(), reply: Box::new(move |result| {
+        let job = crate::snap::Job::ReviewArtifact { owner: std::sync::Arc::downgrade(&f.review.snapshot_owner), base, id: id.clone(), reply: Box::new(move |result| {
             let _ = tx.send(Msg::ReviewArtifact { session, agent: a, id, result });
         }) };
         if w.send(job).is_err() {
@@ -3603,6 +3635,26 @@ impl Engine {
         }
         let Some(i) = self.idx(&r.session) else { return no("This chat no longer exists.") };
         match r.tool.as_str() {
+            "project_index" => {
+                let s = &self.sessions[i];
+                let a = r.agent;
+                let cwd = s.cwd_of(a);
+                let run = &s.run[a.i()];
+                if s.cfg.talk || util::is_talk_dir(&cwd) || util::design_preview()
+                    || (a.api().is_some() && (run.stopping || self.set.api_text_only.contains(&a)
+                        || !self.set.enabled_connections.contains(&a) || run.api_root.is_none()
+                        || std::fs::canonicalize(&cwd).ok() != run.api_root)) {
+                    return no("Project indexing is unavailable for this turn.");
+                }
+                std::thread::spawn(move || {
+                    let result = crate::snap::index::search(&cwd, &r.args);
+                    let _ = r.reply.send(match result {
+                        Ok(data) => json!({"structured":data}),
+                        Err(error) => json!({"error":error}),
+                    });
+                });
+                return;
+            }
             "services_find" => {
                 std::thread::spawn(move || {
                     let result = crate::services::search(
@@ -3793,6 +3845,16 @@ impl Engine {
     pub fn tick(&mut self) {
         self.complete_reload_if_idle();
         self.check_snapshot_deadlines();
+        self.refresh_indexes();
+        let mut expired = Vec::new();
+        self.indexing.retain(|_, progress| {
+            if progress.started.elapsed() < crate::snap::index::WINDOW { return true; }
+            expired.push((util::place(&progress.cwd), progress.count()));
+            false
+        });
+        for (name, count) in expired {
+            self.toast(format!("{name} reached 3 minutes · {count} files indexed this run. Use Index project to continue."), false);
+        }
         for i in 0..self.sessions.len() {
             let s = &self.sessions[i];
             let pending = s.flow.as_ref().is_some_and(|f| f.kind == Flow::Plan) || !s.work.queue.is_empty() || s.work.tasks.iter().any(|t| t.state == TaskState::Queued);
@@ -4076,7 +4138,7 @@ pub(in crate::engine) mod tests {
             voice: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            attention: false, hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
+            attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
         };
         let mut s = Session::from_row(Row {
@@ -4962,6 +5024,99 @@ pub(in crate::engine) mod tests {
         e.hub_call(HubReq { session: "s".into(), agent: a, tool: tool.into(), args, reply: tx });
         rx
     }
+    #[test]
+    fn project_open_watches_edits_and_recovers_offline_changes() {
+        let Some(worker) = crate::snap::worker() else { return };
+        let (mut e, rx, id) = engine();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cwd = root.to_string_lossy().into_owned();
+        e.sessions[0].cwd = cwd.clone();
+        e.snap = Some(worker);
+        let paths = || crate::snap::index::search(&cwd, &json!({})).unwrap()["paths"].clone();
+        let finish = |e: &mut Engine| {
+            let until = Instant::now() + Duration::from_secs(15);
+            loop {
+                e.tick();
+                if let Ok(msg) = rx.recv_timeout(Duration::from_millis(80)) {
+                    let done = matches!(msg, Msg::Indexed { .. });
+                    e.handle(msg);
+                    if done { break; }
+                }
+                assert!(Instant::now() < until, "watch did not produce an index update");
+            }
+            assert!(!e.toasts.iter().any(|(_, error, _)| *error), "{:?}", e.toasts);
+        };
+        std::fs::write(root.join("a.txt"), "one").unwrap();
+        e.open_chat(&id);
+        e.open_chat(&id);
+        assert_eq!(e.watches.len(), 1);
+        finish(&mut e);
+        assert_eq!(paths(), json!(["a.txt"]));
+        let list = util::data_dir().join("indexes").join(crate::snap::folder_key(&cwd));
+        let stamp = || std::fs::metadata(&list).unwrap().modified().unwrap();
+        let first = stamp();
+        let cache = crate::snap::store(&cwd).join("index-source-v1");
+        let original = std::fs::read(&cache).unwrap();
+        std::fs::write(root.join("a.txt"), "updated contents").unwrap();
+        finish(&mut e);
+        assert_ne!(original, std::fs::read(&cache).unwrap());
+        assert_eq!(stamp(), first, "content edits must not rewrite the path list");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/new file.txt"), "added").unwrap();
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        finish(&mut e);
+        assert_eq!(paths(), json!(["src/new file.txt"]));
+        std::fs::rename(root.join("src"), root.join("code")).unwrap();
+        finish(&mut e);
+        assert_eq!(paths(), json!(["code/new file.txt"]));
+        std::fs::write(root.join(".gitignore"), "code/\n").unwrap();
+        finish(&mut e);
+        assert_eq!(paths(), json!([".gitignore"]));
+        e.set_talk(&id, true);
+        e.tick();
+        assert!(e.watches.is_empty());
+        std::fs::write(root.join("offline.txt"), "offline").unwrap();
+        e.set_talk(&id, false);
+        finish(&mut e);
+        assert_eq!(paths(), json!([".gitignore", "offline.txt"]));
+        assert!(e.indexing.is_empty());
+        let _ = std::fs::remove_file(list);
+        let _ = std::fs::remove_dir_all(crate::snap::store(&cwd));
+    }
+
+    #[test]
+    fn index_button_shares_search_with_project_agents_only() {
+        let Some(worker) = crate::snap::worker() else { return };
+        let (mut e, rx, _) = engine();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        e.sessions[0].cwd = cwd.clone();
+        e.snap = Some(worker);
+        std::fs::write(dir.path().join("Game.cpp"), "private body").unwrap();
+        e.toggle_index(0);
+        assert_eq!(e.indexing.len(), 1);
+        e.handle(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(e.indexing.is_empty());
+        assert!(crate::hub::tools("w").iter().any(|t| t["name"] == "project_index"));
+        assert!(!crate::hub::tools("s").iter().any(|t| t["name"] == "project_index"));
+        for a in [Agent::Claude, Agent::Codex] {
+            assert!(e.project_context(0, a, "test").contains("project_index"));
+            let result = hub(&mut e, a, "project_index", json!({"query":"cpp"})).recv().unwrap();
+            assert_eq!(result["structured"]["paths"], json!(["Game.cpp"]));
+            assert!(!result.to_string().contains("private body"));
+        }
+        let a = Agent::OpenAI;
+        e.set.enabled_connections.push(a);
+        assert!(hub(&mut e, a, "project_index", json!({})).recv().unwrap()["error"].is_string());
+        e.sessions[0].run[a.i()].api_root = Some(dir.path().canonicalize().unwrap());
+        assert_eq!(hub(&mut e, a, "project_index", json!({})).recv().unwrap()["structured"]["paths"], json!(["Game.cpp"]));
+        e.sessions[0].cfg.talk = true;
+        assert!(hub(&mut e, Agent::Claude, "project_index", json!({})).recv().unwrap()["error"].is_string());
+        let _ = std::fs::remove_file(util::data_dir().join("indexes").join(crate::snap::folder_key(&cwd)));
+        let _ = std::fs::remove_dir_all(crate::snap::store(&cwd));
+    }
+
     #[test]
     fn service_search_is_available_in_chat_and_workspace() {
         for mode in ["w", "s"] {

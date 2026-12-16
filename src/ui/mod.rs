@@ -104,7 +104,7 @@ impl App {
         let last = e.set.last_session.clone();
         let cur = e.idx(&last).map(|_| last).or_else(|| e.sessions.iter().find(|s| !s.archived).map(|s| s.id.clone()));
         if let Some(c) = &cur {
-            e.load(c);
+            e.open_chat(c);
             if let Some(i) = e.idx(c) {
                 let cwd = e.sessions[i].cwd.clone();
                 e.refresh_skills(&cwd);
@@ -225,7 +225,7 @@ impl App {
     }
 
     fn select(&mut self, e: &mut Engine, id: &str) {
-        e.load(id);
+        e.open_chat(id);
         if let Some(i) = e.idx(id) {
             let cwd = e.sessions[i].cwd.clone();
             e.refresh_skills(&cwd);
@@ -431,7 +431,7 @@ impl App {
                             if self.cur.as_deref() == Some(id) {
                                 self.cur = e.sessions.iter().find(|s| !s.archived).map(|s| s.id.clone());
                                 if let Some(c) = &self.cur {
-                                    e.load(c);
+                                    e.open_chat(c);
                                 }
                             }
                             done = true;

@@ -396,7 +396,7 @@ fn state(eng: &Arc<Mutex<Engine>>, v: &str, chat: &str, wait: bool) -> Value {
             let now = stamp(&e, chat);
             if !wait || v != now.to_string() || Instant::now() >= until {
                 if !chat.is_empty() {
-                    e.load(chat);
+                    e.open_chat(chat);
                 }
                 return json!({"v": now.to_string(), "chats": chats(&e), "chat": detail(&e, chat), "projects": projects(&e)});
             }
