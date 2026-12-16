@@ -219,7 +219,7 @@ impl ProjectPanel {
         self.edit(ui.ctx(), t, engine, i, &id);
     }
 
-    fn artifact(&mut self, ui: &mut Ui, t: &Theme, a: &Artifact) -> std::io::Result<()> {
+    pub(super) fn artifact(&mut self, ui: &mut Ui, t: &Theme, a: &Artifact) -> std::io::Result<()> {
         let mut save = false;
         let ext = Artifact::extension(&a.kind).unwrap_or("txt");
         ui.horizontal(|ui| {
@@ -254,7 +254,7 @@ impl ProjectPanel {
         Ok(())
     }
 
-    fn load_preview(&mut self, ctx: &Context, a: &Artifact) {
+    pub(super) fn load_preview(&mut self, ctx: &Context, a: &Artifact) {
         if self.preview.as_ref().is_some_and(|p| p.0 == a.id) { self.preview = None; return; }
         let data = std::fs::read(a.path());
         let mut content = String::new();

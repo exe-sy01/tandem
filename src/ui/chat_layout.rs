@@ -31,6 +31,17 @@ impl Chat {
                         self.find.open = false;
                         self.office.toggle(&e.sessions[si].id);
                     }
+                    let studio = if ui.available_width() > 370. {
+                        ui.add(Button::new(txt(format!("{}  Studio", ic::SQUARE_SPLIT_HORIZONTAL), t, -0.5, t.accent))
+                            .selected(self.studio.open).corner_radius(t.r_small()))
+                    } else {
+                        icon_on(ui, t, ic::ROBOT, "Studio", self.studio.open)
+                    };
+                    if studio.on_hover_text("Agent activity, workflows and previews").clicked() {
+                        self.find.open = false;
+                        self.office.open = false;
+                        self.studio.open ^= true;
+                    }
                     ui.add_space(8.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;

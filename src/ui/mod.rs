@@ -4,6 +4,7 @@ mod design;
 mod guild;
 mod navigation;
 mod office;
+mod studio;
 pub mod md;
 pub mod prefs;
 mod project;
@@ -206,6 +207,12 @@ impl App {
                 s.run[1].state = engine::State::Working;
                 s.run[1].asking = Some(Agent::Claude);
                 s.handoff(Agent::Codex, Agent::Claude);
+                if hook("TANDEM_STUDIO").is_some() {
+                    s.run[1].asking = None;
+                    s.run[1].subs.push(("preview-helper".into(), String::new()));
+                    s.run[1].helper_labels.insert("preview-helper".into(), "Checking draft persistence".into());
+                    s.todos[1].push(("Checking provider handoff".into(), "in_progress".into()));
+                }
                 if matches!(view.as_str(), "shared" | "many") {
                     s.work.active.push(crate::work::Prompt::new(engine::Outgoing {
                         target: Target::of(if view=="many" { &Agent::ALL } else { &Agent::ALL[..4] }),
@@ -795,6 +802,11 @@ fn workspace_interactions() {
     assert!(app.chat.office.open);
     click(&mut app, 888., 28.);
     assert!(!app.chat.office.open);
+    click(&mut app, 830., 28.);
+    assert!(app.chat.studio.open);
+    assert!(!app.chat.office.open);
+    click(&mut app, 830., 28.);
+    assert!(!app.chat.studio.open);
     {
         let mut e = app.eng.lock().unwrap();
         let i = e.idx(&first).unwrap();

@@ -21,6 +21,23 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 
 </details>
 
+## Studio
+
+Open **Studio** beside the Office eye in a conversation. The composer, approvals and queue remain available. **Back to chat** returns to the transcript without stopping work. On small windows the toolbar uses a robot icon.
+
+- **Live** follows agent status, active helpers and recent events. Select a row for details. Helper IDs and labels depend on the provider. Completed helpers may disappear when their provider stops reporting them.
+- **Workflow** shows the current team or latest task board, prerequisites, handoffs, instructions and results. **Plan** shows questions, the draft and step details when supplied. Approving a plan alone saves it. Approve and build or Run as tasks starts work.
+- **Design** compares published artifacts. Ask the team for two PNG, SVG or Markdown options. Choose versions, reference them in feedback and add it to the composer. Review the draft before sending. Move unsent feedback to the composer before changing chats.
+- **Terminal** shows up to 100 reported commands from the chat. Some providers only report output on completion. **Ctrl+J** toggles your own interactive shell. **Review** links to project checks and changes and shows recorded results and recent tool diffs.
+
+### Blender scene preview
+
+Choose **Studio → Blender → Copy Blender connection**. In the intended scene, press **Shift+F4** over a Blender editor and paste the command into the Python Console. Press Enter, then **Shift+F5** to return to the 3D viewport. The command runs the bundled [bridge](src/ui/studio/bridge.py) with a private local folder for the preview. It reads visible mesh geometry, names and transforms and writes snapshots locally. It does not save the scene or send geometry to a model.
+
+Keep Blender and Studio's Blender tab visible. Drag to orbit, use +/− to zoom, select a mesh in the wide layout or compare up to six recent changes. The solid preview samples about every 1.5 seconds and approximates depth. It shows up to 64 visible meshes, substitutes bounding boxes for dense geometry and omits faces above 64 vertices. It does not reproduce materials or lighting.
+
+**Disconnect** stops the bridge and retains the last preview in memory. Changing chats clears it. Leaving the tab for over 12 seconds, loading a file or switching scenes can stop updates. To resume, copy the connection again and paste it into the intended Blender console.
+
 ## Parallel project work
 
 In project chats, Tandem asks each lead agent to split substantial independent work among

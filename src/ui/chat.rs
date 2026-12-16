@@ -19,6 +19,7 @@ pub struct Chat {
     #[cfg(all(test, feature = "harness"))]
     pub(super) test_scroll: Option<(Rect, f32, f32)>,
     pub(super) office: super::office::Office,
+    pub(super) studio: super::studio::Studio,
     // Offscreen rows provide scroll estimates. Visible rows always measure at the current width.
     heights: HashMap<String, (f32, u64)>,
     md: HashMap<String, (u32, Arc<Vec<md::Block>>)>,
@@ -154,6 +155,7 @@ impl Chat {
         if self.session != id {
             self.session = id.into();
             self.office.switch();
+            self.studio.switch();
             #[cfg(feature = "harness")]
             if util::design_preview() && super::hook("TANDEM_OFFICE").is_some_and(|v| v!="invite") { self.office.toggle(id); }
             self.heights.clear();
@@ -190,6 +192,13 @@ impl Chat {
             .show(ui, |ui| self.composer(ui, t, e, si, room));
         if self.find.open {
             self.office.open = false;
+        }
+        if self.find.open || self.office.open {
+            self.studio.open = false;
+        }
+        if self.studio.open {
+            self.studio.show(ui, t, e, si, &mut self.plan_answers);
+            return;
         }
         if self.office.open {
             self.jump = false;
@@ -1010,6 +1019,7 @@ impl Chat {
         if r.response.interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.jump = true;
             self.office.open = false;
+            self.studio.open = false;
         }
         ui.add_space(6.0);
     }
