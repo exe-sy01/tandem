@@ -1684,27 +1684,38 @@ impl Chat {
                         {
                             s.attach.extend(f.into_iter().map(|p| p.to_string_lossy().to_string()));
                         }
-                        let mut mode = s.cfg.talk;
-                        if ui.available_width() > 345.0 {
-                            segmented(ui, t, "talk-or-code", &mut mode, &[(true, "Talk", t.text), (false, "Code", t.text)]);
+                        #[derive(Clone, Copy, PartialEq)]
+                        enum Mode { Talk, Code, Game }
+                        let current = if s.cfg.talk { Mode::Talk } else if s.cfg.game_development { Mode::Game } else { Mode::Code };
+                        let mut mode = current;
+                        if ui.available_width() > 505.0 {
+                            segmented(ui, t, "project-mode", &mut mode, &[
+                                (Mode::Talk, "Talk", t.text), (Mode::Code, "Code", t.text), (Mode::Game, "Game development", t.accent),
+                            ]);
                         } else {
-                            let (g, title) = if mode { (ic::CHAT_CIRCLE, "Talk") } else { (ic::CODE, "Code") };
+                            let (g, title) = match mode {
+                                Mode::Talk => (ic::CHAT_CIRCLE, "Talk"), Mode::Code => (ic::CODE, "Code"),
+                                Mode::Game => (ic::GAME_CONTROLLER, "Game dev"),
+                            };
                             let r = layout::picker(ui, t, g, title, "Mode", ui.available_width() - 74.0);
                             Popup::menu(&r).show(|ui| {
-                                ui.set_width(210.0);
-                                if choice(ui, t, mode, "Talk", "Discuss without changing files", t.accent) { mode = true; }
-                                if choice(ui, t, !mode, "Code", "Work in the project", t.accent) { mode = false; }
+                                ui.set_width(285.0);
+                                if choice(ui, t, mode == Mode::Talk, "Talk", "Discuss without changing files", t.accent) { mode = Mode::Talk; }
+                                if choice(ui, t, mode == Mode::Code, "Code", "Work in the project", t.accent) { mode = Mode::Code; }
+                                if choice(ui, t, mode == Mode::Game, "Game development", "Parallel helpers, references, docs and assets", t.accent) { mode = Mode::Game; }
                             });
                         }
-                        if mode != s.cfg.talk {
-                            if !mode && self.project.1.is_none() {
-                                if let Some(p) = rfd::FileDialog::new().set_title("Choose the project to work on").pick_folder() {
-                                    e.move_to(&id, &p.to_string_lossy());
-                                    self.index(&e.sessions[si].cwd);
-                                }
+                        if mode != current {
+                            if mode != Mode::Talk && self.project.1.is_none() {
+                                let Some(p) = rfd::FileDialog::new().set_title("Choose the project to work on").pick_folder() else { return };
+                                e.move_to(&id, &p.to_string_lossy());
+                                if e.sessions[si].cfg.talk { return; }
+                                self.index(&e.sessions[si].cwd);
                             } else {
-                                e.set_talk(&id, mode);
+                                e.set_talk(&id, mode == Mode::Talk);
                             }
+                            e.sessions[si].cfg.game_development = mode == Mode::Game;
+                            if mode == Mode::Game { e.toast(crate::game_dev::DESCRIPTION, false); }
                             e.mark(&id);
                         }
                         if !self.team.is_empty() {
@@ -2081,7 +2092,7 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
         ui.horizontal_wrapped(|ui| {
             ui.label(txt("Skills", t, -1.5, t.muted));
             for (mode, label, tip) in [
-                (SkillMode::Auto, "On demand", "Search and load relevant skills as needed for this chat"),
+                (SkillMode::Auto, "Automatic", "Load project skills for each task and search for more when needed"),
                 (SkillMode::Provider, "Provider defaults", "Use the provider’s normal skills and Tandem suggestions"),
                 (SkillMode::Off, "Off", "Block Tandem skill discovery and loading for this model"),
             ] {

@@ -38,6 +38,15 @@ Keep Blender and Studio's Blender tab visible. Drag to orbit, use +/− to zoom,
 
 **Disconnect** stops the bridge and retains the last preview in memory. Changing chats clears it. Leaving the tab for over 12 seconds, loading a file or switching scenes can stop updates. To resume, copy the connection again and paste it into the intended Blender console.
 
+## Game development
+
+Choose **Game development** beside Talk and Code in the composer. On narrow layouts open the mode menu. The choice is saved with the chat and works with the existing team workflows. Switch to **Code** to return to regular project work. The Project panel shows browser availability, active helpers and project skills.
+
+- **Teamwork** asks native leads to use two to four helpers early when work can run in parallel. For qualifying requests such as feature implementation and improvements, a tool-enabled direct API lead automatically runs a gameplay review and an engineering review. These two extra provider requests count toward the ten-helper budget. The helpers see the request, without file tools or browsing. Use Code mode to avoid automatic calls.
+- **Research** instructs agents to look up references and read version-matched official documentation for improvements and unfamiliar behavior. With Browser access enabled, `browser_game_search` opens a Google search in the visible browser. Queries leave your machine. Agents are instructed to use generic public terms, inspect primary sources and cite what they used. Search and delegation by native clients depend on their tools and decisions.
+- **Assets** starts with existing project content. Agents can search for free resources and check the original license, attribution, redistribution and engine compatibility. The mode grants no new file, terminal or purchasing permissions.
+- **Skills** includes game disciplines even before the project has an engine manifest. Existing skill modes, sharing and project exclusions still apply.
+
 ## Parallel project work
 
 In project chats, Tandem asks each lead agent to split substantial independent work among
@@ -149,7 +158,8 @@ builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). 
 - **Steer** appears when one busy agent is targeted and the composer has a text draft. Tandem confirms delivery or preserves the correction for a later turn.
 - **Active skills** appear above the message box under the agent using them, newest first. Hover over a row to see whose library each skill came from. The row disappears when the agent releases its last skill.
 - **Skills used** appears beneath each finished reply that loaded skills. The names stay with the reply after the agent disables a skill or you reopen the chat. Older chats show names where successful tool calls were recorded.
-- **Skills** are set per chat and agent. Open the composer sliders and click a model. **On demand** lets the agent search with `skills_find`, activate a matching skill with `skill_toggle` and read supporting files with `skill_read`. You can remove active skills from the same menu. **Provider defaults** restores native discovery and suggestions. **Off** blocks Tandem skill access. Global exclusions and teammate sharing settings still apply.
+- **Project → Project skills** shows matches from installed, enabled libraries. Tandem uses project files, the shared brief, pinned messages and recent requests. Search to enable a skill or switch it off for this folder. Reset returns that skill to automatic selection. Active agents and their loaded skills appear here and in chat.
+- **Automatic** is the default skill mode in Code. Each turn can load up to three matching guides, with additional skills available through `skills_find`, `skill_toggle` and `skill_read`. Loaded guides appear on the reply and automatic activations clear after the turn. Skill contents are included in the selected model’s prompt. Change the mode in the model menu. **Provider defaults** keeps native discovery and suggestions. **Off** blocks Tandem skill access. Global exclusions and teammate sharing settings still apply.
 - Claude’s native slash commands require **Provider defaults**. Codex gets thread-local skill overrides. External ACP clients can still supply their own skills. Text-only API connections cannot call skill tools. Mode changes apply on the next turn and leave existing history intact.
 - **Reload** refreshes provider plugins and MCP servers after active turns with `/reload`. Use `/reload skills` to refresh the skill catalogue.
 

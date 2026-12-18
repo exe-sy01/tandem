@@ -102,6 +102,8 @@ pub struct Settings {
     pub share_context: bool,
 
     pub projects_root: String,
+    #[serde(default)]
+    pub project_skills: std::collections::HashMap<String, std::collections::BTreeMap<String, bool>>,
     pub project_presets: std::collections::HashMap<String, crate::project::Preset>,
     pub recent: Vec<String>,
     pub shell: String,
@@ -172,6 +174,7 @@ impl Default for Settings {
             strengths: Default::default(),
             share_context: true,
             projects_root: String::new(),
+            project_skills: Default::default(),
             project_presets: Default::default(),
             recent: vec![],
             shell: if cfg!(windows) { "powershell.exe".into() } else { "bash".into() },

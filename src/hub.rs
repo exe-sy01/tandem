@@ -50,11 +50,11 @@ impl Hub {
     }
 
     /// Server entry for one agent in one session.
-    pub fn entry(&self, session: &str, agent: Agent, peer: bool, browser: bool) -> Value {
+    pub fn entry(&self, session: &str, agent: Agent, peer: bool, browser: bool, game: bool) -> Value {
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         #[cfg(test)]
         let exe = std::env::var("TANDEM_TEST_BRIDGE").unwrap_or(exe);
-        let enabled = format!("w{}{}", if peer {"p"} else {""}, if browser {"b"} else {""});
+        let enabled = format!("w{}{}{}", if peer {"p"} else {""}, if browser {"b"} else {""}, if game && browser {"g"} else {""});
         let token = {
             let mut grants = self.grants.lock().unwrap();
             let grant = grants.entry((session.to_owned(), agent)).or_insert_with(|| Grant { token: String::new(), tools: String::new() });
@@ -168,6 +168,12 @@ pub fn tools(which: &str) -> Vec<Value> {
         x["_meta"] = json!({"anthropic/alwaysLoad": true});
     }
     if which.contains('b') {
+        if which.contains('g') {
+            v.push(t("browser_game_search", "Search the visible browser for game references, official documentation, free assets or resources. Use generic public terms, excluding project data. Inspect the result and original pages using browser_read and browser_click. Verify licenses.",
+                json!({"query":{"type":"string","maxLength":350},"kind":{"type":"string","enum":["documentation","references","assets","resources"]},
+                    "engine":{"type":"string","enum":["unreal","unity","godot","roblox","phaser","bevy","other"]}}),
+                &["query","kind"], false));
+        }
         let tab = || json!({"type":"string","description":"Tab ID from the browser snapshot. Omit to use the active tab."});
         let reference = || json!({"type":"string","description":"Stable element reference from browser_read. Prefer this over a legacy element number."});
         v.push(t("browser_open", "Open a URL in the built-in browser the user is watching, and return the page text.", json!({"url":{"type":"string"}}), &["url"], false));
@@ -285,7 +291,7 @@ mod tests {
     fn token_is_required_and_calls_round_trip() {
         let (tx, rx) = channel();
         let h = Hub::start(tx).unwrap();
-        let entry = h.entry("s", Agent::Codex, true, false);
+        let entry = h.entry("s", Agent::Codex, true, false, false);
         let token = &entry["env"]["TANDEM_TOKEN"];
         let bad = forward(h.port, json!({"token":"nope","session":"s","agent":"Claude","tool":"tell_partner","args":{}}));
         assert!(bad["error"].is_string());

@@ -145,12 +145,7 @@ impl Claude {
         let _ = self.write(&json!({"type":"control_request","request_id":format!("t{}", self.seq),"request":req}));
     }
     pub fn prompt(&self, text: &str, images: &[String]) -> Result<(), String> {
-        let mut content = vec![];
-        for p in images {
-            if let Some((mime, data)) = load_image(p) {
-                content.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
-            }
-        }
+        let mut content = crate::attachments::blocks(images, crate::attachments::Format::Anthropic)?;
         content.push(json!({"type":"text","text":text}));
         self.write(&json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null,"session_id":""}))
     }
@@ -202,20 +197,6 @@ pub fn answer_labels(q: &Question) -> Vec<String> {
         v.push(q.other.trim().to_string());
     }
     v
-}
-
-pub fn load_image(path: &str) -> Option<(&'static str, String)> {
-    use base64::Engine;
-    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => return None,
-    };
-    let b = std::fs::read(path).ok().filter(|b| b.len() < 5_000_000)?;
-    Some((mime, base64::engine::general_purpose::STANDARD.encode(b)))
 }
 
 pub struct Parser {

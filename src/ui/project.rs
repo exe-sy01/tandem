@@ -70,6 +70,9 @@ pub struct ProjectPanel {
     review_key: Option<(String, u64)>,
     snapshots: Vec<(String, usize)>,
     skill_query: String,
+    skills: Vec<crate::engine::SkillChoice>,
+    skills_at: Option<std::time::Instant>,
+    skills_session: String,
 }
 
 impl ProjectPanel {
@@ -94,6 +97,8 @@ impl ProjectPanel {
         let id = s.id.clone();
         let cwd = &s.cwd;
         if self.folder != *cwd {
+            self.skills_at = None;
+            self.skill_query.clear();
             self.folder.clone_from(cwd);
             self.preset_key = crate::project::key(cwd);
         }
@@ -116,9 +121,24 @@ impl ProjectPanel {
             });
         });
         ui.add_space(2.);
+        if s.cfg.game_development && !s.cfg.talk {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(strong("Game development", t, -0.5)).on_hover_text(crate::game_dev::DESCRIPTION);
+                let helpers: usize = s.run.iter().map(|r| r.subs.len()).sum();
+                ui.label(txt(format!("{helpers} helpers active"), t, -1., t.muted));
+                ui.label(txt(if engine.set.browser_tools { "Web research on" } else { "Browser access off" },
+                    t, -1., if engine.set.browser_tools { t.good } else { t.warn }));
+            });
+        }
         let mut run = None;
         let mut import = false;
         let mut toggle_index = false;
+        let mut skill_change = None;
+        if self.skills_session != id {
+            self.skill_query.clear();
+            self.skills_at = None;
+            self.skills_session.clone_from(&id);
+        }
         let progress = engine.indexing.get(&crate::snap::folder_key(cwd));
         let mut save_error = None;
         ui.horizontal_wrapped(|ui| {
@@ -150,6 +170,55 @@ impl ProjectPanel {
                             ui.add(Label::new(RichText::new(value).monospace()).wrap());
                         }
                     }
+                });
+                ui.separator();
+            }
+            if !s.cfg.talk {
+                if self.skills_at.is_none_or(|at| at.elapsed().as_secs() >= 2) {
+                    self.skills = engine.project_skill_choices(i, None, &self.skill_query);
+                    self.skills_at = Some(std::time::Instant::now());
+                }
+                let enabled = self.skills.iter().filter(|x| x.enabled()).count();
+                disclosure(ui, t, "Project skills", Some(enabled), true, |ui| {
+                    ui.label(txt("Automatic mode loads up to 3 skills per task.", t, -1., t.muted));
+                    for a in Agent::ALL {
+                        let active = &s.cfg.of(a).active_skills;
+                        if !active.is_empty() {
+                            let names = active.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(" · ");
+                            ui.add(Label::new(txt(format!("{}  {names}", a.name()), t, -1., t.agent(a))).truncate()).on_hover_text(names);
+                        }
+                    }
+                    if ui.add(TextEdit::singleline(&mut self.skill_query).hint_text("Search installed skills to add").desired_width(f32::INFINITY)).changed() {
+                        self.skills_at = None;
+                        ui.ctx().request_repaint();
+                    }
+                    if self.skills.is_empty() {
+                        ui.label(txt(if self.skill_query.is_empty() { "Add a project brief or search for skills." } else { "No matching skills." }, t, -1., t.muted));
+                    }
+                    ScrollArea::vertical().id_salt(("skill-list", &id, &self.skill_query)).max_height(165.).auto_shrink([false, true])
+                        .show_rows(ui, t.size + 10., self.skills.len(), |ui, range| {
+                            for n in range {
+                                let skill = &self.skills[n];
+                                let row = &skill.row;
+                                ui.push_id(&row.name, |ui| ui.horizontal(|ui| {
+                                    let mut on = skill.enabled();
+                                    if toggle(ui, t, &mut on, &row.name).on_hover_text("Enable or disable for this project").changed() {
+                                        skill_change = Some((row.name.clone(), Some(on)));
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if skill.choice.is_some() {
+                                            if ui.small_button("Reset").on_hover_text("Restore automatic selection").clicked() {
+                                                skill_change = Some((row.name.clone(), None));
+                                            }
+                                        } else {
+                                            ui.label(txt(skill.reason, t, -2., t.muted));
+                                        }
+                                        ui.add(Label::new(txt(&row.name, t, -1., if on { t.text } else { t.muted })).truncate())
+                                            .on_hover_text(format!("{} · {}\n{}", row.name, row.agent.name(), row.desc));
+                                    });
+                                }));
+                            }
+                        });
                 });
                 ui.separator();
             }
@@ -200,21 +269,11 @@ impl ProjectPanel {
                     });
                 }
             });
-            ui.separator();
-            disclosure(ui, t, "Skills", None, true, |ui| {
-                ui.add(TextEdit::singleline(&mut self.skill_query).hint_text("Find skills for a task").desired_width(f32::INFINITY));
-                if self.skill_query.trim().is_empty() { return; }
-                let mut found = false;
-                for agent in engine.team() {
-                    for skill in engine.relevant_skills(i, agent, &self.skill_query, 5) {
-                        found = true;
-                        ui.label(strong(format!("{} · {}", skill.name, agent.name()), t, -1.0)).on_hover_text(&skill.path);
-                        ui.label(txt(&skill.desc, t, -1.0, t.muted));
-                    }
-                }
-                if !found { ui.label(txt("No matching enabled skills.", t, -1.0, t.muted)); }
-            });
         });
+        if let Some((name, enabled)) = skill_change {
+            engine.set_project_skill(i, &name, enabled);
+            self.skills_at = None;
+        }
         if toggle_index { engine.toggle_index(i); }
         if let Some(error) = save_error { engine.toast(error, true); }
         if let Some(n) = run { engine.run_verified_check(i, &self.snapshot, n); }

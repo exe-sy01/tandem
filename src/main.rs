@@ -3,6 +3,7 @@
 mod acp;
 mod api;
 mod api_files;
+mod attachments;
 mod browser;
 mod catalog;
 mod claude;
@@ -10,6 +11,7 @@ mod copies;
 mod diagram;
 mod codex;
 mod engine;
+mod game_dev;
 mod hub;
 mod model;
 mod mcp_share;

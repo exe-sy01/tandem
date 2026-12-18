@@ -3,13 +3,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
 // Exercise both wire formats over HTTP, including the next request after a real Tandem tool result.
-fn exchange(agent: Agent) {
+fn exchange(agent: Agent, game: bool) {
     let anthropic = agent == Agent::Anthropic;
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
     let endpoint = Box::leak(Box::new(Provider { agent, name: "Fixture", base: Box::leak(base.into_boxed_str()), env: "TANDEM_FIXTURE" }));
     let worker = std::thread::spawn(move || {
-        for step in 0..2 {
+        let helpers = if game { 2 } else { 0 };
+        for n in 0..2 + helpers {
             let (mut socket, _) = server.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
             let mut reader = BufReader::new(&socket);
@@ -36,15 +37,30 @@ fn exchange(agent: Agent) {
             let body: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(body["model"], "fixture-model");
             let msg = body["messages"].as_array().unwrap().last().unwrap();
+            if n < helpers {
+                assert!(body.get("tools").is_none());
+                assert!(msg["content"].as_str().unwrap().contains("Improve the lighting"));
+                let response = if anthropic {
+                    json!({"content":[{"type":"text","text":"helper finding"}]})
+                } else {
+                    json!({"choices":[{"message":{"role":"assistant","content":"helper finding"}}]})
+                }.to_string();
+                write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",response.len()).unwrap();
+                continue;
+            }
+            let step = n - helpers;
+            if step == 0 {
+                let text = msg["content"].as_str().unwrap();
+                assert!(text.ends_with("hello"));
+                assert_eq!(text.matches("helper finding").count(), helpers);
+            }
             let response = match (anthropic, step) {
                 (true, 0) => {
-                    assert_eq!(msg["content"],"hello");
                     assert_eq!(body["system"],"system");
                     assert_eq!(body["tools"][0]["name"], "workspace_status");
                     json!({"content":[{"type":"tool_use","name":"workspace_status","id":"call-1","input":{}}]})
                 }
                 (false, 0) => {
-                    assert_eq!(msg["content"],"hello");
                     assert_eq!(body["messages"][0]["role"],"system");
                     assert_eq!(body["tools"][0]["function"]["name"],"workspace_status");
                     json!({"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"workspace_status","arguments":"{}"}}]}}]})
@@ -74,10 +90,10 @@ fn exchange(agent: Agent) {
         provider: endpoint,
         model: "fixture-model".into(),
         system: "system".into(),
-        history: vec![],
+        history: vec![], game_briefs: if game { crate::game_dev::briefs("Improve the lighting") } else { vec![] },
         prompt: "hello".into(),
         images: vec![],
-        tools: vec![tool],
+        tools: if game { vec![tool, analysis_tool()] } else { vec![tool] },
         session: "test".into(),
         run: 7,
         tx,
@@ -104,11 +120,17 @@ fn exchange(agent: Agent) {
 
 #[test]
 fn direct_chat_completions_calls_workspace_tool() {
-    exchange(Agent::OpenAI);
+    exchange(Agent::OpenAI, false);
 }
 #[test]
 fn direct_anthropic_messages_calls_workspace_tool() {
-    exchange(Agent::Anthropic);
+    exchange(Agent::Anthropic, false);
+}
+
+#[test]
+fn game_mode_sends_both_analyses_to_the_lead() {
+    exchange(Agent::OpenAI, true);
+    exchange(Agent::Anthropic, true);
 }
 
 #[test]
@@ -119,7 +141,7 @@ fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
         let provider = Box::leak(Box::new(Provider { agent, name: "fixture", base: Box::leak(base.into_boxed_str()), env: "TEST" }));
         let (tx, rx) = mpsc::channel();
         let turn = Turn {
-            provider, model: "fixture".into(), system: "parent only".into(), history: vec![],
+            provider, model: "fixture".into(), system: "parent only".into(), history: vec![], game_briefs: vec![],
             prompt: "parent only".into(), images: vec![], tools: vec![analysis_tool()], session: "s".into(), run: 7, tx,
         };
         assert_eq!(analysis_tool()["inputSchema"]["properties"]["briefs"]["maxItems"], 10);

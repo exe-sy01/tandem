@@ -8,6 +8,8 @@ mod studio;
 pub mod md;
 pub mod prefs;
 mod project;
+#[cfg(test)]
+pub(crate) use project::ProjectPanel;
 pub mod termview;
 pub mod theme;
 pub mod usage;

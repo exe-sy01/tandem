@@ -118,6 +118,10 @@ impl Engine {
     pub(super) fn project_context(&self, i: usize, agent: Agent, prompt: &str) -> String {
         let session = &self.sessions[i];
         let mut text = String::new();
+        if session.cfg.game_development && !session.cfg.talk {
+            let hint = crate::game_dev::engine_hint(&session.cwd);
+            if !hint.is_empty() { text += &format!("Project engine detected from local metadata: {hint}. Match documentation and asset compatibility to this version.\n"); }
+        }
         if !session.cfg.talk && !self.set.api_text_only.contains(&agent)
             && crate::snap::index::available(&session.cwd_of(agent)) {
             text += "Use project_index to find relevant paths on demand. The saved list may be stale. Verify current files before editing.\n";
@@ -166,13 +170,20 @@ impl Engine {
         (!s.cfg.talk && !s.cwd.trim().is_empty() && !util::is_talk_dir(&s.cwd)).then(|| super::memory::Book::open(&crate::project::key(&s.cwd)))
     }
 
-    fn skill_sources(&self, agent: Agent, shared: bool) -> Vec<Agent> {
+    pub(super) fn skill_sources(&self, agent: Agent, shared: bool) -> Vec<Agent> {
         let mut team = vec![agent];
         if shared && self.set.share_mcp { team.extend(self.mates(agent)); }
         team
     }
 
     fn skill_allowed(&self, i: usize, row: &SkillRow) -> bool {
+        if !self.set.project_skills.is_empty()
+            && self.set.project_skills.get(&crate::project::key(&self.sessions[i].cwd))
+                .and_then(|prefs| prefs.get(&row.name.to_lowercase())) == Some(&false) { return false; }
+        self.in_scope(i, row)
+    }
+
+    pub(super) fn in_scope(&self, i: usize, row: &SkillRow) -> bool {
         if !row.enabled || row.path.is_empty() { return false; }
         if row.scope != "project" { return true; }
         let project = crate::project::key(&self.sessions[i].cwd);
@@ -182,7 +193,9 @@ impl Engine {
     pub fn relevant_skills(&self, i: usize, agent: Agent, query: &str, max: usize) -> Vec<&SkillRow> {
         let words = skill_words(query);
         if query.trim().is_empty() { return Vec::new(); }
-        let mut matches = self.skills[agent.i()].iter().filter(|row| self.skill_allowed(i, row)).filter_map(|row| {
+        let prefs = self.set.project_skills.get(&crate::project::key(&self.sessions[i].cwd));
+        let mut matches = self.skills[agent.i()].iter().filter(|row| self.in_scope(i, row)
+            && prefs.and_then(|p| p.get(&row.name.to_lowercase())) != Some(&false)).filter_map(|row| {
             if row.name.eq_ignore_ascii_case(query.trim()) { return Some((usize::MAX, row)); }
             let names = skill_words(&row.name);
             let descriptions = skill_words(&row.desc);
@@ -378,6 +391,9 @@ impl Engine {
                 let files: Vec<String> = walkdir_files(&dir, 40);
                 if !active.iter().any(|k| k.path == row.path) {
                     active.push(ActiveSkill { name: row.name.clone(), path: row.path.clone(), source: row.agent });
+                }
+                if tool == "skill_toggle" {
+                    self.sessions[i].run[agent.i()].auto_paths.retain(|p| p != &row.path);
                 }
                 self.sessions[i].run[agent.i()].record_skill(&row.name);
                 json!({"name":row.name,"active":true,"from":row.agent.name(),"folder":dir.to_string_lossy(),"content":util::clip(&text, 40_000),"files":files})

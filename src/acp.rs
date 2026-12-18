@@ -1,6 +1,6 @@
 //! Drives agents that speak the Agent Client Protocol: Grok (`grok agent stdio`) and Cursor (`agent acp`).
 //! One process serves one chat.
-use crate::claude::{answer_labels, front_matter, load_image, mcp_target};
+use crate::claude::{answer_labels, front_matter, mcp_target};
 use crate::hub::PEER_TOOLS;
 use crate::model::*;
 use crate::util;
@@ -325,7 +325,7 @@ impl Acp {
 
     pub fn prompt(&mut self, text: &str, images: &[String]) -> Result<(), String> {
         let mut blocks = vec![json!({"type":"text","text":text})];
-        blocks.extend(images.iter().filter_map(|i| load_image(i)).map(|(m, d)| json!({"type":"image","mimeType":m,"data":d})));
+        blocks.extend(crate::attachments::blocks(images, crate::attachments::Format::Acp)?);
         let mut l = self.link.lock().unwrap();
         if let Some(error) = &l.startup_error { return Err(error.clone()); }
         l.waiting = Some(blocks);

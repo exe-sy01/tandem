@@ -756,6 +756,11 @@ impl Worker {
                 }
                 Ok(self.after_action(caller))
             }
+            "browser_game_search" => {
+                let url = crate::game_dev::search_url(a).map_err(|e| BrowserError::new("invalid_input", e))?;
+                self.navigate(&url).map_err(|e| BrowserError::new("navigation_failed", e))?;
+                Ok(self.after_action(caller))
+            }
             "browser_open" => {
                 let url = a["url"].as_str().ok_or_else(|| BrowserError::new("invalid_input", "url is required."))?;
                 self.navigate(url).map_err(|e| BrowserError::new("navigation_failed", e))?;

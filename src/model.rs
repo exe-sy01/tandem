@@ -410,6 +410,7 @@ pub struct SessionCfg {
     pub copies: Vec<crate::copies::Copy>,
     /// A conversation, as in the agents' own chat apps, rather than work on code.
     pub talk: bool,
+    pub game_development: bool,
 }
 fn connection_configs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[AgentCfg; N - 4], D::Error> {
     let mut configs: [AgentCfg; N - 4] = fill(d)?;
@@ -435,6 +436,7 @@ impl Default for SessionCfg {
             lead: Agent::Claude,
             pinned: vec![],
             talk: false,
+            game_development: false,
             forked: false,
             separate: false,
             copies: vec![],
