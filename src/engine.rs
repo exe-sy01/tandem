@@ -22,6 +22,8 @@ mod planning;
 pub use planning::PlanTask;
 #[path = "project_engine.rs"]
 mod project_engine;
+#[path = "linked_sessions.rs"]
+mod linked_sessions;
 #[path = "skill_routing.rs"]
 mod skill_routing;
 pub(crate) use skill_routing::SkillChoice;
@@ -396,7 +398,9 @@ impl Session {
             if let (Some(o), Body::Artifact { id, title, kind }) = (it.author.agent(), &it.body) {
                 if o != a && self.delivered[a.i()].insert(it.id.clone()) {
                     let ext = crate::project::Artifact::extension(kind).unwrap_or("txt");
-                    let body = std::fs::read_to_string(util::data_dir().join("artifacts").join(format!("{id}.{ext}"))).ok().filter(|b| b.len() < 5000 && matches!(kind.as_str(), "mermaid" | "diagram" | "markdown" | "text"));
+                    let body = matches!(kind.as_str(), "mermaid" | "diagram" | "markdown" | "text")
+                        .then(|| std::fs::read_to_string(util::data_dir().join("artifacts").join(format!("{id}.{ext}"))).ok())
+                        .flatten().filter(|b| b.len() < 5000);
                     parts.push(match body {
                         Some(b) => format!("[{} published \"{title}\" ({kind}), id {id}]\n{b}", o.name()),
                         None => format!("[{} published \"{title}\" ({kind}), id {id}. Read it with artifact_read.]", o.name()),
@@ -1903,6 +1907,15 @@ impl Engine {
             system += &unity_note(&self.sessions[i].cwd_of(a));
         }
         let in_plan = self.sessions[i].run[a.i()].planning;
+        if !self.set.api_text_only.contains(&a) {
+            if !talk {
+                system += "\nIf the user asks to split off work, or a large independent task would benefit from a separate conversation, use propose_session. This is optional. Include the relevant project context, scope, files to avoid and verification in a standalone brief. The new chat has no prior transcript. Only the user can start it. Do not wait for approval, duplicate that task, split small chores or claim it is already running. Continue unrelated work in this chat.";
+                system += "\nWhen the user wants to see a screenshot or visual result, use send_screenshot with a project-relative PNG or JPEG path. Capture or render a real image first if needed, using available tools. Never paste base64 or claim to have sent an image unless the tool succeeded.";
+            }
+            if self.set.browser_tools && (!in_plan || a.api().is_none()) {
+                system += "\nTo show the user a page, verify the active tab and use browser_send_screenshot. browser_screenshot only returns an image to you. Exclude unrelated private information.";
+            }
+        }
         let mut effective = self.sessions[i].cfg.of(a).clone();
         let game = !talk && self.sessions[i].cfg.game_development;
         if game {
@@ -2319,6 +2332,15 @@ impl Engine {
             Msg::CodexReply { tag, result } => self.codex_reply(tag, result),
             Msg::Global(g) => self.global(g),
             Msg::Hub(r) => self.hub_call(r),
+            Msg::BrowserScreenshot { request: r, turn, data } => {
+                let title = r.args["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Browser screenshot");
+                let result = self.idx(&r.session).filter(|&i| {
+                    let run = &self.sessions[i].run[r.agent.i()];
+                    self.set.browser_tools && !run.stopping && run.turn_no() == turn && self.sessions[i].busy(r.agent)
+                }).ok_or_else(|| "The turn ended or browser tools were disabled.".to_string())
+                    .and_then(|i| self.publish_screenshot(i, r.agent, title, &data));
+                let _ = r.reply.send(result.unwrap_or_else(|error| json!({"error":error})));
+            }
             Msg::ApiTool { run, request } => {
                 if let Some(i) = self.idx(&request.session).filter(|&i| self.sessions[i].busy(request.agent) && self.sessions[i].run[request.agent.i()].run == run) {
                     if request.tool == "project_terminal" {
@@ -3671,6 +3693,11 @@ impl Engine {
         }
         let Some(i) = self.idx(&r.session) else { return no("This chat no longer exists.") };
         match r.tool.as_str() {
+            "propose_session" => {
+                let result = self.propose_session(i, r.agent, &r.args).unwrap_or_else(|error| json!({"error":error}));
+                let _ = r.reply.send(result);
+                return;
+            }
             "project_index" => {
                 let s = &self.sessions[i];
                 let a = r.agent;
@@ -3715,7 +3742,7 @@ impl Engine {
                 let _ = r.reply.send(result);
                 return;
             }
-            "artifact_create" | "artifact_list" | "artifact_read" | "skills_find" | "skill_read" | "skill_toggle" | "check_results"
+            "send_screenshot" | "artifact_create" | "artifact_list" | "artifact_read" | "skills_find" | "skill_read" | "skill_toggle" | "check_results"
             | "memory_save" | "memory_recall" | "memory_forget" => {
                 let result = self.project_tool(i, r.agent, &r.tool, &r.args).unwrap_or_else(|error| json!({"error":error,"code":"project_tool_error"}));
                 let _ = r.reply.send(result);
@@ -3753,7 +3780,33 @@ impl Engine {
             }
             self.show = Some("browser".into());
             let caller = format!("{}:{}", r.session, r.agent.name());
+            let turn = self.sessions[i].run[r.agent.i()].turn_no();
             match self.open_browser() {
+                Ok(b) if r.tool == "browser_send_screenshot" => {
+                    let (capture, result) = std::sync::mpsc::channel();
+                    if !b.send(browser::Cmd::Tool("browser_screenshot".into(), r.args.clone(), caller, capture)) {
+                        self.browser = None;
+                        return no("The browser closed. Try again.");
+                    }
+                    // Keep the engine responsive during capture. Only metadata goes back to the agent.
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        use base64::Engine as _;
+                        let response = result.recv_timeout(Duration::from_secs(65));
+                        match response {
+                            Ok(v) if v.get("error").is_some() => { let _ = r.reply.send(v); }
+                            Ok(v) => {
+                                let encoded = v["image"].as_str().unwrap_or("");
+                                if let Ok(data) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                                    let _ = tx.send(Msg::BrowserScreenshot { request:r, turn, data });
+                                } else {
+                                    let _ = r.reply.send(json!({"error":"Invalid browser screenshot."}));
+                                }
+                            }
+                            Err(_) => { let _ = r.reply.send(json!({"error":"Browser capture did not finish."})); }
+                        }
+                    });
+                }
                 Ok(b) => {
                     let reply = r.reply.clone();
                     if !b.send(browser::Cmd::Tool(r.tool, r.args, caller, r.reply)) {
@@ -4154,11 +4207,11 @@ pub fn spawn(engine: Arc<Mutex<Engine>>, rx: Receiver<Msg>, wake: Arc<dyn Fn() +
 }
 
 #[cfg(test)]
-pub(in crate::engine) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    fn engine() -> (Engine, Receiver<Msg>, String) {
+    pub(crate) fn engine() -> (Engine, Receiver<Msg>, String) {
         let (tx, rx) = channel();
         let dir = std::env::temp_dir().join(format!("tandem-e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4188,6 +4241,41 @@ pub(in crate::engine) mod tests {
         e.sessions.push(s);
         (e, rx, "s".into())
     }
+    #[test]
+    fn browser_screenshot_only_publishes_in_the_requesting_turn() {
+        let (mut e, _rx, session) = engine();
+        let agent = Agent::Claude;
+        work(&mut e, agent);
+        e.sessions[0].run[agent.i()].turn_no = 8;
+        e.set.browser_tools = true;
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut data).encode_image(&image::RgbImage::new(64, 32)).unwrap();
+        let capture = |e: &mut Engine, turn| {
+            let (reply, rx) = channel();
+            let request = HubReq { session: session.clone(), agent, tool: "browser_send_screenshot".into(),
+                args: json!({"title":"Page preview"}), reply };
+            e.handle(Msg::BrowserScreenshot { request, turn, data: data.clone() });
+            rx.try_recv().unwrap()
+        };
+        assert!(capture(&mut e, 7)["error"].is_string());
+        e.set.browser_tools = false;
+        assert!(capture(&mut e, 8)["error"].is_string());
+        assert!(e.sessions[0].items.is_empty() && e.sessions[0].work.artifacts.is_empty());
+
+        e.set.browser_tools = true;
+        let receipt = capture(&mut e, 8);
+        let artifact = e.store.sessions().unwrap().remove(0).work.unwrap().artifacts.remove(0);
+        assert_eq!(receipt["structured"]["id"], artifact.id);
+        assert!(receipt.get("image").is_none());
+        let items = e.store.items(&session).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].author, items[0].turn), (agent.author(), 8));
+        assert!(matches!(&items[0].body, Body::Artifact { id, title, kind }
+            if *id == artifact.id && title == "Page preview" && kind == "jpeg"));
+        assert_eq!(std::fs::read(artifact.path()).unwrap(), data);
+        std::fs::remove_file(artifact.path()).unwrap();
+    }
+
     fn say(e: &mut Engine, a: Agent, t: &str) {
         e.event(0, a, Ev::TextDone { id: uuid::Uuid::new_v4().to_string(), text: t.into() });
     }

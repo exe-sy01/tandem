@@ -68,7 +68,7 @@ fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn resolve(root: &Path, name: &str, create: bool) -> Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, name: &str, create: bool) -> Result<PathBuf> {
     ensure!(root.is_absolute() && root.is_dir(), "No project folder");
     let root = root.canonicalize()?;
     let mut path = root.clone();

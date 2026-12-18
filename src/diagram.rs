@@ -257,6 +257,7 @@ struct Placed {
     rects: Vec<Rect>,
     size: Vec2,
     back: Vec<bool>,
+    across: bool,
 }
 
 #[cfg(test)]
@@ -306,7 +307,7 @@ fn layering(d: &Diagram) -> (Vec<usize>, Vec<bool>) {
     (layer, back)
 }
 
-fn place(ui: &Ui, t: &Theme, d: &Diagram, font: &FontId) -> (Placed, Vec<std::sync::Arc<Galley>>) {
+fn place(ui: &Ui, t: &Theme, d: &Diagram, font: &FontId, width: f32) -> (Placed, Vec<std::sync::Arc<Galley>>) {
     let (layer, back) = layering(d);
     let deep = layer.iter().copied().max().unwrap_or(0) + 1;
     let mut rows: Vec<Vec<usize>> = vec![vec![]; deep];
@@ -341,7 +342,7 @@ fn place(ui: &Ui, t: &Theme, d: &Diagram, font: &FontId) -> (Placed, Vec<std::sy
             }
         }
     }
-    let wrap = if d.across { 150.0 } else { 170.0 };
+    let wrap = (width - 28.0).clamp(72.0, if d.across { 150.0 } else { 170.0 });
     let galleys: Vec<_> = d.nodes.iter().map(|n| ui.fonts_mut(|f| f.layout(n.label.clone(), font.clone(), t.text, wrap))).collect();
     let size = |v: usize| {
         let g = galleys[v].size();
@@ -353,34 +354,41 @@ fn place(ui: &Ui, t: &Theme, d: &Diagram, font: &FontId) -> (Placed, Vec<std::sy
         }
         s
     };
-    let (gap_row, gap_col) = if d.across { (70.0, 22.0) } else { (52.0, 26.0) };
+    // Prefer the requested direction. A long chain can turn down in a narrow
+    // chat, while many parallel nodes often fit better from left to right.
+    let lanes = back.iter().filter(|b| **b).count() as f32;
+    let extra = if lanes > 0.0 { 22.0 + 12.0 * lanes } else { 0.0 };
+    let across_w = rows.iter().map(|r| r.iter().map(|v| size(*v).x).fold(0.0, f32::max)).sum::<f32>()
+        + 70.0 * (deep - 1) as f32;
+    let down_w = rows.iter().map(|r| r.iter().map(|v| size(*v).x).sum::<f32>() + 26.0 * r.len().saturating_sub(1) as f32)
+        .fold(0.0, f32::max) + extra;
+    let requested_w = if d.across { across_w } else { down_w };
+    let across = if requested_w <= width { d.across } else { across_w < down_w };
+    let (gap_row, gap_col) = if across { (70.0, 22.0) } else { (52.0, 26.0) };
     let mut rects = vec![Rect::NOTHING; d.nodes.len()];
     // How much room each layer needs along and across.
-    let span: Vec<f32> = rows.iter().map(|r| r.iter().map(|v| if d.across { size(*v).y } else { size(*v).x }).sum::<f32>() + gap_col * r.len().saturating_sub(1) as f32).collect();
+    let span: Vec<f32> = rows.iter().map(|r| r.iter().map(|v| if across { size(*v).y } else { size(*v).x }).sum::<f32>() + gap_col * r.len().saturating_sub(1) as f32).collect();
     let widest = span.iter().copied().fold(0.0, f32::max);
     let mut along = 0.0;
-    for r in &rows {
-        let thick = r.iter().map(|v| if d.across { size(*v).x } else { size(*v).y }).fold(0.0, f32::max);
-        let total = r.iter().map(|v| if d.across { size(*v).y } else { size(*v).x }).sum::<f32>() + gap_col * r.len().saturating_sub(1) as f32;
+    for (r, total) in rows.iter().zip(span) {
+        let thick = r.iter().map(|v| if across { size(*v).x } else { size(*v).y }).fold(0.0, f32::max);
         let mut at = (widest - total) / 2.0;
         for v in r {
             let s = size(*v);
-            let rect = if d.across {
+            let rect = if across {
                 Rect::from_min_size(pos2(along + (thick - s.x) / 2.0, at), s)
             } else {
                 Rect::from_min_size(pos2(at, along + (thick - s.y) / 2.0), s)
             };
             rects[*v] = rect;
-            at += if d.across { s.y } else { s.x } + gap_col;
+            at += if across { s.y } else { s.x } + gap_col;
         }
         along += thick + gap_row;
     }
     let along = (along - gap_row).max(0.0);
     // Room beside the flow for the lines that go back.
-    let lanes = back.iter().filter(|b| **b).count() as f32;
-    let extra = if lanes > 0.0 { 22.0 + 12.0 * lanes } else { 0.0 };
-    let size = if d.across { vec2(along, widest + extra) } else { vec2(widest + extra, along) };
-    (Placed { rects, size, back }, galleys)
+    let size = if across { vec2(along, widest + extra) } else { vec2(widest + extra, along) };
+    (Placed { rects, size, back, across }, galleys)
 }
 
 fn tone(t: &Theme, group: Option<&str>, d: &Diagram) -> Color32 {
@@ -426,15 +434,20 @@ fn exit(r: Rect, toward: Pos2, across: bool, out: bool) -> Pos2 {
 
 pub fn show(ui: &mut Ui, t: &Theme, d: &Diagram) {
     let font = t.f(-1.0);
-    let (p, galleys) = place(ui, t, d, &font);
-    let pad = 14.0;
+    let pad = if d.nodes.iter().any(|n| n.group.is_some()) { 28.0 } else { 14.0 };
+    let avail = ui.available_width().max(1.0);
+    let (p, galleys) = place(ui, t, d, &font, avail - 2.0 * pad);
     let need = p.size + Vec2::splat(pad * 2.0);
-    let avail = ui.available_width();
+    let scale = (avail / need.x).min(1.0);
+    let (view, _) = ui.allocate_exact_size(vec2(avail, need.y * scale), Sense::hover());
+    let rect = Rect::from_min_size(view.min, view.size() / scale);
+    let transform = emath::TSTransform::new(view.min.to_vec2() * (1.0 - scale), scale);
     let draw = |ui: &mut Ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(need.x.max(avail), need.y), Sense::hover());
         let off = rect.min.to_vec2() + vec2(pad + ((rect.width() - need.x) / 2.0).max(0.0), pad);
         let r = |v: usize| p.rects[v].translate(off);
-        let painter = ui.painter_at(rect.expand(2.0));
+        let mut painter = ui.painter().clone();
+        // The visual transform scales clip rectangles along with the shapes.
+        painter.set_clip_rect(transform.inverse() * view.intersect(ui.clip_rect()));
         // Groups behind everything.
         let mut groups: Vec<&str> = d.nodes.iter().filter_map(|n| n.group.as_deref()).collect();
         groups.sort();
@@ -458,7 +471,7 @@ pub fn show(ui: &mut Ui, t: &Theme, d: &Diagram) {
             let pts = if p.back[k] {
                 // Back round the outside, beside everything else.
                 lane += 12.0;
-                if d.across {
+                if p.across {
                     let (a, b) = (ra.center_bottom(), rb.center_bottom());
                     let y = edge.bottom() + 10.0 + lane;
                     curve(a, pos2(a.x, y), pos2(b.x, y), b)
@@ -468,7 +481,7 @@ pub fn show(ui: &mut Ui, t: &Theme, d: &Diagram) {
                     curve(a, pos2(x, a.y), pos2(x, b.y), b)
                 }
             } else {
-                bezier(exit(ra, rb.center(), d.across, true), exit(rb, ra.center(), d.across, false), d.across)
+                bezier(exit(ra, rb.center(), p.across, true), exit(rb, ra.center(), p.across, false), p.across)
             };
             if e.dashed {
                 painter.extend(Shape::dashed_line(&pts, Stroke::new(1.4, line), 5.0, 4.0));
@@ -516,10 +529,21 @@ pub fn show(ui: &mut Ui, t: &Theme, d: &Diagram) {
             painter.galley(b.center() - g.size() / 2.0, g, t.text);
         }
     };
-    if need.x > avail {
-        ScrollArea::horizontal().id_salt(ui.next_auto_id()).show(ui, draw);
+    if scale < 1.0 {
+        ui.new_child(UiBuilder::new().max_rect(view)).with_visual_transform(transform, draw);
     } else {
         draw(ui);
+    }
+    if scale < 0.8 {
+        CollapsingHeader::new("Read diagram as text").id_salt(ui.next_auto_id()).show(ui, |ui| {
+            for (i, node) in d.nodes.iter().enumerate() {
+                ui.add(Label::new(RichText::new(&node.label).font(t.b(-1.0))).wrap());
+                for edge in d.edges.iter().filter(|e| e.from == i) {
+                    let arrow = if edge.arrow { "→" } else { "—" };
+                    ui.add(Label::new(format!("{} {arrow} {}", edge.label, d.nodes[edge.to].label)).wrap());
+                }
+            }
+        });
     }
 }
 
@@ -530,6 +554,23 @@ fn mix_fill(t: &Theme, col: Color32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagrams_reflow_before_reducing_text_size() {
+        let chain = Diagram::from_mermaid("flowchart LR\nA --> B --> C --> D").unwrap();
+        let branches = Diagram::from_mermaid("flowchart TD\nA --> B & C & D & E").unwrap();
+        let t = Theme::new(&crate::settings::Settings::default());
+        let mut output = Context::default().run_ui(Default::default(), |ui| {
+            for d in [&chain, &branches] {
+                let (wide, _) = place(ui, &t, d, &t.f(-1.0), 600.0);
+                assert_eq!(wide.across, d.across);
+                let (narrow, _) = place(ui, &t, d, &t.f(-1.0), 240.0);
+                assert_ne!(narrow.across, d.across);
+                assert!(narrow.size.x <= 240.0);
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn reads_mermaid_flowcharts() {

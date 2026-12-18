@@ -342,7 +342,7 @@ impl ProjectPanel {
             Ok(data) if matches!(a.kind.as_str(), "png" | "jpeg") => {
                 match image::load_from_memory(&data) {
                     Ok(image) => {
-                        let image = image.to_rgba8();
+                        let image = if image.width().max(image.height()) > 1440 { image.thumbnail(1440, 1440) } else { image }.into_rgba8();
                         texture = Some(ctx.load_texture(&a.id, ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()), TextureOptions::LINEAR));
                     }
                     Err(error) => content = error.to_string(),

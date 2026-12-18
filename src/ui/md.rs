@@ -117,6 +117,8 @@ fn blocks<'a>(p: &mut impl Iterator<Item = Event<'a>>, depth: usize) -> Vec<Bloc
                         Event::Code(t) => cell.push(Span { text: t.to_string(), code: true, ..cs.clone() }),
                         Event::Start(Tag::Strong) => cs.bold = true,
                         Event::End(TagEnd::Strong) => cs.bold = false,
+                        Event::Start(Tag::Link { dest_url, .. }) => cs.link = Some(dest_url.to_string()),
+                        Event::End(TagEnd::Link) => cs.link = None,
                         _ => {}
                     }
                 }
@@ -286,7 +288,7 @@ pub fn show(ui: &mut Ui, t: &Theme, bl: &[Block], col: Color32) -> Option<Click>
                     .rect;
                 ui.painter().vline(r.left() + 3.0, r.y_range(), Stroke::new(2.0, t.line));
             }
-            Block::Table(rows) => table(ui, t, rows, n, col),
+            Block::Table(rows) => table(ui, t, rows, col, &mut click),
             Block::Rule => {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
                 ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, t.line));
@@ -296,42 +298,65 @@ pub fn show(ui: &mut Ui, t: &Theme, bl: &[Block], col: Color32) -> Option<Click>
     click
 }
 
-fn table(ui: &mut Ui, t: &Theme, rows: &[Vec<Vec<Span>>], n: usize, col: Color32) {
+fn table(ui: &mut Ui, t: &Theme, rows: &[Vec<Vec<Span>>], col: Color32, click: &mut Option<Click>) {
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if cols == 0 {
         return;
     }
-    ScrollArea::horizontal().id_salt(("tbl", n)).show(ui, |ui| {
-        let max = ((ui.available_width() - 8.0) / cols as f32 - 22.0).max(90.0);
-        // Natural width per column, capped so wide tables wrap.
-        let mut w = vec![0.0f32; cols];
-        let jobs: Vec<Vec<LayoutJob>> = rows.iter().enumerate().map(|(i, r)| r.iter().map(|c| job(c, t, -0.5, i == 0, col)).collect()).collect();
-        for r in &jobs {
-            for (k, j) in r.iter().enumerate() {
-                let mut j = j.clone();
-                j.wrap.max_width = f32::INFINITY;
-                w[k] = w[k].max(ui.fonts_mut(|f| f.layout_job(j)).size().x.min(max * 1.6)).max(30.0);
-            }
+    let gap = 16.0;
+    let available = ui.available_width();
+    let budget = available - gap * (cols - 1) as f32;
+    let mut widths = vec![0.0f32; cols];
+    for (i, row) in rows.iter().enumerate() {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            let j = job(cell, t, -0.5, i == 0, col);
+            let natural = ui.fonts_mut(|f| f.layout_job(j)).size().x.ceil();
+            *w = w.max(natural.min(available)).max(24.0);
         }
-        for (i, r) in jobs.into_iter().enumerate() {
-            let g: Vec<_> = r
-                .into_iter()
-                .enumerate()
-                .map(|(k, mut j)| {
-                    j.wrap.max_width = w[k];
-                    ui.fonts_mut(|f| f.layout_job(j))
-                })
-                .collect();
-            let h = g.iter().map(|g| g.size().y).fold(0.0, f32::max) + 10.0;
-            let total = w.iter().sum::<f32>() + cols as f32 * 20.0;
-            let (rect, _) = ui.allocate_exact_size(vec2(total, h), Sense::hover());
-            let mut x = rect.left() + 6.0;
-            for (k, g) in g.into_iter().enumerate() {
-                ui.painter().galley(pos2(x, rect.top() + 5.0), g, col);
-                x += w[k] + 20.0;
+    }
+    // Short columns keep their natural width. Longer ones share the remainder.
+    let min = t.size * 6.0;
+    let required: f32 = widths.iter().map(|w| w.min(min)).sum();
+    let stacked = required > budget;
+    let extra = widths.iter().sum::<f32>() - required;
+    if !stacked && extra > 0.0 {
+        let share = ((budget - required) / extra).min(1.0);
+        for w in &mut widths {
+            *w = (w.min(min) + (*w - min).max(0.0) * share).floor();
+        }
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, 5.0);
+        for (i, row) in rows.iter().enumerate() {
+            if stacked && i == 0 && rows.len() > 1 {
+                continue;
             }
-            ui.painter().hline(rect.x_range(), rect.bottom() + 1.0, Stroke::new(1.0, if i == 0 { t.muted.gamma_multiply(0.6) } else { t.line }));
-            ui.spacing_mut().item_spacing.y = 2.0;
+            if stacked {
+                // On a narrow pane repeat the headings beside each record.
+                for (k, cell) in row.iter().enumerate() {
+                    let mut pair = if i > 0 { rows[0].get(k).cloned().unwrap_or_default() } else { vec![] };
+                    for span in &mut pair {
+                        span.bold = true;
+                    }
+                    if !pair.is_empty() {
+                        pair.push(Span { text: "   ".into(), ..Default::default() });
+                    }
+                    pair.extend_from_slice(cell);
+                    text(ui, &pair, job(&pair, t, -0.5, i == 0, col), click);
+                }
+            } else {
+                ui.horizontal_top(|ui| {
+                    for (&w, cell) in widths.iter().zip(row) {
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            text(ui, cell, job(cell, t, -0.5, i == 0, col), click);
+                        });
+                    }
+                });
+            }
+            let line = if i == 0 { t.muted.gamma_multiply(0.6) } else { t.line };
+            let (rect, _) = ui.allocate_exact_size(vec2(available, 1.0), Sense::hover());
+            ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, line));
         }
     });
     ui.add_space(6.0);
@@ -340,18 +365,16 @@ fn table(ui: &mut Ui, t: &Theme, rows: &[Vec<Vec<Span>>], n: usize, col: Color32
 pub fn code(ui: &mut Ui, t: &Theme, lang: &str, c: &str) {
     Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.r()).inner_margin(Margin { left: 12, right: 6, top: 4, bottom: 10 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(if lang.is_empty() { "text" } else { lang }).font(t.f(-2.5)).color(t.muted));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon(ui, t, ic::COPY, "Copy code").clicked() {
-                    ui.ctx().copy_text(c.to_string());
-                }
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+            if icon(ui, t, ic::COPY, "Copy code").clicked() {
+                ui.ctx().copy_text(c.to_string());
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let title = if lang.is_empty() { "text" } else { lang };
+                ui.add(Label::new(RichText::new(title).font(t.f(-2.5)).color(t.muted)).truncate());
             });
         });
-        let id = ui.scope_id().with(("code", c.len(), lang));
-        ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-            ui.add(Label::new(highlight(ui, t, lang, c)).extend().selectable(true));
-        });
+        ui.add(Label::new(highlight(ui, t, lang, c)).wrap().selectable(true));
     });
 }
 
@@ -429,6 +452,38 @@ mod tests {
         let Block::Table(r) = &b[0] else { panic!() };
         assert_eq!((r.len(), r[0].len()), (2, 2));
         assert!(r[1][1][0].bold);
+    }
+
+    #[test]
+    fn chat_reply_fits_when_resized_without_changing_code() {
+        let ctx = Context::default();
+        let t = Theme::new(&crate::settings::Settings::default());
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(bold(), fonts.families[&FontFamily::Proportional].clone());
+        ctx.set_fonts(fonts);
+        let token = "verylongunbrokentoken".repeat(12);
+        let src = format!("> - [{token}](https://example.org)\n\n```rust\n{token}\n```\n\n\
+                           | Function | Argument | Result |\n|---|---|---|\n| {token} | {token} | {token} |\n\n\
+                           ```mermaid\nflowchart LR\nA --> B & C & D & E --> F --> G --> H\n```");
+        let blocks = parse(&src);
+        for width in [720.0, 220.0, 355.0] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    show(ui, &t, &blocks, t.text);
+                    assert!(ui.min_rect().width() <= width + 1.0, "{width} expanded to {:?}", ui.min_rect());
+                });
+            });
+            output.textures_delta.clear();
+            let runs: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(text) => Some(&text.galley),
+                _ => None,
+            }).collect();
+            assert!(runs.iter().all(|g| g.size().x <= width + 1.0));
+            // Link, highlighted code and all three table values, including the stacked layout.
+            assert_eq!(runs.iter().filter(|g| g.text().contains(&token)).count(), 5);
+            assert!(runs.iter().any(|g| g.text() == token && g.rows.len() > 1));
+        }
     }
 }
 

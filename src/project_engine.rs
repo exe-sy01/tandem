@@ -252,15 +252,40 @@ impl Engine {
     }
 
     pub fn publish_artifact(&mut self, i: usize, title: &str, kind: &str, author: Option<Agent>, data: &[u8]) -> Result<Artifact, String> {
+        self.save_artifact(i, title, kind, author, data, false)
+    }
+
+    fn save_artifact(&mut self, i: usize, title: &str, kind: &str, author: Option<Agent>, data: &[u8], inline: bool) -> Result<Artifact, String> {
         if self.sessions[i].work.artifacts.len() >= 100 { return Err("This chat already has 100 artifacts.".into()); }
         let artifact = Artifact::write(title, kind, author, data)?;
-        self.sessions[i].work.artifacts.push(artifact.clone());
+        // Commit the preview and its project entry together before confirming delivery.
+        let session = &mut self.sessions[i];
+        session.work.artifacts.push(artifact.clone());
+        let entry = author.filter(|_| inline).map(|agent| session.push(Item::new(agent.author(), Body::Artifact {
+            id: artifact.id.clone(), title: artifact.title.clone(), kind: artifact.kind.clone(),
+        })));
         if !self.persist_work(i) {
-            self.sessions[i].work.artifacts.pop();
+            let session = &mut self.sessions[i];
+            session.work.artifacts.pop();
+            if let Some(n) = entry {
+                session.items.pop();
+                session.dirty.remove(&n);
+            }
             let _ = std::fs::remove_file(artifact.path());
             return Err("Could not save the artifact to this chat.".into());
         }
         Ok(artifact)
+    }
+
+    pub(crate) fn publish_screenshot(&mut self, i: usize, agent: Agent, title: &str, data: &[u8]) -> Result<Value, String> {
+        let kind = match image::guess_format(data) {
+            Ok(image::ImageFormat::Png) => "png",
+            Ok(image::ImageFormat::Jpeg) => "jpeg",
+            _ => return Err("A PNG or JPEG screenshot is required.".into()),
+        };
+        let title = if title.trim().is_empty() { "Screenshot" } else { title };
+        let artifact = self.save_artifact(i, title, kind, Some(agent), data, true)?;
+        Ok(json!({"structured":artifact}))
     }
 
     pub fn review_artifacts(&self, i: usize) -> Vec<crate::snap::ReviewArtifact> {
@@ -330,6 +355,22 @@ impl Engine {
             return Err("Skills are off for this agent in this chat.".into());
         }
         let structured = match tool {
+            "send_screenshot" => {
+                let s = &self.sessions[i];
+                let cwd = s.cwd_of(agent);
+                let run = &s.run[agent.i()];
+                if !s.busy(agent) || s.cfg.talk || util::is_talk_dir(&cwd) || util::design_preview() || run.stopping
+                    || (s.cfg.separate && !s.cfg.copies.iter().any(|c| c.agent == agent))
+                    || (agent.api().is_some() && (self.set.api_text_only.contains(&agent)
+                        || !self.set.enabled_connections.contains(&agent) || run.api_root.is_none()
+                        || std::fs::canonicalize(&cwd).ok() != run.api_root)) {
+                    return Err("Project screenshots are unavailable for this turn.".into());
+                }
+                let name = args["path"].as_str().ok_or("A project-relative screenshot path is required.")?;
+                let data = crate::project::read_screenshot(std::path::Path::new(&cwd), name)?;
+                let title = args["title"].as_str().or_else(|| std::path::Path::new(name).file_stem()?.to_str());
+                return self.publish_screenshot(i, agent, title.unwrap_or_default(), &data);
+            }
             "artifact_create" => {
                 let kind = args["kind"].as_str().unwrap_or("markdown");
                 let content = args["content"].as_str().ok_or("content is required")?;
@@ -337,17 +378,17 @@ impl Engine {
                 let bytes = if matches!(kind, "png" | "jpeg") {
                     base64::engine::general_purpose::STANDARD.decode(content).map_err(|e| e.to_string())?
                 } else { content.as_bytes().to_vec() };
-                let a = self.publish_artifact(i, args["title"].as_str().unwrap_or(""), kind, Some(agent), &bytes)?;
-                self.sessions[i].push(Item::new(agent.author(), Body::Artifact { id: a.id.clone(), title: a.title.clone(), kind: a.kind.clone() }));
+                let a = self.save_artifact(i, args["title"].as_str().unwrap_or(""), kind, Some(agent), &bytes, true)?;
                 json!(a)
             }
             "artifact_list" => json!({"artifacts":self.sessions[i].work.artifacts}),
             "artifact_read" => {
                 let a = self.sessions[i].work.artifacts.iter().find(|a| Some(a.id.as_str()) == args["id"].as_str()).ok_or("This chat has no artifact with that ID.")?;
-                let data = std::fs::read(a.path()).map_err(|e| e.to_string())?;
                 if matches!(a.kind.as_str(), "png" | "jpeg") {
-                    return Ok(json!({"image":base64::engine::general_purpose::STANDARD.encode(data),"mime":if a.kind == "png" { "image/png" } else { "image/jpeg" },"structured":{"artifact":a}}));
+                    let (mime, data) = crate::attachments::prepare(&a.path().to_string_lossy()).map_err(|e| e.to_string())?;
+                    return Ok(json!({"image":base64::engine::general_purpose::STANDARD.encode(data),"mime":mime,"structured":{"artifact":a}}));
                 }
+                let data = std::fs::read(a.path()).map_err(|e| e.to_string())?;
                 let text = String::from_utf8(data).map_err(|e| e.to_string())?;
                 let start = args["offset"].as_u64().unwrap_or(0).min(text.len() as u64) as usize;
                 if !text.is_char_boundary(start) { return Err("Use the byte offset returned by the previous read.".into()); }
@@ -453,4 +494,92 @@ fn walkdir_files(dir: &std::path::Path, max: usize) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::engine;
+    use std::fs;
+
+    #[test]
+    fn screenshot_survives_worktree_removal_and_fits_the_model_when_read_back() {
+        let (mut e, _rx, session) = engine();
+        let agent = Agent::OpenAI;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("viewport.png");
+        let mut state = 1234u32;
+        image::RgbImage::from_fn(2000, 1100, |_, _| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = state.to_le_bytes();
+            image::Rgb([r, g, b])
+        }).save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(original.len() > 6_000_000);
+        e.set.enabled_connections.push(agent);
+        let s = &mut e.sessions[0];
+        s.cfg.separate = true;
+        s.cfg.copies.push(crate::copies::Copy {
+            agent, path: temp.path().to_string_lossy().into_owned(), root: s.cwd.clone(),
+            sub: String::new(), base: String::new(), branch: String::new(),
+        });
+        let run = &mut s.run[agent.i()];
+        run.state = State::Working;
+        run.run = 7;
+        run.turn_no = 12;
+        run.api_root = Some(temp.path().canonicalize().unwrap());
+        let (reply, result) = std::sync::mpsc::channel();
+        e.handle(Msg::ApiTool { run: 7, request: HubReq {
+            session: session.clone(), agent, tool: "send_screenshot".into(), args: json!({"path":"viewport.png"}), reply,
+        }});
+        let receipt = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(receipt["structured"]["title"], "viewport", "{receipt}");
+        assert!(receipt.get("image").is_none());
+        let artifact = e.store.sessions().unwrap().remove(0).work.unwrap().artifacts.remove(0);
+        assert_eq!(artifact.id, receipt["structured"]["id"]);
+        let saved = e.store.items(&session).unwrap().remove(0);
+        assert_eq!(saved.turn, 12);
+        assert_eq!(saved.author, agent.author());
+        assert!(matches!(saved.body, Body::Artifact { id, kind, .. } if id == artifact.id && kind == "png"));
+        temp.close().unwrap();
+        assert_eq!(fs::read(artifact.path()).unwrap(), original);
+        let read = e.project_tool(0, Agent::Claude, "artifact_read", &json!({"id":artifact.id})).unwrap();
+        assert_eq!(read["mime"], "image/jpeg");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(read["image"].as_str().unwrap()).unwrap();
+        assert!(bytes.len() < 5_000_000);
+        assert_eq!(image::load_from_memory(&bytes).unwrap().height(), 1100);
+        fs::remove_file(artifact.path()).unwrap();
+    }
+
+    #[test]
+    fn screenshot_rejects_unsafe_paths_invalid_images_and_revoked_access() {
+        let (mut e, _rx, _) = engine();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        e.sessions[0].cwd = root.to_string_lossy().into_owned();
+        let path = root.join("image.jpg");
+        image::RgbImage::new(50, 25).save(&path).unwrap();
+        fs::copy(&path, temp.path().join("outside.jpg")).unwrap();
+        fs::write(root.join("bad.png"), b"\x89PNG\r\n\x1a\ntruncated").unwrap();
+        fs::write(root.join("text.png"), b"not an image").unwrap();
+        let send = |e: &mut Engine, agent, path: &str| e.project_tool(0, agent, "send_screenshot", &json!({"path":path}));
+        assert!(send(&mut e, Agent::Claude, "image.jpg").is_err());
+        e.sessions[0].run[Agent::Claude.i()].state = State::Working;
+        for name in ["../outside.jpg", "bad.png", "text.png", "image.jpg:stream", &path.to_string_lossy()] {
+            assert!(send(&mut e, Agent::Claude, name).is_err(), "{name}");
+        }
+        let agent = Agent::OpenAI;
+        e.sessions[0].run[agent.i()].state = State::Working;
+        e.set.enabled_connections.push(agent);
+        e.sessions[0].run[agent.i()].api_root = Some(temp.path().canonicalize().unwrap());
+        assert!(send(&mut e, agent, "image.jpg").is_err());
+        e.sessions[0].run[agent.i()].api_root = Some(root.canonicalize().unwrap());
+        e.set.api_text_only.push(agent);
+        assert!(send(&mut e, agent, "image.jpg").is_err());
+        e.sessions[0].cfg.talk = true;
+        assert!(send(&mut e, Agent::Claude, "image.jpg").is_err());
+        assert!(e.sessions[0].work.artifacts.is_empty());
+        assert!(e.sessions[0].items.is_empty());
+    }
 }

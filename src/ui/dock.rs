@@ -13,41 +13,85 @@ use std::time::{Duration, Instant};
 
 // ---- diff ----
 
-pub fn diff_view(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32) {
-    Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.r_small()).inner_margin(Margin::symmetric(0, 4)).show(ui, |ui| {
-        let lines: Vec<&str> = diff.lines().collect();
-        let font = FontId::new(t.code_size - 0.5, FontFamily::Monospace);
-        let rh = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
-        // Line numbers have to be counted from the start of each hunk.
-        let mut nums = Vec::with_capacity(lines.len());
-        let (mut a, mut b) = (0usize, 0usize);
-        for l in &lines {
-            if let Some(r) = l.strip_prefix("@@") {
-                let g = |c: char| r.split(c).nth(1).and_then(|x| x.split([',', ' ']).next()).and_then(|x| x.parse().ok()).unwrap_or(1);
-                a = g('-');
-                b = g('+');
-                nums.push((0, 0));
-            } else if l.starts_with('+') {
-                nums.push((0, b));
-                b += 1;
-            } else if l.starts_with('-') {
-                nums.push((a, 0));
-                a += 1;
-            } else {
-                nums.push((a, b));
-                a += 1;
-                b += 1;
+struct DiffRow<'a> {
+    text: &'a str,
+    mark: Option<char>,
+    nums: (usize, usize),
+}
+
+// Keep fixed-height row virtualization. A continuation borrows its source
+// line's colour, but only the first visual row advances the hunk counters.
+fn diff_rows(diff: &str, width: Option<f32>, mut advance: impl FnMut(char) -> f32) -> Vec<DiffRow<'_>> {
+    let mut rows = Vec::new();
+    let (mut a, mut b) = (0usize, 0usize);
+    for line in diff.lines() {
+        let mark = line.chars().next();
+        let mut nums = if let Some(r) = line.strip_prefix("@@") {
+            let g = |c: char| r.split(c).nth(1).and_then(|x| x.split([',', ' ']).next()).and_then(|x| x.parse().ok()).unwrap_or(1);
+            a = g('-');
+            b = g('+');
+            (0, 0)
+        } else {
+            let old = mark != Some('+');
+            let new = mark != Some('-');
+            let nums = (if old { a } else { 0 }, if new { b } else { 0 });
+            if old { a = a.saturating_add(1); }
+            if new { b = b.saturating_add(1); }
+            nums
+        };
+        let mut start = 0;
+        if let Some(limit) = width {
+            let mut x = 0.;
+            for (i, c) in line.char_indices() {
+                let w = advance(c);
+                if i > start && x + w > limit {
+                    rows.push(DiffRow { text: &line[start..i], mark, nums });
+                    nums = (0, 0);
+                    start = i;
+                    x = 0.;
+                }
+                x += w;
             }
         }
+        rows.push(DiffRow { text: &line[start..], mark, nums });
+    }
+    rows
+}
+
+pub fn diff_view(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32) {
+    show_diff(ui, t, diff, salt, max_h, true);
+}
+
+fn show_diff(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32, wrap: bool) {
+    Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.r_small()).inner_margin(Margin::symmetric(0, 4)).show(ui, |ui| {
+        let font = FontId::new(t.code_size - 0.5, FontFamily::Monospace);
+        let rh = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
         let w = ui.available_width();
         ui.spacing_mut().item_spacing.y = 0.0;
-        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).min(400) as f32 * cw + 90.0;
-        ScrollArea::both().id_salt(("diff", salt)).max_height(max_h).auto_shrink([false, true]).show_rows(ui, rh, lines.len(), |ui, range| {
+        let gutter = if wrap && w < 220. { 6. } else { 76. };
+        let expanded = (wrap && diff.contains('\t')).then(|| diff.replace('\t', "    "));
+        let rows = ui.fonts_mut(|f| {
+            let mut ascii = [None; 128];
+            diff_rows(expanded.as_deref().unwrap_or(diff), wrap.then_some(w - gutter - 14.), |c| {
+                if c.is_ascii() {
+                    *ascii[c as usize].get_or_insert_with(|| f.glyph_width(&font, c))
+                } else {
+                    f.glyph_width(&font, c)
+                }
+            })
+        });
+        let (area, width) = if wrap {
+            (ScrollArea::vertical(), w)
+        } else {
+            let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+            let longest = rows.iter().map(|r| r.text.chars().count()).max().unwrap_or(0).min(400) as f32 * cw + 90.0;
+            (ScrollArea::both(), longest.max(w))
+        };
+        area.id_salt(("diff", salt)).max_height(max_h).auto_shrink([false, true]).show_rows(ui, rh, rows.len(), |ui, range| {
             for i in range {
-                let (rect, _) = ui.allocate_exact_size(vec2(longest.max(w), rh), Sense::hover());
-                let l = lines[i];
-                let (bg, col) = match l.chars().next() {
+                let (rect, _) = ui.allocate_exact_size(vec2(width, rh), Sense::hover());
+                let row = &rows[i];
+                let (bg, col) = match row.mark {
                     Some('+') => (mix(t.panel, t.good, 0.14), t.text),
                     Some('-') => (mix(t.panel, t.bad, 0.14), t.text),
                     Some('@') => (t.raised, t.muted),
@@ -55,15 +99,15 @@ pub fn diff_view(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32) {
                 };
                 let p = ui.painter();
                 p.rect_filled(rect, 0.0, bg);
-                let (x, y) = nums[i];
+                let (x, y) = row.nums;
                 let nf = FontId::new(t.code_size - 2.0, FontFamily::Monospace);
                 for (n, dx) in [(x, 34.0), (y, 66.0)] {
-                    if n > 0 {
+                    if n > 0 && dx < gutter {
                         p.text(pos2(rect.left() + dx, rect.center().y), Align2::RIGHT_CENTER, n, nf.clone(), t.muted.gamma_multiply(0.7));
                     }
                 }
-                let text: String = l.replace('\t', "    ").chars().take(400).collect();
-                p.text(pos2(rect.left() + 76.0, rect.center().y), Align2::LEFT_CENTER, text, font.clone(), col);
+                let text = if wrap { row.text.to_owned() } else { row.text.replace('\t', "    ").chars().take(400).collect() };
+                p.text(pos2(rect.left() + gutter, rect.center().y), Align2::LEFT_CENTER, text, font.clone(), col);
             }
         });
     });
@@ -583,7 +627,7 @@ impl Changes {
                     }
                 });
                 if open {
-                    diff_view(ui, t, diff, p, 520.0);
+                    show_diff(ui, t, diff, p, 520.0, false);
                     ui.add_space(4.0);
                 }
             }
@@ -885,6 +929,20 @@ fn special(k: Key) -> Option<(&'static str, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_diff_wraps_without_truncating_or_renumbering_continuations() {
+        let added = format!("+{}界", "abc".repeat(175));
+        let diff = format!("@@ -19,2 +7,2 @@\n-removed\n{added}\n last");
+        let rows = diff_rows(&diff, Some(6.), |c| if c.is_ascii() { 1. } else { 2. });
+        let add: Vec<_> = rows.iter().filter(|r| r.mark == Some('+')).collect();
+        assert_eq!(add.iter().map(|r| r.text).collect::<String>(), added);
+        assert!(add.iter().all(|r| r.text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>() <= 6));
+        assert_eq!(add[0].nums, (0, 7));
+        assert!(add[1..].iter().all(|r| r.nums == (0, 0)));
+        assert_eq!(rows.last().unwrap().nums, (20, 8));
+        assert_eq!(diff_rows(&diff, None, |_| unreachable!()).len(), 4);
+    }
 
     #[test]
     fn switching_projects_detaches_search_and_keeps_unsaved_edits() {

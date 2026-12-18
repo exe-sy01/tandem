@@ -129,9 +129,20 @@ impl PeerTask {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionProposal {
+    pub id: String,
+    pub agent: Agent,
+    pub title: String,
+    pub task: String,
+    pub project: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkState {
+    pub parent_session: Option<String>,
+    pub session_proposals: Vec<SessionProposal>,
     pub office: OfficeData,
     pub queue: VecDeque<Prompt>,
     pub active: Vec<Prompt>,

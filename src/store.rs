@@ -83,7 +83,20 @@ impl Store {
     }
 
     pub fn save_session_and_items(&self, r: &Row, items: &[(usize, &Item)]) -> Result<()> {
+        self.save_rows(r, items, None)
+    }
+
+    // Consume an approved proposal in the same transaction as the new session and its queue.
+    pub fn save_rows(&self, r: &Row, items: &[(usize, &Item)], parent: Option<&Row>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
+        if let Some(parent) = parent { Self::write_row(&tx, parent)?; }
+        Self::write_row(&tx, r)?;
+        Self::write_items(&tx, &r.id, items)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_row(tx: &Transaction<'_>, r: &Row) -> Result<()> {
         tx.execute(
             "INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(id) DO UPDATE SET title=?2,cwd=?3,pinned=?4,archived=?5,updated=?7,claude_id=?8,codex_id=?9,seen0=?10,seen1=?11,cfg=?12,preview=?13",
@@ -104,8 +117,6 @@ impl Store {
                 params![r.id, serde_json::to_string(work)?],
             )?;
         }
-        Self::write_items(&tx, &r.id, items)?;
-        tx.commit()?;
         Ok(())
     }
 

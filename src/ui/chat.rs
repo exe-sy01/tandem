@@ -87,6 +87,7 @@ enum Act {
     Undo(Agent, u64),
     Pin(String, bool),
     Fork(usize),
+    SessionDecision(String, bool),
     Edit(usize),
     /// The first item of the reply, who gave it, and who to ask now.
     Retry(usize, Agent, Agent),
@@ -173,6 +174,8 @@ impl Chat {
             self.find.hits.clear();
             self.tries = 0;
             self.md.clear();
+            self.arts.clear();
+            self.thumbs.clear();
             self.focus = true;
             self.jump = true;
             self.index(&e.sessions[si].cwd);
@@ -245,7 +248,7 @@ impl Chat {
         }
         let plan_panel = e.set.plan_open && !e.set.dock_open;
         let plan_in_chat = !plan_panel || super::project::waiting(s).0 > 0;
-        if size == 0 && !s.any_busy() && s.flow.is_none() {
+        if size == 0 && !s.any_busy() && s.flow.is_none() && s.work.session_proposals.is_empty() {
             self.welcome(ui, t, s);
             return;
         }
@@ -362,6 +365,28 @@ impl Chat {
             } else {
                 self.plan_answers.clear();
             }
+            for p in &s.work.session_proposals {
+                ui.push_id(&p.id, |ui| ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x=0.;
+                    ui.add_space(gutter);
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        Frame::new().fill(t.panel).corner_radius(t.r()).inner_margin(14.).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(txt(format!("{} suggests a new session",p.agent.name()),t,-1.,t.agent(p.agent)));
+                            ui.add(Label::new(strong(&p.title,t,1.)).wrap());
+                            ui.add(Label::new(&p.task).wrap().selectable(true));
+                            ui.label(txt(format!("{}  ·  {}  ·  {}", util::base_name(&p.project), perm_label(p.agent,&s.cfg.of(p.agent).perm),
+                                if s.cfg.separate { "New working copy" } else { "Shared project files" }),t,-1.,t.muted));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x=8.;
+                                if primary(ui,t,"Approve and start").clicked() { acts.push(Act::SessionDecision(p.id.clone(),true)); }
+                                if plain(ui,t,"Dismiss").clicked() { acts.push(Act::SessionDecision(p.id.clone(),false)); }
+                            });
+                        });
+                    });
+                }));
+            }
             ui.add_space(8.0);
         });
         #[cfg(all(test, feature = "harness"))]
@@ -384,6 +409,11 @@ impl Chat {
                     e.pin(&id, &item, on);
                     self.epoch += 1;
                 }
+                Act::SessionDecision(id,start) => match e.decide_session(si,&id,start) {
+                    Ok(Some(child)) => self.opened=Some(child),
+                    Ok(None) => (),
+                    Err(error) => e.toast(error,true),
+                },
                 Act::Fork(n) => {
                     let id = e.sessions[si].id.clone();
                     self.opened = e.fork(&id, n);
@@ -617,7 +647,9 @@ impl Chat {
                                 for f in files {
                                     match self.thumb(ui.ctx(), f) {
                                         Some(tex) => {
-                                            ui.add(Image::new(&tex).max_height(96.0).corner_radius(t.r_small())).on_hover_text(util::rel(f, cwd));
+                                            if ui.add(Image::new(&tex).max_size(vec2(ui.max_rect().width(), 96.0)).corner_radius(t.r_small()).sense(Sense::click())).on_hover_text(util::rel(f, cwd)).clicked() {
+                                                let _ = open::that(f);
+                                            }
                                         }
                                         None => {
                                             ui.label(txt(format!("{} {}", ic::PAPERCLIP, util::rel(f, cwd)), t, -2.0, t.muted));
@@ -860,11 +892,11 @@ impl Chat {
                     indent(ui, t, |ui| {
                         for d in diffs {
                             ui.horizontal(|ui| {
-                                if ui.add(Label::new(RichText::new(&d.path).font(t.mono()).color(t.accent)).sense(Sense::click())).on_hover_text("Open file").clicked() {
+                                if ui.add(Label::new(RichText::new(&d.path).font(t.mono()).color(t.accent)).wrap().sense(Sense::click())).on_hover_text("Open file").clicked() {
                                     acts.push(Act::OpenFile(d.path.clone()));
                                 }
                             });
-                            diff_view(ui, t, &d.diff, &it.id, 320.0);
+                            ui.push_id(&d.path, |ui| diff_view(ui, t, &d.diff, &it.id, 320.0));
                         }
                         if diffs.is_empty() && !input.is_empty() && input != title {
                             pre(ui, t, input, ("in", &it.id), 180.0, t.text);
@@ -891,7 +923,8 @@ impl Chat {
                 "diagram" => serde_json::from_slice(&data).ok().and_then(|v| crate::diagram::Diagram::from_json(&v)).map_or(Art::Text(text()), Art::Diagram),
                 "markdown" => Art::Md(Arc::new(md::parse(&text()))),
                 "png" | "jpeg" => image::load_from_memory(&data).map_or(Art::Missing, |img| {
-                    let img = img.to_rgba8();
+                    // Bound GPU memory for large captures. Opening or saving uses the original.
+                    let img = if img.width().max(img.height()) > 1440 { img.thumbnail(1440, 1440) } else { img }.into_rgba8();
                     let c = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
                     Art::Image(ui.ctx().load_texture(format!("artifact {id}"), c, TextureOptions::LINEAR))
                 }),
@@ -911,7 +944,6 @@ impl Chat {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(glyph).size(16.0).color(t.accent));
-                ui.add(Label::new(RichText::new(title).font(t.b(0.0)).color(t.text)).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon(ui, t, ic::DOWNLOAD_SIMPLE, "Save as").clicked()
                         && let Some(to) = rfd::FileDialog::new().set_file_name(format!("{}.{}", title, path.extension().and_then(|x| x.to_str()).unwrap_or("txt"))).save_file()
@@ -921,6 +953,9 @@ impl Chat {
                     if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open").clicked() {
                         let _ = open::that(&path);
                     }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(RichText::new(title).font(t.b(0.0)).color(t.text)).truncate()).on_hover_text(title);
+                    });
                 });
             });
             ui.add_space(4.0);
@@ -933,7 +968,12 @@ impl Chat {
                 Art::Image(tex) => {
                     let size = tex.size_vec2();
                     let scale = (ui.available_width() / size.x).min(1.0);
-                    ui.add(Image::new((tex.id(), size * scale)).corner_radius(t.r_small()));
+                    let image = Image::new((tex.id(), size * scale)).corner_radius(t.r_small());
+                    if matches!(kind, "png" | "jpeg") {
+                        if ui.add(image.sense(Sense::click())).on_hover_cursor(CursorIcon::ZoomIn).on_hover_text("Open full image").clicked() {
+                            let _ = open::that(&path);
+                        }
+                    } else { ui.add(image); }
                 }
                 Art::Text(s) => {
                     ScrollArea::vertical().id_salt(("artifact", id)).max_height(240.0).show(ui, |ui| {
@@ -2000,7 +2040,7 @@ fn target_menu(ui: &mut Ui, t: &Theme, team: &[Agent], cur: &mut Target, max_wid
 }
 
 /// Keep the collapsed warning and expanded chip in sync, including actual fallback mode.
-fn permission_display(session: &crate::engine::Session, a: Agent, settings: &crate::settings::Settings) -> (&'static str, bool, bool) {
+pub(crate) fn permission_display(session: &crate::engine::Session, a: Agent, settings: &crate::settings::Settings) -> (&'static str, bool, bool) {
     if a.api().is_some() && !session.cfg.talk {
         if settings.api_text_only.contains(&a) { return ("Text only", false, false); }
         if session.api_read_only_turn(a) { return ("Read only", false, false); }

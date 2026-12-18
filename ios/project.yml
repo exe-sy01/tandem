@@ -21,6 +21,8 @@ targets:
         UIViewControllerBasedStatusBarAppearance: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSCameraUsageDescription: Take a photo to attach to your Tandem message.
+        NSPhotoLibraryUsageDescription: Choose images to attach to your Tandem message.
         NSLocalNetworkUsageDescription: Tandem connects to the Tandem app on your PC over your Wi-Fi.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

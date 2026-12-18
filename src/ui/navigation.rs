@@ -591,7 +591,7 @@ fn chat_row(ui: &Ui, t: &Theme, s: &Session, r: &Response, on: bool) {
     }
     let c = rect.right_center() - vec2(11., 0.);
     let mut right = c.x;
-    if !s.approvals.is_empty() {
+    if !s.approvals.is_empty() || !s.work.session_proposals.is_empty() {
         p.text(c, Align2::RIGHT_CENTER, ic::HAND_PALM, FontId::proportional(16.), t.warn);
         right -= 18.;
     } else if s.any_busy() {

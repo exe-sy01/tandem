@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "remote_images.rs"]
+mod images;
+
 const APP: &str = include_str!("remote_app.html");
 /// A pairing code lasts this long.
 const CODE_LIFE: Duration = Duration::from_secs(300);
@@ -155,7 +158,11 @@ impl Req {
     }
 }
 
-fn read_req(sock: &mut TcpStream) -> Option<Req> {
+fn paired(eng: &Arc<Mutex<Engine>>, auth: &str) -> bool {
+    !auth.is_empty() && eng.lock().unwrap().set.remote_devices.iter().any(|d| same(&d.token, auth))
+}
+
+fn read_req(sock: &mut TcpStream, eng: &Arc<Mutex<Engine>>) -> Option<Req> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -186,8 +193,16 @@ fn read_req(sock: &mut TcpStream) -> Option<Req> {
             auth = v.strip_prefix("Bearer ").unwrap_or("").trim().to_string();
         }
     }
+    // Authenticate before accepting a large image payload. Keep the normal cap on every other route.
     if len > MAX_BODY {
-        return None;
+        if method != "POST" || target != "/api/send" || len > 17 * 1024 * 1024 {
+            json_reply(sock, "413 Payload Too Large", &json!({"error":"Message too large. Send fewer or smaller images."}));
+            return None;
+        }
+        if !paired(eng, &auth) {
+            json_reply(sock, "401 Unauthorized", &json!({"error":"pair"}));
+            return None;
+        }
     }
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < len {
@@ -246,7 +261,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
-    let Some(r) = read_req(&mut sock) else { return };
+    let Some(r) = read_req(&mut sock, eng) else { return };
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => return respond(&mut sock, "200 OK", "text/html; charset=utf-8", APP.as_bytes()),
         ("GET", "/manifest.json") => {
@@ -260,20 +275,32 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
     if !r.path.starts_with("/api/") {
         return respond(&mut sock, "404 Not Found", "text/plain", b"Not found");
     }
-    let device = {
-        let e = eng.lock().unwrap();
-        e.set.remote_devices.iter().find(|d| !r.auth.is_empty() && same(&d.token, &r.auth)).map(|d| d.name.clone())
-    };
-    if device.is_none() {
+    if !paired(eng, &r.auth) {
         return json_reply(&mut sock, "401 Unauthorized", &json!({"error":"pair"}));
     }
     let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
     let out = match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/api/state") => Ok(state(eng, r.q("v"), r.q("chat"), r.q("wait") == "1")),
-        ("POST", "/api/send") => act(eng, |e| send(e, &body)),
+        ("GET", "/api/image") => return serve_image(&mut sock, eng, &r),
+        ("POST", "/api/send") => {
+            // Validate and decode on the request thread, outside the desktop engine lock.
+            images::save(&body["images"]).and_then(|files| {
+                let result = act(eng, |e| send(e, &body, &files));
+                if result.is_err() {
+                    for path in &files { let _ = std::fs::remove_file(path); }
+                }
+                result
+            })
+        }
         ("POST", "/api/stop") => act(eng, |e| {
             e.stop(body["chat"].as_str().unwrap_or(""));
             Ok(json!({}))
+        }),
+        ("POST", "/api/session/decide") => act(eng, |e| {
+            let i = e.idx(body["chat"].as_str().unwrap_or("")).ok_or("No such chat")?;
+            let start = body["start"].as_bool().ok_or("Choose approve or dismiss")?;
+            let id = e.decide_session(i, body["id"].as_str().unwrap_or(""), start)?;
+            Ok(json!({"session":id}))
         }),
         ("POST", "/api/approve") => act(eng, |e| approve(e, &body)),
         ("POST", "/api/plan/answer") => act(eng, |e| {
@@ -370,6 +397,7 @@ fn stamp(e: &Engine, chat: &str) -> u64 {
         s.unread.hash(&mut h);
         s.items.len().hash(&mut h);
         s.approvals.len().hash(&mut h);
+        for p in &s.work.session_proposals { p.id.hash(&mut h); }
         for a in Agent::ALL {
             s.busy(a).hash(&mut h);
         }
@@ -383,6 +411,17 @@ fn stamp(e: &Engine, chat: &str) -> u64 {
                 it.live.hash(&mut h);
             }
             s.cfg.target.0.hash(&mut h);
+            s.work.queue.len().hash(&mut h);
+            for a in e.team() {
+                let cfg = s.cfg.of(a);
+                cfg.model.hash(&mut h);
+                cfg.effort.hash(&mut h);
+                cfg.perm.hash(&mut h);
+                s.run[a.i()].model_live.hash(&mut h);
+                s.run[a.i()].ctx.hash(&mut h);
+                s.run[a.i()].perm_live.hash(&mut h);
+                for skill in &cfg.active_skills { skill.name.hash(&mut h); }
+            }
         }
     }
     h.finish()
@@ -406,7 +445,7 @@ fn state(eng: &Arc<Mutex<Engine>>, v: &str, chat: &str, wait: bool) -> Value {
 }
 
 fn waiting(s: &crate::engine::Session) -> bool {
-    !s.approvals.is_empty() || s.flow.as_ref().is_some_and(|f| f.kind == Flow::Plan && (f.plan.questions.iter().any(|q| q.answer.is_none()) || !f.plan.draft.is_empty()))
+    !s.work.session_proposals.is_empty() || !s.approvals.is_empty() || s.flow.as_ref().is_some_and(|f| f.kind == Flow::Plan && (f.plan.questions.iter().any(|q| q.answer.is_none()) || !f.plan.draft.is_empty()))
 }
 
 fn chats(e: &Engine) -> Value {
@@ -447,7 +486,15 @@ fn item(it: &Item, cwd: &str) -> Option<Value> {
         Body::Text { text, files, peer, to } => {
             let mut v = base("text");
             v["text"] = util::clip(text, 8000).into();
-            v["files"] = files.iter().map(|f| util::base_name(f)).collect::<Vec<_>>().into();
+            let mut pictures = vec![];
+            let mut other = vec![];
+            for (n, path) in files.iter().enumerate() {
+                if it.author == Author::User && images::attachment_name(path) {
+                    pictures.push(n);
+                } else { other.push(util::base_name(path)); }
+            }
+            v["images"] = pictures.into();
+            v["files"] = other.into();
             v["peer"] = (*peer).into();
             if let Some(t) = to {
                 v["to"] = t.label().into();
@@ -484,10 +531,12 @@ fn item(it: &Item, cwd: &str) -> Option<Value> {
             let mut v = base("artifact");
             v["title"] = title.clone().into();
             v["text"] = kind.clone().into();
+            if matches!(kind.as_str(), "png" | "jpeg") { v["images"] = json!([0]); }
             v
         }
     };
     v["model"] = it.model.clone().into();
+    if !it.used_skills.is_empty() { v["skills"] = json!(it.used_skills); }
     Some(v)
 }
 
@@ -514,34 +563,97 @@ fn detail(e: &Engine, id: &str) -> Value {
     });
     let agents: Vec<Value> = team
         .iter()
-        .map(|a| json!({"name":a.name(),"on":s.cfg.target.includes(*a),"busy":s.busy(*a),"perm":s.cfg.of(*a).perm}))
+        .map(|&a| {
+            let cfg = s.cfg.of(a);
+            let run = &s.run[a.i()];
+            let id = if s.busy(a) && !run.model_live.is_empty() { &run.model_live } else { &cfg.model };
+            let model = if id.is_empty() { crate::ui::chat::default_label(e, a) } else { model_name(&e.models[a.i()], id) };
+            let (access, _, _) = crate::ui::chat::permission_display(s, a, &e.set);
+            json!({"name":a.name(),"on":s.cfg.target.includes(a),"busy":s.busy(a),"perm":cfg.perm,
+                "access":access,"model":model,"effort":cfg.effort,"context":run.ctx,
+                "skills":cfg.active_skills.iter().map(|s| &s.name).collect::<Vec<_>>()})
+        })
         .collect();
     json!({"id":s.id,"title":s.title,"project":if s.cfg.talk { "Talk".into() } else { util::base_name(&s.cwd) },"flow":s.cfg.flow.label(),
+        "projectChat":!s.cfg.talk && !util::is_talk_dir(&s.cwd),"separate":s.cfg.separate,
+        "proposals":s.work.session_proposals.iter().map(|p| json!({"id":p.id,"agent":p.agent.name(),"title":p.title,"task":p.task,
+            "access":perm_label(p.agent,&s.cfg.of(p.agent).perm)})).collect::<Vec<_>>(),
+        "linked":e.linked_chats(i).map(|(c,parent)|json!({"id":c.id,"title":c.title,"parent":parent,"busy":c.any_busy()})).collect::<Vec<_>>(),
         "agents":agents,"busy":s.any_busy(),"queued":s.work.queue.len(),"items":items,"approvals":approvals,"plan":plan,"more":s.items.len() > 160})
 }
 
-fn send(e: &mut Engine, b: &Value) -> Result<Value, String> {
+// Only resolve images already attached to an item in this chat. Never take a file path
+// from a phone or open arbitrary project files referenced in conversation text.
+fn image_path(it: &Item, index: usize) -> Option<std::path::PathBuf> {
+    match &it.body {
+        Body::Artifact { id, kind, .. } if index == 0 && matches!(kind.as_str(), "png" | "jpeg")
+            && id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                let ext = crate::project::Artifact::extension(kind)?;
+                Some(util::data_dir().join("artifacts").join(format!("{id}.{ext}")))
+            }
+        Body::Text { files, .. } if it.author == Author::User => {
+            let path = files.get(index)?;
+            images::attachment_path(path).then(|| path.into())
+        }
+        _ => None,
+    }
+}
+
+fn serve_image(sock: &mut TcpStream, eng: &Arc<Mutex<Engine>>, req: &Req) {
+    let missing = |sock: &mut TcpStream| respond(sock, "404 Not Found", "text/plain", b"Image unavailable");
+    let Ok(index) = req.q("n").parse::<usize>() else { return missing(sock) };
+    let item = {
+        let e = eng.lock().unwrap();
+        e.sessions.iter().find(|s| s.id == req.q("chat"))
+            .and_then(|s| s.items.iter().find(|it| it.id == req.q("item"))).cloned()
+    };
+    let Some(path) = item.as_ref().and_then(|it| image_path(it, index)) else { return missing(sock) };
+    let Some(file) = crate::attachments::safe_open(&path) else { return missing(sock) };
+    let mut bytes = vec![];
+    let limit = 24 * 1024 * 1024;
+    if file.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > limit { return missing(sock); }
+    let Ok(kind @ (image::ImageFormat::Png | image::ImageFormat::Jpeg)) = image::guess_format(&bytes) else { return missing(sock) };
+    if req.q("preview") == "1" && bytes.len() > 256 * 1024 {
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), kind);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(192 * 1024 * 1024);
+        reader.limits(limits);
+        if let Ok(img) = reader.decode() {
+            let mut preview = vec![];
+            let small = img.thumbnail(960, 960).into_rgb8();
+            if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut preview, 88).encode_image(&small).is_ok() {
+                return respond(sock, "200 OK", "image/jpeg", &preview);
+            }
+        }
+    }
+    respond(sock, "200 OK", kind.to_mime_type(), &bytes);
+}
+
+fn send(e: &mut Engine, b: &Value, files: &[String]) -> Result<Value, String> {
     let id = b["chat"].as_str().unwrap_or("").to_string();
     let text = b["text"].as_str().unwrap_or("").trim().to_string();
-    if text.is_empty() {
-        return Err("Write a message first".into());
-    }
+    if text.is_empty() && files.is_empty() { return Err("Write a message or attach an image first".into()); }
+    let text = if text.is_empty() { "See the attached files.".to_owned() } else { text };
     if text.len() > 100_000 {
         return Err("That message is too long".into());
     }
     let i = e.idx(&id).ok_or("No such chat")?;
     let team = e.team();
-    if let Some(l) = b["agents"].as_array() {
+    let target = if let Some(l) = b["agents"].as_array() {
         let pick: Vec<Agent> = l.iter().filter_map(Value::as_str).filter_map(Agent::named).filter(|a| team.contains(a)).collect();
         if pick.is_empty() {
             return Err("Pick at least one agent".into());
         }
-        let s = &mut e.sessions[i];
-        s.cfg.target = Target::of(&pick);
-        e.mark(&id);
+        Target::of(&pick)
+    } else { e.sessions[i].cfg.target };
+    if b["new_session"] == true {
+        let session = e.send_separately(i,Outgoing {text,files:files.to_vec(),target})?;
+        return Ok(json!({"session":session}));
     }
-    let target = e.sessions[i].cfg.target;
-    e.send(&id, Outgoing { text, files: vec![], target });
+    e.sessions[i].cfg.target=target;
+    e.mark(&id);
+    if target.agents().is_empty() { return Err("Pick at least one agent".into()); }
+    e.send(&id, Outgoing { text, files: files.to_vec(), target });
     Ok(json!({}))
 }
 
@@ -584,6 +696,67 @@ fn icon_png(n: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_phone_upload_and_screenshot_round_trip() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::net::Shutdown;
+        let (mut e, _rx, chat) = crate::engine::tests::engine();
+        e.set.remote_devices.push(crate::settings::RemoteDevice { name: "Fixture".into(), token: "test-device".into(), added: 0 });
+        let agent = Agent::Claude;
+        // Keep the model occupied so the uploaded request stays in the durable queue.
+        e.sessions[0].run[agent.i()].state = crate::engine::State::Working;
+        let eng = Arc::new(Mutex::new(e));
+        let request = |path: &str, token: &str, payload: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, addr) = listener.accept().unwrap();
+            let engine = eng.clone();
+            let handler = std::thread::spawn(move || handle(socket, addr, &engine));
+            let method = if payload.is_empty() { "GET" } else { "POST" };
+            write!(client, "{method} {path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{payload}", payload.len()).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            handler.join().unwrap();
+            reply
+        };
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbImage::from_fn(640, 480, |x,y| image::Rgb([(x*y) as u8, (x^y) as u8, (x+y) as u8]))
+            .write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let payload = json!({"chat":chat,"agents":[agent.name()],"images":[STANDARD.encode(&png)]}).to_string();
+        assert!(payload.len() > MAX_BODY);
+        let received = request("/api/send", "test-device", &payload);
+        assert!(received.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&received));
+        let (files, item, artifact, picture) = {
+            let mut e = eng.lock().unwrap();
+            let out = e.sessions[0].work.queue.front().unwrap().outgoing.clone();
+            assert_eq!(out.target, agent.target());
+            let blocks = crate::attachments::blocks(&out.files, crate::attachments::Format::Anthropic).unwrap();
+            assert_eq!(blocks[0]["source"]["data"], STANDARD.encode(&png));
+            let user = Item::new(Author::User, Body::Text { text: out.text, to:Some(out.target), files:out.files.clone(), peer:false });
+            let item = user.id.clone();
+            e.sessions[0].push(user);
+            e.publish_screenshot(0, agent, "Rendered view", &png).unwrap();
+            let view = detail(&e, &chat);
+            assert_eq!(view["items"][0]["images"], json!([0]));
+            assert_eq!(view["items"][1]["images"], json!([0]));
+            assert!(!view.to_string().contains("phone-"));
+            (out.files, item, e.sessions[0].work.artifacts[0].path(), e.sessions[0].items[1].id.clone())
+        };
+        for id in [item, picture] {
+            let route = format!("/api/image?chat={chat}&item={id}&n=0");
+            assert!(request(&route, "unpaired", "").starts_with(b"HTTP/1.1 401"));
+            assert!(request(&route.replace(&format!("chat={chat}"), "chat=other"), "test-device", "").starts_with(b"HTTP/1.1 404"));
+            assert!(request(&route.replace("n=0", "n=1"), "test-device", "").starts_with(b"HTTP/1.1 404"));
+            assert!(request(&route, "test-device", "").ends_with(&png));
+            let preview = request(&format!("{route}&preview=1"), "test-device", "");
+            assert!(preview.starts_with(b"HTTP/1.1 200"));
+        }
+        std::fs::remove_file(&files[0]).unwrap();
+        std::fs::remove_file(artifact).unwrap();
+    }
+
     #[test]
     fn only_the_local_network_is_answered() {
         for ok in ["192.168.1.4", "10.0.0.2", "172.16.5.5", "127.0.0.1", "100.101.1.1", "fe80::1", "fd00::5", "::ffff:192.168.1.9"] {

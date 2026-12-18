@@ -2,7 +2,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::{Value, json};
-use std::io::Cursor;
+use std::{fs, io::Cursor, path::Path};
 
 #[derive(Clone, Copy)]
 pub enum Format { Anthropic, Acp, ChatCompletions }
@@ -22,7 +22,7 @@ pub fn blocks(paths: &[String], format: Format) -> Result<Vec<Value>, String> {
     }).collect()
 }
 
-fn prepare(path: &str) -> anyhow::Result<(&'static str, Vec<u8>)> {
+pub(crate) fn prepare(path: &str) -> anyhow::Result<(&'static str, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
     let format = image::guess_format(&bytes)?;
     let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
@@ -62,6 +62,44 @@ fn prepare(path: &str) -> anyhow::Result<(&'static str, Vec<u8>)> {
         if jpeg.len() <= 3_700_000 { return Ok(("image/jpeg", jpeg)); }
     }
     anyhow::bail!("Image remains too large. Crop it or send a smaller copy.")
+}
+
+pub(crate) fn safe_dir(dir: &Path) -> bool {
+    let Ok(meta) = dir.symlink_metadata() else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return false; }
+    }
+    meta.is_dir()
+}
+
+/// The caller must first authorize the project or chat path. Read from
+/// the returned handle so the final link check and the read use the same file.
+pub(crate) fn safe_open(path: &Path) -> Option<fs::File> {
+    if !safe_dir(path.parent()?) || !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns a live handle and info is valid writable storage for that handle's metadata.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0 && info.nNumberOfLinks == 1 && info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) == 0)
+            .then_some(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let entry = path.symlink_metadata().ok()?;
+        (meta.is_file() && meta.nlink() == 1 && meta.dev() == entry.dev() && meta.ino() == entry.ino()).then_some(file)
+    }
 }
 
 #[cfg(test)]

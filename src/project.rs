@@ -1,6 +1,7 @@
 use crate::model::{Agent, SessionCfg};
 use crate::util;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -115,6 +116,21 @@ pub struct Artifact {
     pub bytes: usize,
 }
 
+const SCREENSHOT_LIMIT: usize = 24 * 1024 * 1024;
+
+pub(crate) fn read_screenshot(root: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let path = crate::api_files::resolve(root, name, false).map_err(|e| e.to_string())?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") || !path.is_file() {
+        return Err("Choose a PNG or JPEG screenshot file in this project.".into());
+    }
+    let file = crate::attachments::safe_open(&path).ok_or("Choose a readable image file without links.")?;
+    let mut data = Vec::new();
+    file.take(SCREENSHOT_LIMIT as u64 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() > SCREENSHOT_LIMIT { return Err("Screenshots must be 24 MiB or smaller.".into()); }
+    Ok(data)
+}
+
 impl Artifact {
     pub fn extension(kind: &str) -> Option<&'static str> {
         match kind {
@@ -137,17 +153,25 @@ impl Artifact {
 
     pub fn write(title: &str, kind: &str, author: Option<Agent>, content: &[u8]) -> Result<Self, String> {
         let title = util::one_line(title.trim(), 110);
-        if title.is_empty() || Self::extension(kind).is_none() || content.is_empty() || content.len() > 1024 * 1024 {
-            return Err("Provide a title, supported format, and content up to 1 MiB.".into());
+        if title.is_empty() || Self::extension(kind).is_none() || content.is_empty() {
+            return Err("Provide a title, supported format, and content.".into());
         }
         if matches!(kind, "png" | "jpeg") {
+            if content.len() > SCREENSHOT_LIMIT { return Err("Screenshots must be 24 MiB or smaller.".into()); }
             let format = if kind == "png" { image::ImageFormat::Png } else { image::ImageFormat::Jpeg };
-            let reader = image::ImageReader::with_format(std::io::Cursor::new(content), format);
-            let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
-            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_000_000 {
-                return Err("Images must fit within 16 megapixels.".into());
+            let reader = || image::ImageReader::with_format(std::io::Cursor::new(content), format);
+            let (w, h) = reader().into_dimensions().map_err(|e| e.to_string())?;
+            if w == 0 || h == 0 || w.max(h) > 8192 || u64::from(w) * u64::from(h) > 16_000_000 {
+                return Err("Images must fit within 16 megapixels and 8192 pixels per side.".into());
             }
+            // Decode before publishing. A valid header alone cannot guarantee a working preview.
+            let mut reader = reader();
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(192 * 1024 * 1024);
+            reader.limits(limits);
+            reader.decode().map_err(|e| format!("Unreadable screenshot. {e}"))?;
         } else {
+            if content.len() > 1024 * 1024 { return Err("Text artifacts must be 1 MiB or smaller.".into()); }
             let text = std::str::from_utf8(content).map_err(|e| e.to_string())?;
             if kind == "json" { serde_json::from_str::<serde_json::Value>(text).map_err(|e| e.to_string())?; }
             if kind == "diagram" {

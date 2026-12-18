@@ -95,6 +95,22 @@ Tandem opens straight into a single dark workspace. Use **Ctrl+N** to start a ch
 
 Open **Design Preview.cmd** beside Tandem.exe to try the interface with sample conversations in a separate workspace. Messages you type there stay in the preview.
 
+### Separate tasks in the same project
+
+Write a task on desktop or phone, open **Sessions** (the branch icon in the chat header), then choose **Send in new session**. Return through the same menu to switch between the original chat and its linked sessions. The original keeps running.
+
+Agents with Tandem tools can suggest a separate task using `propose_session`. You can also ask for a proposal in chat. Read the task and choose **Approve and start** or **Dismiss**. Pending suggestions survive restarts. Only approval creates a session and sends the proposed task to the suggesting agent.
+
+New sessions start in Chat mode with fresh conversation history. They retain the project folder, model settings, permissions and Game development setting. They share the project files unless separate working copies are enabled. Give parallel tasks distinct files to avoid conflicting edits.
+
+### Phone chat and screenshots
+
+Open **Settings → Phone**, enable phone control and pair on a trusted network. Use the image button in the phone composer to preview, remove or send up to four photos per message. Captions are optional. Tandem prepares a PNG or JPEG copy on the phone before uploading. Choose an image-capable model to discuss it. The recipient button opens the team list with model, permissions, activity and skills.
+
+Ask a tool-enabled agent to show you a screenshot. It can use `send_screenshot` with a project-relative PNG or JPEG, or `browser_send_screenshot` for a verified tab in Tandem’s browser when browser tools are enabled. The project tool accepts images up to 24 MiB, 16 megapixels and 8192 pixels per side. Capturing a game or a desktop app requires the agent to have a way to save a screenshot in the project.
+
+Tap an agent screenshot, pasted desktop screenshot or phone upload to view it full size. Paired devices retrieve these images from their chat. Other local file references stay on the PC.
+
 ### Dictate on Windows
 
 Click the **microphone** in any chat to start dictating. Click it again to add the transcript to your draft. Review the text and send it to your selected agents as usual. **×** discards the recording, as does leaving the chat. Recording stops automatically after two minutes.

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Talking to the partner needs no approval: whoever acts on it does so with their own permissions.
-pub const PEER_TOOLS: [&str; 20] = ["partner_status", "ask_partner", "tell_partner", "read_conversation", "workspace_status", "conversation_read", "review_verdict", "delegate_task", "task_status", "wait_task", "complete_task", "plan_ask", "artifact_create", "artifact_list", "artifact_read", "skills_find", "skill_read", "skill_toggle", "check_results", "services_find"];
+pub const PEER_TOOLS: [&str; 21] = ["propose_session", "partner_status", "ask_partner", "tell_partner", "read_conversation", "workspace_status", "conversation_read", "review_verdict", "delegate_task", "task_status", "wait_task", "complete_task", "plan_ask", "artifact_create", "artifact_list", "artifact_read", "skills_find", "skill_read", "skill_toggle", "check_results", "services_find"];
 
 pub struct HubReq {
     pub session: String,
@@ -140,6 +140,8 @@ pub fn tools(which: &str) -> Vec<Value> {
         v.push(t("review_verdict", "Record your verdict for the exact active Build & Review artifact. Use the artifact ID from your review instructions and include your findings. Only the current reviewer can submit a verdict.", json!({"artifact_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","request_changes","blocked"]},"summary":{"type":"string"}}), &["artifact_id","verdict","summary"], false));
         v.push(t("plan_ask", "Ask the user a question during Plan together. To branch from an answered question set parent_id to its ID. Continue planning after submitting; Tandem routes the user's answer back to you.", json!({"question":{"type":"string"},"parent_id":{"type":"string"},"options":{"type":"array","items":{"type":"string"},"maxItems":5}}), &["question"], false));
         v.push(t("plan_tasks", "While writing the final plan in Plan together, split it into tasks the team can run once the user approves: each with a short id, a title, details saying what done means, the ids of earlier tasks it depends_on, and an optional owner (a teammate's name). List tasks in order; a task may depend only on tasks listed before it. Tasks without dependencies between them run at the same time.", json!({"tasks":{"type":"array","maxItems":20,"items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"owner":{"type":"string"}},"required":["id","title"]}}}), &["tasks"], false));
+        v.push(t("propose_session", "Suggest an independent task for a fresh chat in this project. Only the user can approve and start it. Supply a short title and a complete standalone task, including context, boundaries and checks. Do not repeat a pending suggestion.", json!({"title":{"type":"string","minLength":1,"maxLength":90},"task":{"type":"string","minLength":1,"maxLength":8000}}), &["title","task"], false));
+        v.push(t("send_screenshot", "Show the user a screenshot or image from your project inline in this chat. Supply a relative PNG or JPEG path (up to 24 MiB and 16 megapixels). Send only relevant, non-sensitive images.", json!({"path":{"type":"string"},"title":{"type":"string"}}), &["path"], false));
         v.push(t("artifact_create", "Publish an artifact into the conversation, where everyone sees it right away. Markdown for reports and plans. For a diagram (architecture, flow, plan steps, data model) use kind mermaid with a Mermaid flowchart (flowchart TD or LR; shapes [box] (round) {decision} [(store)] ((circle)); links --> -.-> with |labels|; subgraph ... end), and Tandem draws it in its own style. For illustrations, mockups or charts use kind svg; it is shown as a picture. Use UTF-8 text for text formats or base64 for PNG/JPEG.", json!({"title":{"type":"string"},"kind":{"type":"string","enum":["markdown","mermaid","diagram","text","json","html","svg","png","jpeg"],"default":"markdown"},"content":{"type":"string"}}), &["title","content"], false));
         v.push(t("artifact_list", "List published artifacts in this Tandem chat.", json!({}), &[], true));
         v.push(t("artifact_read", "Read a published artifact. Use next_offset to continue reading long text files.", json!({"id":{"type":"string"},"offset":{"type":"integer","minimum":0}}), &["id"], true));
@@ -185,7 +187,8 @@ pub fn tools(which: &str) -> Vec<Value> {
         v.push(t("browser_select_tab", "Select an open browser tab by its ID and return the tab's snapshot.", json!({"tab_id":tab()}), &["tab_id"], false));
         v.push(t("browser_scroll", "Scroll the page by pixels. Positive is down.", json!({"dy":{"type":"integer"}}), &["dy"], false));
         v.push(t("browser_back", "Go back one page.", json!({}), &[], false));
-        v.push(t("browser_screenshot", "Take a picture of the current page.", json!({}), &[], true));
+        v.push(t("browser_screenshot", "Inspect the current page as an image. To show it to the user use browser_send_screenshot.", json!({"tab_id":tab()}), &[], true));
+        v.push(t("browser_send_screenshot", "Capture the visible page in Tandem's browser and show it to the user inline in this chat. Verify the tab and exclude private information.", json!({"tab_id":tab(),"title":{"type":"string"}}), &[], false));
         v.push(t("browser_console", "Read recent console messages from the current page.", json!({}), &[], true));
     }
     v
