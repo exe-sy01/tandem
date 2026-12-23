@@ -837,7 +837,7 @@ impl Chat {
     #[allow(clippy::too_many_arguments)]
     fn item(&mut self, ui: &mut Ui, t: &Theme, it: &Item, a: Agent, think: bool, expand: bool, acts: &mut Vec<Act>) {
         match &it.body {
-            Body::Text { text, to, peer, .. } => {
+            Body::Text { text, to, peer, files } => {
                 if *peer {
                     let to = to.unwrap_or_default().label();
                     Frame::new().fill(t.tint(t.agent(a), 0.08)).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -853,6 +853,10 @@ impl Chat {
                 let b = self.blocks(it, text);
                 if let Some(md::Click::Link(l)) = ui.push_id(&it.id, |ui| md::show(ui, t, &b, t.text)).inner {
                     acts.push(Act::Link(l));
+                }
+                for path in files.iter().filter(|f| crate::media::managed(f).is_some()) {
+                    let label=if crate::media::mime(std::path::Path::new(path)).unwrap().starts_with("audio") { "▶ Preview audio" } else { "▶ Preview video" };
+                    if primary(ui,t,label).clicked() { acts.push(Act::OpenFile(path.clone())); }
                 }
                 if let Some(to) = to {
                     ui.label(txt(format!("{} Sent to {}", ic::CHATS, to.label()), t, -2.0, t.muted));

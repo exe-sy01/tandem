@@ -1919,6 +1919,9 @@ impl Engine {
         let mut effective = self.sessions[i].cfg.of(a).clone();
         let game = !talk && self.sessions[i].cfg.game_development;
         if game {
+            if !self.set.api_text_only.contains(&a) {
+                system += "\nUse send_media to share relevant audio or video previews directly in chat. Render game assets to a playable project file first, such as WAV, MP3, MP4 or WebM. Do not launch an external player or autoplay.";
+            }
             system += &crate::game_dev::guidance(a, self.set.browser_tools && (!in_plan || a.api().is_none()),
                 self.set.api_text_only.contains(&a), effective.skills, in_plan);
         }
@@ -2332,6 +2335,27 @@ impl Engine {
             Msg::CodexReply { tag, result } => self.codex_reply(tag, result),
             Msg::Global(g) => self.global(g),
             Msg::Hub(r) => self.hub_call(r),
+            Msg::MediaReady {request:r,turn,root,file} => {
+                let result=(|| -> Result<Value,String> {
+                    let i=self.idx(&r.session).ok_or("Chat closed.")?;
+                    if self.media_root(i,r.agent)?!=root || self.sessions[i].run[r.agent.i()].turn_no()!=turn {
+                        return Err("The session changed during media preparation.".into());
+                    }
+                    let name=util::base_name(r.args["path"].as_str().unwrap_or_default());
+                    let title=util::one_line(r.args["title"].as_str().filter(|t|!t.trim().is_empty()).unwrap_or(&name),120);
+                    let n=self.sessions[i].push(Item::new(r.agent.author(),Body::Text{
+                        text:title.clone(),to:None,peer:false,files:vec![file.to_string_lossy().into_owned()]
+                    }));
+                    if !self.persist_work(i) {
+                        self.sessions[i].items.pop();
+                        self.sessions[i].dirty.remove(&n);
+                        return Err("Could not save the media message.".into());
+                    }
+                    Ok(json!({"structured":{"shared":true,"title":title}}))
+                })();
+                if result.is_err() { let _=std::fs::remove_file(file); }
+                let _=r.reply.send(result.unwrap_or_else(|error|json!({"error":error})));
+            }
             Msg::BrowserScreenshot { request: r, turn, data } => {
                 let title = r.args["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Browser screenshot");
                 let result = self.idx(&r.session).filter(|&i| {
@@ -3693,6 +3717,23 @@ impl Engine {
         }
         let Some(i) = self.idx(&r.session) else { return no("This chat no longer exists.") };
         match r.tool.as_str() {
+            "send_media" => {
+                let root=match self.media_root(i,r.agent) {Ok(path)=>path, Err(err)=>return no(&err)};
+                let turn=self.sessions[i].run[r.agent.i()].turn_no();
+                let tx=self.tx.clone();
+                std::thread::spawn(move || {
+                    let name=r.args["path"].as_str().unwrap_or_default();
+                    match crate::media::snapshot(std::path::Path::new(&root), name) {
+                        Ok(file) => {
+                            if tx.send(Msg::MediaReady{request:r,turn,root,file:file.clone()}).is_err() {
+                                let _=std::fs::remove_file(file);
+                            }
+                        }
+                        Err(error)=>{ let _=r.reply.send(json!({"error":error})); }
+                    }
+                });
+                return;
+            }
             "propose_session" => {
                 let result = self.propose_session(i, r.agent, &r.args).unwrap_or_else(|error| json!({"error":error}));
                 let _ = r.reply.send(result);

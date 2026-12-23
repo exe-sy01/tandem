@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tandem">
 <meta name="theme-color" content="#14151b">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:">
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Tandem</title>
@@ -253,6 +253,10 @@ button:focus-visible,.chat:focus-visible{outline:2px solid var(--accent);outline
   </footer>
 </div>
 
+<dialog class="viewer" id="player">
+  <header><h1 id="clipTitle"></h1><button class="square" id="closeClip" aria-label="Close player">✕</button></header>
+  <div id="stage" style="display:grid;place-items:center;flex:1;min-height:0;padding:12px"></div>
+</dialog>
 <dialog class="viewer" id="viewer">
   <header><h1 id="caption"></h1><button class="square" id="zoom" aria-label="Toggle zoom"></button><button class="square" id="dismiss" aria-label="Close image">✕</button></header>
   <div id="canvas"><img id="large" alt=""></div>
@@ -485,6 +489,7 @@ function renderChat(c){
       const url="/api/image?"+new URLSearchParams({chat:c.id,item:it.id,n});
       body+='<button class="picture" data-url="'+esc(url)+'" disabled><img alt="'+esc(label)+'"><span class="caption"><span>'+esc(label)+'</span>'+expand+'</span></button>';
     }
+    if(c.game&&it.media)body+='<button class="clip" data-item="'+esc(it.id)+'">▶ Preview '+(it.media.video?"video":"audio")+'</button>';
     if(it.skills?.length)body+='<div class="skills">Skills · '+it.skills.map(esc).join(" · ")+'</div>';
     const to=user&&it.to?" <small>to "+esc(it.to)+"</small>":it.peer?" <small>to the team</small>":"";
     const model=it.model&&!user?"<small>"+esc(it.model)+"</small>":"";
@@ -501,6 +506,7 @@ function renderChat(c){
     if(cached?.url)displayPreview(btn,cached.url);
     else photosInView.observe(btn);
   });
+  box.querySelectorAll(".clip").forEach(b=>b.onclick=()=>playClip(c,c.items.find(it=>it.id===b.dataset.item)));
   wireCards(c);
   if(keep){const i=document.querySelector('[data-ap="'+keep[0]+'"] [data-other]');if(i){i.focus();i.setSelectionRange(keep[1],keep[1])}}
   const busy=c.agents.filter(a=>a.busy).map(a=>a.name);
@@ -524,7 +530,30 @@ $("jump").onclick=()=>{$("tscroll").scrollTop=$("tscroll").scrollHeight;trackScr
 // The authorization header stays out of image URLs. Reuse previews across state updates.
 const previews=new Map();
 let mediaAbort=new AbortController(),fullSize=null;
+let clipRequest=null;
+$("closeClip").onclick=()=>$("player").close();
+$("player").onclose=()=>{
+  clipRequest?.abort();
+  const el=$("stage").querySelector("audio,video");
+  if(el){el.pause();URL.revokeObjectURL(el.src);el.removeAttribute("src");el.load()}
+  clipRequest=null;$("stage").replaceChildren();
+};
+async function playClip(c,it){
+  const req=clipRequest=new AbortController();
+  $("clipTitle").textContent=it.text;$("stage").textContent="Loading clip…";$("player").showModal();
+  try{
+    const url="/api/media?"+new URLSearchParams({chat:c.id,item:it.id,n:it.media.index});
+    const blob=await fetchPhoto(url,req.signal);
+    if(req!==clipRequest)return;
+    const el=document.createElement(it.media.video?"video":"audio");
+    el.style="width:100%;max-height:70vh;min-width:0";
+    el.controls=true;el.playsInline=true;
+    el.onerror=()=>{if(req===clipRequest)$("clipTitle").textContent="Unsupported format on this device"};
+    el.src=URL.createObjectURL(blob);$("stage").replaceChildren(el);
+  }catch{if(req===clipRequest)$("stage").textContent="Clip unavailable. Check Game development mode."}
+}
 function clearPictures(){
+  $("player").close();
   photosInView.disconnect();mediaAbort.abort();mediaAbort=new AbortController();
   for(const entry of previews.values())if(entry.url)URL.revokeObjectURL(entry.url);
   previews.clear();$("msgs").replaceChildren();

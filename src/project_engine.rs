@@ -3,6 +3,19 @@ use crate::project::{Artifact, CheckRun, CheckResult, Preset};
 use base64::Engine as _;
 
 impl Engine {
+    pub(super) fn media_root(&self, i: usize, agent: Agent) -> Result<String,String> {
+        let s=&self.sessions[i];
+        let run=&s.run[agent.i()];
+        let cwd=s.cwd_of(agent);
+        if !s.cfg.game_development || s.cfg.talk || !s.busy(agent) || run.stopping || util::is_talk_dir(&cwd)
+            || (s.cfg.separate && !s.cfg.copies.iter().any(|c| c.agent==agent))
+            || (agent.api().is_some() && (self.set.api_text_only.contains(&agent) || !self.set.enabled_connections.contains(&agent)
+                || run.api_root.is_none() || std::fs::canonicalize(&cwd).ok()!=run.api_root)) {
+            return Err("Media sharing requires an active Game development turn.".into());
+        }
+        Ok(cwd)
+    }
+
     pub fn steer_user(&mut self, i: usize, agent: Agent, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() { return; }

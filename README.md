@@ -47,6 +47,12 @@ Choose **Game development** beside Talk and Code in the composer. On narrow layo
 - **Assets** starts with existing project content. Agents can search for free resources and check the original license, attribution, redistribution and engine compatibility. The mode grants no new file, terminal or purchasing permissions.
 - **Skills** includes game disciplines even before the project has an engine manifest. Existing skill modes, sharing and project exclusions still apply.
 
+### Audio and video previews
+
+In **Game development** mode, open the inspector and choose **Files → Media**, or select a media file in the tree. Press **Play** to start. You can pause, scrub, loop, adjust the player volume and reload an updated export. Leaving the player stops playback. Desktop playback uses an isolated instance of Chrome or Edge.
+
+Ask an agent to share a sound effect, music track or gameplay recording with `send_media`. Tandem keeps a copy of a project clip up to 128 MiB and shows a preview button in the conversation. Paired phones can load those previews while Game development is enabled. A phone downloads the clip when you open the preview. Playback depends on device codecs. Try WAV or MP3 for audio and MP4 or WebM for video. Export engine-specific assets first.
+
 ## Parallel project work
 
 In project chats, Tandem asks each lead agent to split substantial independent work among

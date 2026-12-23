@@ -14,6 +14,7 @@ use tungstenite::{Message, WebSocket};
 pub enum Cmd {
     Open(String),
     Office(Value),
+    Media(Value),
     Back,
     Forward,
     Reload,
@@ -66,12 +67,15 @@ fn read_frame<S: std::io::Read + std::io::Write>(ws: &mut WebSocket<S>) -> tungs
 
 impl Browser {
     pub fn start(chrome: PathBuf, home: String, wake: impl Fn() + Send + 'static) -> Self {
-        Self::spawn(chrome, home, false, wake)
+        Self::spawn(chrome, home, false, None, wake)
     }
     pub fn office(chrome: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        Self::spawn(chrome, "about:blank".into(), true, wake)
+        Self::spawn(chrome, "about:blank".into(), true, None, wake)
     }
-    fn spawn(chrome: PathBuf, home: String, office: bool, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn media(chrome: PathBuf, file: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
+        Self::spawn(chrome, "about:blank".into(), true, Some(file), wake)
+    }
+    fn spawn(chrome: PathBuf, home: String, office: bool, media: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = channel();
         let view: Arc<Mutex<View>> = Default::default();
         let v2 = view.clone();
@@ -83,7 +87,7 @@ impl Browser {
                 } else {
                     (crate::util::data_dir().join("browser"), None)
                 };
-                let mut worker = Worker::launch(chrome, v2.clone(), profile, office)?;
+                let mut worker = Worker::launch(chrome, v2.clone(), profile, office, media)?;
                 worker.run(rx, home, &wake)
             })();
             let mut v = v2.lock().unwrap();
@@ -140,6 +144,7 @@ struct Worker {
     size: (u32, u32, f32),
     visible: bool,
     office: bool,
+    media: Option<PathBuf>,
     interactive: bool,
 }
 
@@ -189,12 +194,13 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf, office: bool) -> Result<Self, String> {
+    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf, office: bool, media: Option<PathBuf>) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&profile);
         let port_file = profile.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
         let mut c = Command::new(&chrome);
-        c.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false", "--mute-audio=false"]);
+        c.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false"]);
+        if media.is_none() { c.arg("--mute-audio=false"); }
         if office {
             c.args(["--incognito", "--disable-background-networking", "--disable-extensions", "--disable-component-update", "--disable-sync"]);
         }
@@ -230,7 +236,7 @@ impl Worker {
         let mut w = Self {
             child, ws, view, id: 0, session: String::new(), target: String::new(), sessions: HashMap::new(),
             worlds: HashMap::new(), latest: HashMap::new(), waits: vec![],
-            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, office, interactive: false,
+            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, office, media, interactive: false,
         };
         let _ = w.call("Target.setDiscoverTargets", json!({"discover":true}), false);
         Ok(w)
@@ -365,10 +371,20 @@ impl Worker {
         self.view.lock().unwrap().running = true;
         if self.office {
             self.call("Runtime.addBinding", json!({"name":"tandemEvent"}), true)?;
-            self.call("Network.enable", json!({}), true)?;
-            self.call("Network.setBlockedURLs", json!({"urls":["*"]}), true)?;
-            let source = concat!("/* ", include_str!("../assets/habblaud/LICENSE"), " */\n", include_str!("../assets/habblaud/office.min.js"));
-            self.office_eval(source)?;
+            if let Some(path) = self.media.clone() {
+                self.interactive = true;
+                // Only a File object crosses into this isolated blank page. Never navigate to project content.
+                self.office_eval(include_str!("media.js"))?;
+                let doc = self.call("DOM.getDocument", json!({}), true)?;
+                let input = self.call("DOM.querySelector", json!({"nodeId":doc["root"]["nodeId"],"selector":"input"}), true)?;
+                self.call("DOM.setFileInputFiles", json!({"nodeId":input["nodeId"],"files":[path]}), true)?;
+                self.office_eval("window.loadClip()")?;
+            } else {
+                self.call("Network.enable", json!({}), true)?;
+                self.call("Network.setBlockedURLs", json!({"urls":["*"]}), true)?;
+                let source = concat!("/* ", include_str!("../assets/habblaud/LICENSE"), " */\n", include_str!("../assets/habblaud/office.min.js"));
+                self.office_eval(source)?;
+            }
         }
         let mut started = self.office;
         loop {
@@ -539,6 +555,12 @@ impl Worker {
 
     fn cmd(&mut self, c: Cmd) -> Result<(), String> {
         match c {
+            Cmd::Media(data) => {
+                if self.media.is_some() {
+                    let result = self.call("Runtime.evaluate", json!({"expression":format!("window.clipControl({data})"),"userGesture":true}),true)?;
+                    if result.get("exceptionDetails").is_some() { return Err("Playback control failed.".into()); }
+                }
+            }
             Cmd::Office(data) => {
                 if self.office {
                     if let Some(fps) = data["fps"].as_u64() {
@@ -1104,7 +1126,7 @@ mod tests {
         let (tx, rx) = channel();
         let profile = dir.join("profile");
         let browser = std::thread::spawn(move || {
-            let mut worker = Worker::launch(chrome, Default::default(), profile, false).unwrap();
+            let mut worker = Worker::launch(chrome, Default::default(), profile, false, None).unwrap();
             worker.run(rx, "about:blank".into(), &|| {}).unwrap();
         });
         let request = |name: &str, args: Value, caller: &str| {

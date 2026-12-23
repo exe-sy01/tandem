@@ -681,6 +681,7 @@ pub enum Msg {
     CodexReply { tag: crate::codex::Tag, result: Result<serde_json::Value, String> },
     Global(Global),
     Hub(crate::hub::HubReq),
+    MediaReady { request: crate::hub::HubReq, turn:u64, root:String, file:std::path::PathBuf },
     BrowserScreenshot { request: crate::hub::HubReq, turn: u64, data: Vec<u8> },
     ApiTool { run: u64, request: crate::hub::HubReq },
     /// A snapshot is ready: before a turn (`changes` is None) or after it.

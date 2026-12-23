@@ -54,7 +54,7 @@ impl Hub {
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         #[cfg(test)]
         let exe = std::env::var("TANDEM_TEST_BRIDGE").unwrap_or(exe);
-        let enabled = format!("w{}{}{}", if peer {"p"} else {""}, if browser {"b"} else {""}, if game && browser {"g"} else {""});
+        let enabled = format!("w{}{}{}", if peer {"p"} else {""}, if browser {"b"} else {""}, if game {"g"} else {""});
         let token = {
             let mut grants = self.grants.lock().unwrap();
             let grant = grants.entry((session.to_owned(), agent)).or_insert_with(|| Grant { token: String::new(), tools: String::new() });
@@ -141,6 +141,9 @@ pub fn tools(which: &str) -> Vec<Value> {
         v.push(t("plan_ask", "Ask the user a question during Plan together. To branch from an answered question set parent_id to its ID. Continue planning after submitting; Tandem routes the user's answer back to you.", json!({"question":{"type":"string"},"parent_id":{"type":"string"},"options":{"type":"array","items":{"type":"string"},"maxItems":5}}), &["question"], false));
         v.push(t("plan_tasks", "While writing the final plan in Plan together, split it into tasks the team can run once the user approves: each with a short id, a title, details saying what done means, the ids of earlier tasks it depends_on, and an optional owner (a teammate's name). List tasks in order; a task may depend only on tasks listed before it. Tasks without dependencies between them run at the same time.", json!({"tasks":{"type":"array","maxItems":20,"items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"owner":{"type":"string"}},"required":["id","title"]}}}), &["tasks"], false));
         v.push(t("propose_session", "Suggest an independent task for a fresh chat in this project. Only the user can approve and start it. Supply a short title and a complete standalone task, including context, boundaries and checks. Do not repeat a pending suggestion.", json!({"title":{"type":"string","minLength":1,"maxLength":90},"task":{"type":"string","minLength":1,"maxLength":8000}}), &["title","task"], false));
+        if which.contains('g') {
+            v.push(t("send_media","Share a playable local audio or video file from this game project in chat. The user chooses when to play it. Up to 128 MiB.",json!({"path":{"type":"string","description":"Project-relative media path"},"title":{"type":"string"}}), &["path"],false));
+        }
         v.push(t("send_screenshot", "Show the user a screenshot or image from your project inline in this chat. Supply a relative PNG or JPEG path (up to 24 MiB and 16 megapixels). Send only relevant, non-sensitive images.", json!({"path":{"type":"string"},"title":{"type":"string"}}), &["path"], false));
         v.push(t("artifact_create", "Publish an artifact into the conversation, where everyone sees it right away. Markdown for reports and plans. For a diagram (architecture, flow, plan steps, data model) use kind mermaid with a Mermaid flowchart (flowchart TD or LR; shapes [box] (round) {decision} [(store)] ((circle)); links --> -.-> with |labels|; subgraph ... end), and Tandem draws it in its own style. For illustrations, mockups or charts use kind svg; it is shown as a picture. Use UTF-8 text for text formats or base64 for PNG/JPEG.", json!({"title":{"type":"string"},"kind":{"type":"string","enum":["markdown","mermaid","diagram","text","json","html","svg","png","jpeg"],"default":"markdown"},"content":{"type":"string"}}), &["title","content"], false));
         v.push(t("artifact_list", "List published artifacts in this Tandem chat.", json!({}), &[], true));

@@ -281,6 +281,7 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
     let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
     let out = match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/api/state") => Ok(state(eng, r.q("v"), r.q("chat"), r.q("wait") == "1")),
+        ("GET", "/api/media") => return serve_media(&mut sock,eng,&r),
         ("GET", "/api/image") => return serve_image(&mut sock, eng, &r),
         ("POST", "/api/send") => {
             // Validate and decode on the request thread, outside the desktop engine lock.
@@ -491,6 +492,8 @@ fn item(it: &Item, cwd: &str) -> Option<Value> {
             for (n, path) in files.iter().enumerate() {
                 if it.author == Author::User && images::attachment_name(path) {
                     pictures.push(n);
+                } else if it.author.agent().is_some() && let Some(mime)=crate::media::managed(path) {
+                    v["media"]=json!({"index":n,"video":mime.starts_with("video/")});
                 } else { other.push(util::base_name(path)); }
             }
             v["images"] = pictures.into();
@@ -575,6 +578,7 @@ fn detail(e: &Engine, id: &str) -> Value {
         })
         .collect();
     json!({"id":s.id,"title":s.title,"project":if s.cfg.talk { "Talk".into() } else { util::base_name(&s.cwd) },"flow":s.cfg.flow.label(),
+        "game":s.cfg.game_development && !s.cfg.talk,
         "projectChat":!s.cfg.talk && !util::is_talk_dir(&s.cwd),"separate":s.cfg.separate,
         "proposals":s.work.session_proposals.iter().map(|p| json!({"id":p.id,"agent":p.agent.name(),"title":p.title,"task":p.task,
             "access":perm_label(p.agent,&s.cfg.of(p.agent).perm)})).collect::<Vec<_>>(),
@@ -596,6 +600,25 @@ fn image_path(it: &Item, index: usize) -> Option<std::path::PathBuf> {
             images::attachment_path(path).then(|| path.into())
         }
         _ => None,
+    }
+}
+
+fn serve_media(sock:&mut TcpStream,eng:&Arc<Mutex<Engine>>,req:&Req) {
+    let missing=|sock:&mut TcpStream|respond(sock,"404 Not Found","text/plain",b"Media unavailable");
+    let path=(|| {
+        let e=eng.lock().unwrap();
+        let s=e.sessions.iter().find(|s|s.id==req.q("chat") && s.cfg.game_development && !s.cfg.talk)?;
+        let it=s.items.iter().find(|it|it.id==req.q("item") && it.author.agent().is_some())?;
+        let Body::Text{files,..}=&it.body else{return None};
+        files.get(req.q("n").parse::<usize>().ok()?).cloned()
+    })();
+    let Some(path)=path else{return missing(sock)};
+    let Some(mime)=crate::media::managed(&path) else{return missing(sock)};
+    let Some(file)=crate::attachments::safe_open(std::path::Path::new(&path)) else{return missing(sock)};
+    let Ok(size)=file.metadata().map(|m|m.len()) else{return missing(sock)};
+    if size>crate::media::LIMIT{return missing(sock)}
+    if write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").is_ok() {
+        let _=std::io::copy(&mut file.take(size),sock);
     }
 }
 
@@ -696,6 +719,55 @@ fn icon_png(n: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_media_reaches_only_the_paired_chat() {
+        use crate::engine::State;
+        use crate::hub::HubReq;
+        let (mut e, rx, chat) = crate::engine::tests::engine();
+        e.set.remote_devices.push(crate::settings::RemoteDevice { name:"Fixture".into(), token:"media-device".into(), added:0 });
+        let agent=Agent::Claude;
+        e.sessions[0].run[agent.i()].state=State::Working;
+        let path=std::path::Path::new(&e.sessions[0].cwd).join("sound.wav");
+        let sample=b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data\x00\x00\x00\x00";
+        std::fs::write(&path,sample).unwrap();
+        let share=|e:&mut Engine| {
+            let (reply,result)=std::sync::mpsc::channel();
+            e.handle(Msg::Hub(HubReq{session:chat.clone(),agent,reply,tool:"send_media".into(),
+                args:json!({"title":"Sound effect","path":"sound.wav"})}));
+            result
+        };
+        assert!(share(&mut e).try_recv().unwrap()["error"].is_string());
+        e.sessions[0].cfg.game_development=true;
+        let result=share(&mut e);
+        e.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(result.try_recv().unwrap()["structured"]["shared"],true);
+        std::fs::remove_file(path).unwrap();
+        let state=detail(&e,&chat);
+        let clip=&state["items"][0];
+        assert_eq!(clip["media"]["video"],false);
+        assert!(!state.to_string().contains("media-"));
+        let Body::Text{files,..}=&e.sessions[0].items[0].body else {panic!()};
+        let copy=files[0].clone();
+        let eng=Arc::new(Mutex::new(e));
+        let fetch=|session:&str,token:&str|{
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket,addr)=listener.accept().unwrap();
+            let item=clip["id"].as_str().unwrap();
+            write!(client,"GET /api/media?chat={session}&item={item}&n=0 HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n").unwrap();
+            handle(socket,addr,&eng);
+            let mut reply=vec![];
+            client.read_to_end(&mut reply).unwrap();
+            reply
+        };
+        assert!(fetch(&chat,"bad").starts_with(b"HTTP/1.1 401"));
+        assert!(fetch("other","media-device").starts_with(b"HTTP/1.1 404"));
+        assert!(fetch(&chat,"media-device").ends_with(sample));
+        eng.lock().unwrap().sessions[0].cfg.game_development=false;
+        assert!(fetch(&chat,"media-device").starts_with(b"HTTP/1.1 404"));
+        std::fs::remove_file(copy).unwrap();
+    }
+
     #[test]
     fn paired_phone_upload_and_screenshot_round_trip() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};

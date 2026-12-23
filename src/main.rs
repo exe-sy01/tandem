@@ -4,6 +4,7 @@ mod acp;
 mod api;
 mod api_files;
 mod attachments;
+mod media;
 mod browser;
 mod catalog;
 mod claude;

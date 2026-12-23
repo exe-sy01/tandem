@@ -4,6 +4,7 @@ mod design;
 mod guild;
 mod navigation;
 mod office;
+mod player;
 mod studio;
 pub mod md;
 pub mod prefs;
@@ -590,6 +591,10 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
         self.workspace_view(root, e);
+        if self.files.player.as_ref().is_some_and(|p| self.page != Page::Chat || !e.set.dock_open || e.set.dock!="files"
+            || self.cur.as_ref()!=Some(&p.session) || !e.sessions.iter().any(|s|s.id==p.session && s.cfg.game_development && !s.cfg.talk)) {
+            self.files.player=None;
+        }
         #[cfg(windows)]
         {
             let active = self.cur.as_deref().filter(|id| self.page == Page::Chat && e.idx(id).is_some());
