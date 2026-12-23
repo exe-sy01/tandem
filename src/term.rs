@@ -47,7 +47,10 @@ impl Term {
             }
         }
         c.env("TERM", "xterm-256color");
-        if std::path::Path::new(cwd).is_dir() {
+        if !cwd.is_empty() {
+            if !std::path::Path::new(cwd).is_dir() {
+                return Err(format!("Working directory unavailable: {cwd}"));
+            }
             c.cwd(cwd);
         }
         let child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;

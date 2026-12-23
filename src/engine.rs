@@ -76,6 +76,7 @@ pub struct Run {
     stop_at: Option<Instant>,
     pub(crate) turn_no: u64,
     used_skills: Vec<String>,
+    pub api_usage: crate::billing::Usage,
     skill_query: Option<String>,
     auto_paths: Vec<String>,
     game_briefs: Vec<String>,
@@ -125,6 +126,7 @@ impl Run {
     fn begin_turn(&mut self, turn: u64) {
         self.turn_no = turn;
         self.used_skills.clear();
+        self.api_usage = Default::default();
         self.skill_query = None;
     }
 
@@ -577,6 +579,31 @@ pub fn clean_tags(t: &str) -> String {
     t.replace(AGREED, "").replace(APPROVED, "").trim_end().to_string()
 }
 
+#[derive(Debug)]
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    at: Instant,
+    pub git_project: Option<String>,
+}
+
+impl Toast {
+    pub fn new(text: String, error: bool) -> Self {
+        Self { text, error, at: Instant::now(), git_project: None }
+    }
+
+    pub(crate) fn checkpoint(error: String, cwd: String) -> Self {
+        if error.contains("git config set advice.addIgnoredFile false") || error.contains("git config advice.addIgnoredFile false") {
+            let detail = error.split("hint:").next().unwrap_or_default().trim();
+            let mut toast = Self::new(format!("Undo unavailable for this turn. {detail}"), true);
+            toast.git_project = Some(cwd);
+            toast
+        } else {
+            Self::new(format!("This turn cannot be undone: the project could not be saved ({error})"), true)
+        }
+    }
+}
+
 pub struct Engine {
     #[cfg(windows)]
     pub voice: crate::voice::Voice,
@@ -584,6 +611,7 @@ pub struct Engine {
     pub updater: crate::updater::Updater,
     pub set: Settings,
     pub store: Store,
+    pub api_totals: [crate::billing::Usage; N],
     pub tx: Sender<Msg>,
     pub sessions: Vec<Session>,
     pub models: [Vec<ModelInfo>; N],
@@ -598,7 +626,7 @@ pub struct Engine {
     pub daily: Vec<(String, u64)>,
     pub mcp: [Vec<McpRow>; N],
     pub skills: [Vec<SkillRow>; N],
-    pub toasts: Vec<(String, bool, Instant)>,
+    pub toasts: Vec<Toast>,
     pub browser: Option<Browser>,
     /// A panel the UI should bring forward.
     pub show: Option<String>,
@@ -617,9 +645,7 @@ pub struct Engine {
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-pub(crate) fn toast_lifetime(error: bool) -> Duration {
-    Duration::from_secs(if error { 9 } else { 5 })
-}
+pub(crate) const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 
 impl Engine {
     pub fn new(set: Settings, tx: Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Self> {
@@ -638,6 +664,7 @@ impl Engine {
             voice: Default::default(),
             #[cfg(windows)]
             updater: Default::default(),
+            api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
             attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
@@ -878,7 +905,7 @@ impl Engine {
     }
 
     pub fn toast(&mut self, t: impl Into<String>, error: bool) {
-        self.toasts.push((t.into(), error, Instant::now()));
+        self.toasts.push(Toast::new(t.into(), error));
     }
 
     // ---- sessions ----
@@ -1118,7 +1145,7 @@ impl Engine {
                 true
             }
             Err(e) => {
-                if !self.toasts.iter().any(|t| t.0.starts_with("Could not save work:")) {
+                if !self.toasts.iter().any(|t| t.text.starts_with("Could not save work:")) {
                     self.toast(format!("Could not save work: {e}"), true);
                 }
                 false
@@ -1654,7 +1681,7 @@ impl Engine {
                 };
                 SnapshotChanges { files, shared }
             });
-            let _ = tx.send(Msg::Snap { session, agent: a, turn, result, changes });
+            let _ = tx.send(Msg::Snap { session, agent: a, turn, cwd: c2, result, changes });
         });
         let job = crate::snap::Job::Take { cwd, name, deadline, reply };
         if w.send(job).is_err() {
@@ -1668,7 +1695,7 @@ impl Engine {
         }
     }
 
-    fn snapped(&mut self, session: &str, a: Agent, turn: u64, result: Result<String, String>, changes: Option<SnapshotChanges>) {
+    fn snapped(&mut self, session: &str, a: Agent, turn: u64, cwd: String, result: Result<String, String>, changes: Option<SnapshotChanges>) {
         let Some(i) = self.idx(session) else { return };
         let s = &mut self.sessions[i];
         match changes {
@@ -1682,10 +1709,9 @@ impl Engine {
                 r.snapshot_deadline = None;
                 match result {
                     Ok(pre) => {
-                        let cwd = s.cwd_of(a);
                         s.checkpoints.push(Checkpoint { agent: a, turn, pre, post: None, files: vec![], undone: false, cwd })
                     }
-                    Err(e) => self.toast(format!("This turn cannot be undone: the project could not be saved ({e})"), true),
+                    Err(e) => self.toasts.push(Toast::checkpoint(e, cwd)),
                 }
                 let s = &mut self.sessions[i];
                 if s.run[a.i()].stopping {
@@ -1976,7 +2002,7 @@ impl Engine {
                     };
                 }
             }
-            let turn = crate::api::Turn { provider, model: model.clone(), system, history, prompt, images,
+            let turn = crate::api::Turn { cache: !self.set.anthropic_cache_off, provider, model: model.clone(), system, history, prompt, images,
                 game_briefs: if game && !in_plan && !tools.is_empty() {
                     std::mem::take(&mut s.run[a.i()].game_briefs)
                 } else { vec![] },
@@ -2401,7 +2427,7 @@ impl Engine {
                     }
                 }
             }
-            Msg::Snap { session, agent, turn, result, changes } => self.snapped(&session, agent, turn, result, changes),
+            Msg::Snap { session, agent, turn, cwd, result, changes } => self.snapped(&session, agent, turn, cwd, result, changes),
             Msg::ReviewBase { session, agent, turn, id, result } => self.review_baseline_ready(&session, agent, turn, &id, result),
             Msg::ReviewArtifact { session, agent, id, result } => {
                 self.review_artifact_ready(&session, agent, &id, result);
@@ -2445,7 +2471,7 @@ impl Engine {
                 for w in l {
                     let before = mine.iter().find(|x| x.label == w.label).map_or(0.0, |x| x.used);
                     if before > 0.0 && before < 90.0 && w.used >= 90.0 {
-                        self.toasts.push((format!("{}: {:.0}% of {} used", a.name(), w.used, w.label.to_lowercase()), true, Instant::now()));
+                        self.toasts.push(Toast::new(format!("{}: {:.0}% of {} used", a.name(), w.used, w.label.to_lowercase()), true));
                     }
                     match mine.iter_mut().find(|x| x.label == w.label) {
                         Some(x) => *x = w,
@@ -2835,6 +2861,13 @@ impl Engine {
                     c.1 = max;
                 }
             }
+            Ev::ApiSpend(model, usage) => {
+                self.api_totals[a.i()].add(usage);
+                s.run[a.i()].api_usage.add(usage);
+                if let Err(err) = self.store.record_api(a, &model, &s.id, usage) {
+                    self.toasts.push(Toast::new(format!("Could not save API usage: {err}"),true));
+                }
+            }
             Ev::Spent { model, input, cached, output } => {
                 let m = if model.is_empty() { s.run[a.i()].model_live.clone() } else { model };
                 let _ = self.store.spent(a, &m, &s.id, input, cached, output);
@@ -2912,6 +2945,13 @@ impl Engine {
             s.notice(a.author(), e.clone(), true);
         } else if stopped && was_busy {
             s.notice(a.author(), "Stopped", false);
+        }
+        let usage = std::mem::take(&mut s.run[a.i()].api_usage);
+        if usage.requests > 0 && let Some(n) = s.items.iter().rposition(|it|
+            it.author == a.author() && it.turn == s.run[a.i()].turn_no)
+        {
+            s.items[n].api_usage = Some(usage);
+            s.touch(n);
         }
         // A skill can load during streaming, or a turn can finish with just tools.
         let auto = std::mem::take(&mut s.run[a.i()].auto_paths);
@@ -4004,7 +4044,7 @@ impl Engine {
         if self.last_usage.elapsed() > Duration::from_secs(300) {
             self.refresh_usage();
         }
-        self.toasts.retain(|t| t.2.elapsed() < toast_lifetime(t.1));
+        self.toasts.retain(|t| t.at.elapsed() < TOAST_LIFETIME);
     }
 
     fn check_snapshot_deadlines(&mut self) {
@@ -4016,7 +4056,7 @@ impl Engine {
                 if run.snapshot_deadline.is_some_and(|deadline| now >= deadline) {
                     let id = session.id.clone();
                     let turn = run.turn_no;
-                    self.snapped(&id, agent, turn, Err("Git took too long; continuing with the model now".into()), None);
+                    self.snapped(&id, agent, turn, session.cwd_of(agent), Err("Git took too long; continuing with the model now".into()), None);
                 }
             }
         }
@@ -4269,6 +4309,7 @@ pub(crate) mod tests {
             updater: Default::default(),
             #[cfg(windows)]
             voice: Default::default(),
+            api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
             attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
@@ -4806,6 +4847,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn anthropic_reply_includes_helpers_and_is_saved() {
+        let (mut e, _, id) = engine();
+        let a = Agent::Anthropic;
+        let model = "claude-sonnet-4-6";
+        let usage = crate::billing::Usage::from_response(model, &json!({
+            "input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":200
+        }));
+        let r = &mut e.sessions[0].run[a.i()];
+        r.begin_turn(1);
+        r.state = State::Working;
+        for _ in 0..3 { e.event(0,a,Ev::ApiSpend(model.into(),usage)); }
+        e.event(0,a,Ev::TextDone {id:"reply".into(),text:"Done".into()});
+        e.event(0,a,Ev::TurnDone {error:None});
+        e.flush(true);
+        let total = e.store.api_totals().unwrap()[a.i()];
+        assert_eq!(total.requests,3);
+        assert_eq!(total.nano_usd,4_500_000);
+        assert_eq!(total,e.api_totals[a.i()]);
+        assert_eq!(e.store.daily(1)[0][a.i()],2460);
+        assert!(e.store.items(&id).unwrap().iter().any(|item| item.api_usage == Some(total)));
+    }
+
+    #[test]
     fn expired_undo_checkpoint_releases_the_model_and_ignores_a_late_result() {
         let (mut engine, _, id) = engine();
         let (worker, jobs) = channel();
@@ -4816,10 +4880,10 @@ pub(crate) mod tests {
         let turn = engine.sessions[0].run[Agent::Claude.i()].turn_no();
         engine.sessions[0].run[Agent::Claude.i()].snapshot_deadline = Some(Instant::now());
         engine.tick();
-        engine.snapped(&id, Agent::Claude, turn, Ok("late".into()), None);
+        engine.snapped(&id, Agent::Claude, turn, String::new(), Ok("late".into()), None);
         assert!(!engine.sessions[0].busy(Agent::Claude));
         assert!(engine.sessions[0].checkpoints.is_empty());
-        assert!(engine.toasts.iter().any(|(message, _, _)| message.contains("took too long")));
+        assert!(engine.toasts.iter().any(|toast| toast.text.contains("took too long")));
     }
 
     #[test]
@@ -4855,7 +4919,7 @@ pub(crate) mod tests {
         session.items.push(edit);
         session.run[Agent::Claude.i()].turn_no = turn + 1;
         session.run[Agent::Claude.i()].shared = false;
-        engine.snapped(&id, Agent::Claude, turn, Ok("after".into()), Some(SnapshotChanges {
+        engine.snapped(&id, Agent::Claude, turn, String::new(), Ok("after".into()), Some(SnapshotChanges {
             files: vec!["mine.txt".into(), "theirs.txt".into()], shared: true,
         }));
         assert_eq!(engine.sessions[0].checkpoints[0].files, ["mine.txt"]);
@@ -5322,7 +5386,7 @@ pub(crate) mod tests {
                 }
                 assert!(Instant::now() < until, "watch did not produce an index update");
             }
-            assert!(!e.toasts.iter().any(|(_, error, _)| *error), "{:?}", e.toasts);
+            assert!(!e.toasts.iter().any(|toast| toast.error), "{:?}", e.toasts);
         };
         std::fs::write(root.join("a.txt"), "one").unwrap();
         e.open_chat(&id);

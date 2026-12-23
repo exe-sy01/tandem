@@ -138,6 +138,11 @@ impl App {
         };
         match hook("TANDEM_VIEW").unwrap_or_default().as_str() {
             "changelog" => app.prefs.changelog = true,
+            "git-hint" => {
+                let mut e = app.eng.lock().unwrap();
+                let cwd = e.sessions[0].cwd.clone();
+                e.toasts.push(engine::Toast::checkpoint("The following paths are ignored by one of your .gitignore files: .vs Binaries DerivedDataCache Intermediate Saved hint: Use -f if you really want to add them. hint: Disable this message with git config set advice.addIgnoredFile false".into(),cwd));
+            }
             "notices" => {
                 app.prefs.command = Some(("Claude update".into(), "claude".into(), vec!["update".into()]));
                 app.eng.lock().unwrap().toast("Project indexed · 240 searchable files",false);
@@ -611,11 +616,10 @@ impl eframe::App for App {
             self.chat.office.hide();
         }
         self.dialogs(&ctx, e);
-        if let Some((title, exe, args)) = self.prefs.run.take() {
+        if let Some(notifications::Command { title, exe, args, cwd }) = self.prefs.run.take() {
             e.set.term_open = true;
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            let home = dirs::home_dir().unwrap_or_default().to_string_lossy().to_string();
-            self.terms.open(&ctx, &exe, &a, &home, Some(&title));
+            self.terms.open(&ctx, &exe, &a, &cwd, Some(&title));
         }
         if let Some(r) = ctx.input(|i| i.viewport().inner_rect)
             && r.width() > 400.0

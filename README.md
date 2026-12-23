@@ -205,7 +205,15 @@ Chats and settings live in `%APPDATA%\Tandem`.
 
 Choose **Standard** or **Compact** in **Settings → Appearance**. Use the chat header chevron to show or hide the toolbar. Very narrow chats put the tools in the three-dot menu.
 
-Hover over a notification to keep it visible. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
+Notifications fade out automatically after five seconds. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
+
+### Direct API spending and prompt caching
+
+Replies and Usage show costs in USD for direct API calls, including tool rounds and subagents. Usage combines all recorded providers on this installation. A tilde marks estimates. Net cache savings compare the same token counts at standard uncached rates with the price after read discounts and write premiums. A negative difference appears as extra cache cost. The comparison count excludes older entries without enough data. Unknown prices remain unavailable and do not count as free requests.
+
+Tandem uses [OpenRouter charges](https://openrouter.ai/docs/guides/guides/usage-accounting) and [xAI billed ticks](https://docs.grok.com/developers/cost-tracking) when returned. Otherwise supported models use paid standard token rates. Free tiers, provider discounts, nonstandard service tiers, DeepSeek holiday exceptions, routing, tool fees, disconnected calls and price changes can make invoices differ. Model coverage varies by provider. Rates reviewed 23 December 2026 from [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI](https://developers.openai.com/api/docs/pricing), [Google](https://ai.google.dev/gemini-api/docs/pricing), [xAI](https://docs.x.ai/developers/models/grok-4.7), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), [Mistral](https://docs.mistral.ai/inference/pricing), [Groq](https://console.groq.com/docs/models), [Together](https://docs.together.ai/docs/serverless/models) and [Fireworks](https://fireworks.ai/pricing).
+
+Settings → Accounts → Anthropic API has a prompt caching switch, enabled by default. Eligible repeated prompts use the [five-minute cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). In Usage, enter the current balance from [Claude Billing](https://platform.claude.com/spending/billing). The estimate subtracts subsequent Anthropic costs only. Reset it after other activity or account changes.
 
 ### Windows updates
 

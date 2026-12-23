@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
 // Exercise both wire formats over HTTP, including the next request after a real Tandem tool result.
-fn exchange(agent: Agent, game: bool) {
+fn exchange(agent: Agent, game: bool, cache: bool) {
     let anthropic = agent == Agent::Anthropic;
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
@@ -36,6 +36,7 @@ fn exchange(agent: Agent, game: bool) {
             reader.read_exact(&mut data).unwrap();
             let body: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(body["model"], "fixture-model");
+            assert_eq!(body["cache_control"]["type"].as_str(), (anthropic && cache).then_some("ephemeral"));
             let msg = body["messages"].as_array().unwrap().last().unwrap();
             if n < helpers {
                 assert!(body.get("tools").is_none());
@@ -56,7 +57,12 @@ fn exchange(agent: Agent, game: bool) {
             }
             let response = match (anthropic, step) {
                 (true, 0) => {
-                    assert_eq!(body["system"],"system");
+                    if cache {
+                        assert_eq!(body["system"][0]["text"],"system");
+                        assert_eq!(body["system"][0]["cache_control"]["type"],"ephemeral");
+                    } else {
+                        assert_eq!(body["system"],"system");
+                    }
                     assert_eq!(body["tools"][0]["name"], "workspace_status");
                     json!({"content":[{"type":"tool_use","name":"workspace_status","id":"call-1","input":{}}]})
                 }
@@ -87,7 +93,7 @@ fn exchange(agent: Agent, game: bool) {
     let (tx, rx) = mpsc::channel();
     let tool = crate::hub::tools("w").into_iter().find(|t| t["name"] == "workspace_status").unwrap();
     let turn = Turn {
-        provider: endpoint,
+        cache, provider: endpoint,
         model: "fixture-model".into(),
         system: "system".into(),
         history: vec![], game_briefs: if game { crate::game_dev::briefs("Improve the lighting") } else { vec![] },
@@ -120,17 +126,18 @@ fn exchange(agent: Agent, game: bool) {
 
 #[test]
 fn direct_chat_completions_calls_workspace_tool() {
-    exchange(Agent::OpenAI, false);
+    exchange(Agent::OpenAI, false, true);
 }
 #[test]
 fn direct_anthropic_messages_calls_workspace_tool() {
-    exchange(Agent::Anthropic, false);
+    exchange(Agent::Anthropic, false, true);
+    exchange(Agent::Anthropic, false, false);
 }
 
 #[test]
 fn game_mode_sends_both_analyses_to_the_lead() {
-    exchange(Agent::OpenAI, true);
-    exchange(Agent::Anthropic, true);
+    exchange(Agent::OpenAI, true, true);
+    exchange(Agent::Anthropic, true, true);
 }
 
 #[test]
@@ -141,7 +148,7 @@ fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
         let provider = Box::leak(Box::new(Provider { agent, name: "fixture", base: Box::leak(base.into_boxed_str()), env: "TEST" }));
         let (tx, rx) = mpsc::channel();
         let turn = Turn {
-            provider, model: "fixture".into(), system: "parent only".into(), history: vec![], game_briefs: vec![],
+            cache: true, provider, model: "fixture".into(), system: "parent only".into(), history: vec![], game_briefs: vec![],
             prompt: "parent only".into(), images: vec![], tools: vec![analysis_tool()], session: "s".into(), run: 7, tx,
         };
         assert_eq!(analysis_tool()["inputSchema"]["properties"]["briefs"]["maxItems"], 10);
@@ -197,7 +204,7 @@ fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
                     active += if on {1} else {-1};
                     peak = peak.max(active);
                 }
-                Msg::Agent {ev: Ev::Spent {input:12, output:3, ..}, ..} => usage += 1,
+                Msg::Agent {ev: Ev::ApiSpend(_, u), ..} if u.input == 12 && u.output == 3 => usage += 1,
                 _ => {}
             }
         }

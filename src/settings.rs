@@ -80,6 +80,8 @@ pub struct Settings {
     pub enabled_connections: Vec<Agent>,
     pub api_text_only: Vec<Agent>,
     /// Direct API providers for which terminal commands are disabled.
+    pub anthropic_cache_off: bool,
+    pub anthropic_credits: Option<crate::billing::Credits>,
     pub api_terminal_off: Vec<Agent>,
     /// One argument per line, for an additional stdio ACP provider.
     pub custom_acp_args: String,
@@ -163,6 +165,8 @@ impl Default for Settings {
             connection_personas: Default::default(),
             enabled_connections: vec![],
             api_text_only: vec![],
+            anthropic_cache_off: false,
+            anthropic_credits: None,
             api_terminal_off: vec![],
             custom_acp_args: String::new(),
             off: vec![],

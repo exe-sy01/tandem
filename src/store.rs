@@ -34,6 +34,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS items(
                id TEXT PRIMARY KEY, session TEXT REFERENCES sessions(id) ON DELETE CASCADE, ord INT, json TEXT);
              CREATE INDEX IF NOT EXISTS items_by ON items(session, ord);
+             CREATE TABLE IF NOT EXISTS api_cost(
+               agent TEXT, raw INT, hits INT, writes INT, output INT, nano_usd INT, unpriced INT,
+               saved INT, compared INT, reported INT);
+             CREATE TABLE IF NOT EXISTS anthropic_cost(
+               id INTEGER PRIMARY KEY, raw INT, hits INT, writes INT, output INT, nano_usd INT, unpriced INT);
              CREATE TABLE IF NOT EXISTS spent(
                ts INT, agent TEXT, model TEXT, session TEXT, input INT, cached INT, output INT);
              CREATE TABLE IF NOT EXISTS checkpoints(
@@ -165,6 +170,40 @@ impl Store {
         Ok(())
     }
 
+    pub fn record_api(&mut self, agent:Agent, model: &str, session: &str, u: crate::billing::Usage) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT INTO spent VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![crate::util::now(), agent.name(), model, session, i64::try_from(u.prompt())?, i64::try_from(u.read)?, i64::try_from(u.output)?])?;
+        tx.execute("INSERT INTO api_cost(agent,raw,hits,writes,output,nano_usd,unpriced,saved,compared,reported)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![agent.name(),i64::try_from(u.input)?, i64::try_from(u.read)?, i64::try_from(u.write)?,
+                i64::try_from(u.output)?, i64::try_from(u.nano_usd)?, i64::try_from(u.unpriced)?,
+                u.saved,i64::try_from(u.compared)?,i64::try_from(u.reported)?])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn api_totals(&self) -> Result<[crate::billing::Usage; N]> {
+        // Earlier builds stored Anthropic charges without a model or a cache TTL.
+        // Keep that spend in credit calculations without inventing historical savings.
+        let mut totals = [crate::billing::Usage::default(); N];
+        let mut q = self.db.prepare("SELECT agent,sum(raw),sum(hits),sum(writes),sum(output),sum(nano_usd),
+            sum(unpriced),count(*),sum(saved),sum(compared),sum(reported) FROM (
+            SELECT agent,raw,hits,writes,output,nano_usd,unpriced,saved,compared,reported FROM api_cost
+            UNION ALL SELECT ?1,raw,hits,writes,output,nano_usd,unpriced,0,0,0 FROM anthropic_cost
+            ) GROUP BY agent")?;
+        let mut rows = q.query([Agent::Anthropic.name()])?;
+        while let Some(r) = rows.next()? {
+            let Some(agent) = Agent::named(&r.get::<_,String>(0)?) else { continue };
+            let sum = |i:usize| r.get::<_,i64>(i).map(|n| n as u64);
+            totals[agent.i()] = crate::billing::Usage {
+                input:sum(1)?,read:sum(2)?,write:sum(3)?,output:sum(4)?,nano_usd:sum(5)?,
+                unpriced:sum(6)?,requests:sum(7)?,saved:r.get(8)?,compared:sum(9)?,reported:sum(10)?
+            };
+        }
+        Ok(totals)
+    }
+
     /// Tokens per local day, oldest first, for each agent.
     pub fn daily(&self, days: i64) -> Vec<[u64; N]> {
         let mut out = vec![[0u64; N]; days as usize];
@@ -194,6 +233,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_charges_survive_reopen_without_changing_legacy_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.db");
+        let mut s=Store::open(&path).unwrap();
+        s.db.execute("INSERT INTO anthropic_cost(raw,hits,writes,output,nano_usd,unpriced) VALUES(10,20,30,40,500,0)",[]).unwrap();
+        let mut u=crate::billing::Usage {requests:1, nano_usd:300, saved:-50, compared:1,..Default::default()};
+        s.record_api(Agent::Anthropic,"claude","s",u).unwrap();
+        u.saved=100;
+        s.record_api(Agent::OpenAI,"gpt","s",u).unwrap();
+        drop(s);
+        let totals=Store::open(&path).unwrap().api_totals().unwrap();
+        let a=totals[Agent::Anthropic.i()];
+        assert_eq!((a.nano_usd,a.requests,a.compared,a.saved),(800,2,1,-50));
+        assert_eq!(totals[Agent::OpenAI.i()],u);
+        assert!(a.savings().contains("partial"));
+        let old:crate::billing::Usage=serde_json::from_str(r#"{"requests":1,"nano_usd":500}"#).unwrap();
+        assert_eq!(old.compared,0);
+    }
+
     #[test]
     fn round_trip_and_cascade() {
         let p = std::env::temp_dir().join(format!("tandem-test-{}.db", uuid::Uuid::new_v4()));

@@ -62,7 +62,7 @@ pub struct Prefs {
     edit: Option<(SkillRow, String, String)>,
     new_skill: Option<(Agent, String, String)>,
     /// A command the app should run in a terminal tab: (title, exe, args).
-    pub run: Option<(String, String, Vec<String>)>,
+    pub(super) run: Option<super::notifications::Command>,
     pub fonts_dirty: bool,
     addons: Addons,
 }
@@ -405,7 +405,7 @@ impl Prefs {
                         let with = |l: &[&str]| first.iter().cloned().chain(l.iter().map(|x| x.to_string())).collect::<Vec<String>>();
                         let (args, up) = (with(login), with(&["update"]));
                         if !matches!(a, Agent::Vibe | Agent::CustomAcp) && plain(ui, t, if a.api_catalog() { "Connect provider" } else { "Sign in" }).clicked() {
-                            self.run = Some((format!("{} sign-in", a.name()), x.clone(), args));
+                            self.run = Some(super::notifications::Command::home((format!("{} sign-in", a.name()), x.clone(), args)));
                         }
                         // Desktop apps update their own copy.
                         if !a.connection() && used.as_ref().is_none_or(|c| !c.source.contains("desktop")) && plain(ui, t, "Update").clicked() {
@@ -475,6 +475,12 @@ impl Prefs {
                     if on { e.set.enabled_connections.push(selected); }
                 }
             });
+            if selected == Agent::Anthropic {
+                let mut cache = !e.set.anthropic_cache_off;
+                row(ui,t,"Prompt caching","Reuse matching prompts for five minutes. Writes cost more and reads cost less. See Usage for estimates.",|ui| {
+                    if toggle(ui,t,&mut cache,"Prompt caching").changed() { e.set.anthropic_cache_off = !cache; }
+                });
+            }
             let mut tools = !e.set.api_text_only.contains(&selected);
             row(ui, t, "Send Tandem tools with requests", "Turn off for text-only models.", |ui| {
                 if toggle(ui, t, &mut tools, "Send Tandem tools with requests").changed() {
@@ -1139,7 +1145,7 @@ impl Prefs {
                 if text != saved && primary(ui, t, "Save").clicked() {
                     match std::fs::write(&r.path, &*text) {
                         Ok(()) => *saved = text.clone(),
-                        Err(x) => e.toasts.push((format!("Could not save: {x}"), true, std::time::Instant::now())),
+                        Err(x) => e.toasts.push(crate::engine::Toast::new(format!("Could not save: {x}"), true)),
                     }
                 }
             });

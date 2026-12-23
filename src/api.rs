@@ -238,6 +238,7 @@ pub fn analysis_tool() -> Value {
 }
 
 pub struct Turn {
+    pub cache: bool,
     pub provider: &'static Provider,
     pub model: String,
     pub system: String,
@@ -265,13 +266,10 @@ impl Turn {
     fn event(&self, ev: Ev) {
         let _ = self.tx.send(Msg::Agent { session: self.session.clone(), agent: self.provider.agent, run: self.run, ev });
     }
-    fn usage(&self, u: &Value) {
-        self.event(Ev::Spent {
-            model: self.model.clone(),
-            input: u["input_tokens"].as_u64().or(u["prompt_tokens"].as_u64()).unwrap_or(0),
-            output: u["output_tokens"].as_u64().or(u["completion_tokens"].as_u64()).unwrap_or(0),
-            cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()).unwrap_or(0),
-        });
+    fn usage(&self, response: &Value) {
+        let model = response["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(&self.model);
+        let usage = crate::billing::Usage::from_api(self.provider.agent,model,response);
+        self.event(Ev::ApiSpend(model.into(),usage));
     }
 
     async fn analyze(&self, client: &reqwest::Client, key: &str, args: &Value, remaining: &mut usize) -> Value {
@@ -292,12 +290,14 @@ impl Turn {
             let anthropic = self.provider.anthropic();
             let user = json!({"role":"user","content":brief});
             let (path, body) = if anthropic {
-                ("messages", json!({"model":self.model,"system":system,"messages":[user],"max_tokens":2048}))
+                let mut body = json!({"model":self.model,"system":system,"messages":[user],"max_tokens":2048});
+                if self.cache { body["cache_control"] = json!({"type":"ephemeral"}); }
+                ("messages",body)
             } else {
                 ("chat/completions", json!({"model":self.model,"messages":[{"role":"system","content":system},user]}))
             };
             let result = self.provider.request(client, key, path, Some(body)).await.and_then(|v| {
-                self.usage(&v["usage"]);
+                self.usage(&v);
                 let (text, calls, _) = parse_reply(&v, anthropic)?;
                 if !calls.is_empty() { return Err("Subagents cannot call tools".into()); }
                 Ok(crate::util::clip(&text, 6000))
@@ -348,10 +348,18 @@ impl Turn {
             if anthropic {
                 body["system"] = json!(self.system);
                 body["max_tokens"] = json!(4096);
+                if self.cache {
+                    // Automatic breakpoint follows the conversation across tool rounds.
+                    body["cache_control"] = json!({"type":"ephemeral"});
+                    if !self.system.is_empty() {
+                        // Preserve a reusable prefix even if the user message changes.
+                        body["system"] = json!([{"type":"text","text":self.system,"cache_control":{"type":"ephemeral"}}]);
+                    }
+                }
             }
             let v = self.provider.request(&client, key, if anthropic { "messages" } else { "chat/completions" }, Some(body)).await?;
+            self.usage(&v);
             let (text, calls, assistant) = parse_reply(&v, anthropic)?;
-            self.usage(&v["usage"]);
             if !text.is_empty() {
                 self.event(Ev::TextDone { id: uuid::Uuid::new_v4().to_string(), text });
             }

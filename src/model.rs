@@ -333,6 +333,8 @@ pub struct Item {
     /// Successful skill loads for this reply, independent of the live skill list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_usage: Option<crate::billing::Usage>,
     #[serde(skip)]
     pub live: bool,
     /// Bumped on every change, so views can cache by it.
@@ -341,7 +343,7 @@ pub struct Item {
 }
 impl Item {
     pub fn new(author: Author, body: Body) -> Self {
-        Self { id: uuid::Uuid::new_v4().to_string(), author, ts: crate::util::now(), body, turn: 0, model: String::new(), review: None, used_skills: vec![], live: false, rev: 0 }
+        Self { id: uuid::Uuid::new_v4().to_string(), author, ts: crate::util::now(), body, turn: 0, model: String::new(), review: None, api_usage: None, used_skills: vec![], live: false, rev: 0 }
     }
 
     /// Older transcripts may only have the completed tool event. Avoid inferring
@@ -588,6 +590,7 @@ pub enum Ev {
     TurnStarted(String),
     TurnDone { error: Option<String> },
     Context { used: u64, max: u64 },
+    ApiSpend(String, crate::billing::Usage),
     Spent { model: String, input: u64, cached: u64, output: u64 },
     Perm(String),
     /// The model actually answering.
@@ -685,7 +688,7 @@ pub enum Msg {
     BrowserScreenshot { request: crate::hub::HubReq, turn: u64, data: Vec<u8> },
     ApiTool { run: u64, request: crate::hub::HubReq },
     /// A snapshot is ready: before a turn (`changes` is None) or after it.
-    Snap { session: String, agent: Agent, turn: u64, result: Result<String, String>, changes: Option<SnapshotChanges> },
+    Snap { session: String, agent: Agent, turn: u64, cwd: String, result: Result<String, String>, changes: Option<SnapshotChanges> },
     ReviewBase { session: String, agent: Agent, turn: u64, id: String, result: Result<crate::snap::ReviewBase, String> },
     ReviewArtifact { session: String, agent: Agent, id: String, result: Result<crate::snap::ReviewArtifact, String> },
     CheckDone { session: String, id: String, result: crate::project::CheckResult },

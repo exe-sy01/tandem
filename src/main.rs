@@ -2,6 +2,7 @@
 
 mod acp;
 mod api;
+mod billing;
 mod api_files;
 mod attachments;
 mod media;

@@ -750,6 +750,15 @@ impl Chat {
                 more
             }).inner
         });
+        if a.api().is_some() {
+            let usage = if live { Some(s.run[a.i()].api_usage) } else { v.iter().rev().find_map(|i| s.items[*i].api_usage) };
+            if let Some(u) = usage.filter(|u| u.requests > 0) {
+                let mut line = format!("{} · {} tokens · {} cached", u.cost(), util::tokens(u.prompt()+u.output),util::tokens(u.read));
+                if u.read > 0 || u.write > 0 { line.push_str(&format!(" · {}",u.savings())); }
+                ui.add(Label::new(txt(line,t,-1.5,t.muted)).wrap())
+                    .on_hover_text(format!("USD including helpers and tool rounds. ~ marks a standard-rate estimate. Savings include cache write premiums.\n{}",u.detail()));
+            }
+        }
         let said = v.iter().rev().find(|i| matches!(s.items[**i].body, Body::Text { peer: false, .. })).map(|i| s.items[*i].id.clone());
         let pinned = said.as_ref().is_some_and(|x| s.cfg.pinned.contains(x));
         let mut commands = |ui: &mut Ui| {
