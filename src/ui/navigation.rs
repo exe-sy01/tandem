@@ -248,7 +248,7 @@ impl App {
 
     pub(super) fn navigation(&mut self, ui: &mut Ui, e: &mut Engine, expanded: bool, narrow: bool) {
         let t = self.t;
-        ui.spacing_mut().item_spacing.y = 3.;
+        ui.spacing_mut().item_spacing.y = if t.compact { 1. } else { 3. };
         let reveal = |e: &mut Engine| {
             if narrow {
                 e.set.dock_open = false;
@@ -260,14 +260,14 @@ impl App {
                 ui.add_space(3.);
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(29.), Sense::hover());
                 brand(ui, r, t.accent);
-                ui.label(strong("Tandem", &t, 4.));
+                ui.label(strong("Tandem", &t, if t.compact { 1. } else { 4. }));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon(ui, &t, ic::SIDEBAR_SIMPLE, "Collapse sidebar (Ctrl+B)").clicked() {
                         e.set.side_open = false;
                     }
                 });
             });
-            ui.add_space(12.);
+            ui.add_space(if t.compact { 4. } else { 12. });
         } else {
             ui.vertical_centered(|ui| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());

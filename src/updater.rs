@@ -21,6 +21,7 @@ pub fn enabled() -> bool {
 #[derive(Deserialize)]
 struct Release {
     assets: Vec<Asset>,
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +30,8 @@ struct Asset {
     size: u64,
     updated_at: String,
     digest: Option<String>,
+    #[serde(skip)]
+    notes: String,
 }
 
 impl Asset {
@@ -54,7 +57,7 @@ enum State {
     Installing,
     Current,
     Available(Asset, String),
-    Installed,
+    Installed(String),
     Failed(String),
 }
 
@@ -73,8 +76,16 @@ impl Updater {
             State::Installing => ("Downloading and verifying…", None),
             State::Current => ("Tandem is up to date", check),
             State::Available(..) => ("An update is available", Some("Install update")),
-            State::Installed => ("Installed · Reopen Tandem to finish", None),
+            State::Installed(_) => ("Installed · Reopen Tandem to finish", None),
             State::Failed(error) => (error, Some("Retry check")),
+        }
+    }
+
+    pub fn release_notes(&self) -> Option<&str> {
+        match &self.state {
+            State::Available(asset, _) => Some(&asset.notes),
+            State::Installed(notes) => Some(notes),
+            _ => None,
         }
     }
 
@@ -115,7 +126,7 @@ impl Updater {
         });
     }
 
-    pub fn poll(&mut self) -> Option<&'static str> {
+    pub fn poll(&mut self) -> Option<(String, bool)> {
         let result = match self.pending.as_ref()?.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,
@@ -123,9 +134,15 @@ impl Updater {
         };
         self.pending = None;
         self.state = result.unwrap_or_else(|err| State::Failed(format!("Update failed · {err}")));
-        match self.state {
-            State::Available(..) => Some("Tandem update available in Settings → General"),
-            State::Installed => Some("Update installed. Reopen Tandem when ready."),
+        match &self.state {
+            State::Available(..) => Some((
+                "Tandem update available in Settings → General".into(),
+                false,
+            )),
+            State::Installed(_) => {
+                Some(("Update installed. Reopen Tandem when ready.".into(), false))
+            }
+            State::Failed(error) => Some((error.clone(), true)),
             _ => None,
         }
     }
@@ -160,11 +177,18 @@ async fn update(
                 .error_for_status()?
                 .json::<Release>()
                 .await?;
-            let asset = release
+            let mut asset = release
                 .assets
                 .into_iter()
                 .find(|a| a.name == "Tandem.exe")
                 .context("No Tandem.exe on the current release")?;
+            asset.notes = release
+                .body
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(16000)
+                .collect();
             let local = fingerprint(&exe)?;
             if !asset.newer(built, &local)? {
                 return Ok(State::Current);
@@ -185,7 +209,7 @@ async fn update(
         staged.write_all(&chunk)?;
     }
     replace(&exe, staged, &asset, &local)?;
-    Ok(State::Installed)
+    Ok(State::Installed(asset.notes))
 }
 
 fn replace(exe: &Path, staged: tempfile::NamedTempFile, asset: &Asset, local: &str) -> Result<()> {
@@ -220,9 +244,29 @@ mod tests {
         Asset {
             name: "Tandem.exe".into(),
             size: 3,
+            notes: String::new(),
             updated_at: "2026-12-15T18:32:05Z".into(),
             digest: Some(format!("sha256:{:x}", Sha256::digest(b"new"))),
         }
+    }
+
+    #[test]
+    fn review_notes_and_report_update_failures() {
+        let mut asset = fixture();
+        asset.notes = "New compact layout".into();
+        let mut updater = Updater {
+            state: State::Available(asset, "hash".into()),
+            pending: None,
+        };
+        assert_eq!(updater.release_notes(), Some("New compact layout"));
+        assert_eq!(updater.status().1, Some("Install update"));
+        let (tx, rx) = mpsc::channel();
+        updater.pending = Some(rx);
+        tx.send(Err(anyhow::anyhow!("test failure"))).unwrap();
+        let (message, error) = updater.poll().unwrap();
+        assert!(error && message.contains("test failure"));
+        assert!(updater.release_notes().is_none());
+        assert!(updater.poll().is_none());
     }
 
     #[test]
@@ -274,7 +318,7 @@ mod tests {
         assert!(matches!(available, State::Available(..)));
         assert!(matches!(
             rt.block_on(update(available, true, exe.clone(), 0))?,
-            State::Installed
+            State::Installed(_)
         ));
         assert!(matches!(
             rt.block_on(update(State::Idle, true, exe, 0))?,

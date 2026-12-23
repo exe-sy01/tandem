@@ -13,11 +13,11 @@ impl App {
             .exact_size(56.)
             .resizable(false)
             .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(9, 13)));
-        let full = Panel::left("side")
+        let full = Panel::left(if t.compact { "compact-side" } else { "side" })
             .resizable(true)
-            .default_size(274.)
+            .default_size(if t.compact { 230. } else { 274. })
             .size_range(224.0..=max_side)
-            .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(13, 13)));
+            .frame(Frame::new().fill(t.panel).inner_margin(if t.compact { Margin::same(8) } else { Margin::same(13) }));
         Panel::show_switched(root, &mut side, slim, full, |ui, expanded| {
             contain(ui, |ui| self.navigation(ui, e, expanded, narrow));
         });

@@ -187,7 +187,7 @@ impl Chat {
         }
         self.team = e.team();
         self.masthead(ui, t, e, si);
-        let inset = if ui.available_width() < 580.0 { 12 } else { 22 };
+        let inset = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 22 };
         let room = ui.available_height();
         Panel::bottom("composer")
             .show_separator_line(false)
@@ -1630,7 +1630,7 @@ impl Chat {
                             .frame(Frame::NONE)
                             .background_color(Color32::TRANSPARENT)
                             .hint_text(txt(hint, t, 0.0, t.muted))
-                            .desired_rows(2)
+                            .desired_rows(if t.compact { 1 } else { 2 })
                             .desired_width(f32::INFINITY),
                     );
                     if std::mem::take(&mut self.focus) {

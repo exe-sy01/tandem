@@ -59,6 +59,7 @@ pub struct Settings {
     pub code_size: f32,
     pub chat_width: f32,
     pub compact: bool,
+    pub tools_collapsed: bool,
     pub animations: bool,
     pub offer_office: bool,
 
@@ -145,6 +146,7 @@ impl Default for Settings {
             code_size: 13.0,
             chat_width: 820.0,
             compact: false,
+            tools_collapsed: false,
             animations: true,
             offer_office: true,
             defaults: SessionCfg::default(),

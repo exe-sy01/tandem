@@ -3,79 +3,37 @@ use super::*;
 
 impl Chat {
     pub(super) fn masthead(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
-        let gutter = if ui.available_width() < 580.0 { 12 } else { 20 };
+        let gutter = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 20 };
         Panel::top("conversation-heading")
-            .exact_size(56.0)
+            .exact_size(if t.compact { 40. } else { 56. })
             .show_separator_line(true)
-            .frame(Frame::new().fill(t.bg).inner_margin(Margin::symmetric(gutter, 0)))
+            .frame(Frame::new().fill(if t.compact { t.panel } else { t.bg }).inner_margin(Margin::symmetric(gutter, 0)))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
                 // Lay out the tools first. Even an unbroken title cannot push them out of reach.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let plan = e.set.plan_open && !e.set.dock_open;
-                    if icon_on(ui, t, ic::LIST_CHECKS, "Plan and team", plan).clicked() {
-                        e.set.dock_open = false;
-                        e.set.plan_open = !plan;
-                    }
-                    if icon_on(ui, t, ic::SQUARE_SPLIT_HORIZONTAL, "Project, files, changes and browser", e.set.dock_open).clicked() {
-                        e.set.dock_open ^= true;
-                    }
-                    if icon_on(ui, t, ic::TERMINAL_WINDOW, "Terminal", e.set.term_open).clicked() {
-                        e.set.term_open ^= true;
-                    }
-                    if icon_on(ui, t, ic::MAGNIFYING_GLASS, "Find in chat (Ctrl+F)", self.find.open).clicked() {
-                        self.find.open ^= true;
-                        self.find.focus = self.find.open;
-                    }
-                    if icon_on(ui, t, ic::EYE, "Watch agents work in the team office", self.office.open).clicked() {
-                        self.find.open = false;
-                        self.office.toggle(&e.sessions[si].id);
-                    }
-                    if !e.sessions[si].cfg.talk && !util::is_talk_dir(&e.sessions[si].cwd) {
-                        let r = if ui.available_width() > 470. {
-                            plain(ui,t,&format!("{}  Sessions",ic::GIT_BRANCH))
-                        } else { icon(ui,t,ic::GIT_BRANCH,"Sessions in this project") };
-                        Popup::menu(&r).width(300.).show(|ui| {
-                            ui.set_width(300.);
-                            let s = &e.sessions[si];
-                            let ready = self.editing.is_none() && (!s.draft.trim().is_empty() || !s.attach.is_empty());
-                            ui.label(strong("Separate task", t, 0.));
-                            ui.label(txt("Write a task in the composer, then send it to a fresh chat in this project. Only your draft and attachments carry over.",t,-1.,t.muted));
-                            if ui.add_enabled_ui(ready, |ui| primary(ui,t,"Send in new session")).inner.clicked() {
-                                let text = if s.draft.trim().is_empty() { "See the attached files." } else { s.draft.trim() };
-                                let out = Outgoing { text:text.into(), files:s.attach.clone(), target:s.cfg.target };
-                                match e.send_separately(si,out) {
-                                    Ok(id) => {
-                                        e.sessions[si].draft.clear();
-                                        e.sessions[si].attach.clear();
-                                        self.opened=Some(id);
-                                    }
-                                    Err(err) => e.toast(err,true),
-                                }
-                            }
-                            ScrollArea::vertical().max_height(240.).show(ui,|ui| {
-                                for (chat,parent) in e.linked_chats(si) {
-                                    let label = if parent { "Parent" } else if chat.any_busy() { "Working" } else { "Session" };
-                                    if ui.add(Label::new(txt(format!("{label}  ·  {}",chat.title),t,-0.5,t.accent)).wrap().sense(Sense::click())).clicked() {
-                                        self.opened=Some(chat.id.clone());
-                                        ui.close();
-                                    }
-                                }
-                            });
+                    ui.spacing_mut().item_spacing.x = if t.compact || ui.available_width() < 325. { 1. } else { 4. };
+                    let expanded = !e.set.tools_collapsed;
+                    let amount = anim(ui,t,ui.scope_id().with("chat-tools"),expanded);
+                    let overflow = ui.available_width() < 260.;
+                    if overflow {
+                        let button = icon(ui,t,ic::DOTS_THREE,"Chat tools");
+                        Popup::menu(&button).show(|ui| {
+                            ui.set_width(232.);
+                            ui.horizontal(|ui| self.toolbar(ui,t,e,si));
                         });
-                    }
-                    let studio = if ui.available_width() > 370. {
-                        ui.add(Button::new(txt(format!("{}  Studio", ic::SQUARE_SPLIT_HORIZONTAL), t, -0.5, t.accent))
-                            .selected(self.studio.open).corner_radius(t.r_small()))
                     } else {
-                        icon_on(ui, t, ic::ROBOT, "Studio", self.studio.open)
-                    };
-                    if studio.on_hover_text("Agent activity, workflows and previews").clicked() {
-                        self.find.open = false;
-                        self.office.open = false;
-                        self.studio.open ^= true;
+                        if expanded {
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(amount);
+                                self.toolbar(ui,t,e,si);
+                            });
+                        }
+                        let (glyph, tip) = if expanded { (ic::CARET_RIGHT,"Collapse chat tools") } else { (ic::CARET_LEFT,"Expand chat tools") };
+                        if icon_on(ui,t,glyph,tip,!expanded).clicked() {
+                            e.set.tools_collapsed = expanded;
+                        }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(if t.compact { 3. } else { 8. });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;
                         let s = &e.sessions[si];
@@ -92,10 +50,76 @@ impl Chat {
                             ui.label(RichText::new(ic::CARET_RIGHT).size(12.0).color(t.muted));
                         }
                         let tip = if self.project.1.is_some() { format!("{}\n{}", s.title, s.cwd) } else { s.title.clone() };
-                        ui.add(Label::new(strong(&s.title, t, 1.0)).truncate()).on_hover_text(tip);
+                        ui.add(Label::new(strong(&s.title, t, if t.compact { 0. } else { 1. })).truncate()).on_hover_text(tip);
                     });
                 });
             });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
+        let plan = e.set.plan_open && !e.set.dock_open;
+        if icon_on(ui, t, ic::LIST_CHECKS, "Plan and team", plan).clicked() {
+            e.set.dock_open = false;
+            e.set.plan_open = !plan;
+        }
+        if icon_on(ui, t, ic::SQUARE_SPLIT_HORIZONTAL, "Project, files, changes and browser", e.set.dock_open).clicked() {
+            e.set.dock_open ^= true;
+        }
+        if icon_on(ui, t, ic::TERMINAL_WINDOW, "Terminal", e.set.term_open).clicked() {
+            e.set.term_open ^= true;
+        }
+        if icon_on(ui, t, ic::MAGNIFYING_GLASS, "Find in chat (Ctrl+F)", self.find.open).clicked() {
+            self.find.open ^= true;
+            self.find.focus = self.find.open;
+        }
+        if icon_on(ui, t, ic::EYE, "Watch agents work in the team office", self.office.open).clicked() {
+            self.find.open = false;
+            self.office.toggle(&e.sessions[si].id);
+        }
+        if !e.sessions[si].cfg.talk && !util::is_talk_dir(&e.sessions[si].cwd) {
+            let r = if !t.compact && ui.available_width() > 470. {
+                plain(ui,t,&format!("{}  Sessions",ic::GIT_BRANCH))
+            } else { icon(ui,t,ic::GIT_BRANCH,"Sessions in this project") };
+            Popup::menu(&r).width(300.).show(|ui| {
+                ui.set_width(300.);
+                let s = &e.sessions[si];
+                let ready = self.editing.is_none() && (!s.draft.trim().is_empty() || !s.attach.is_empty());
+                ui.label(strong("Separate task", t, 0.));
+                ui.label(txt("Write a task in the composer, then send it to a fresh chat in this project. Only your draft and attachments carry over.",t,-1.,t.muted));
+                if ui.add_enabled_ui(ready, |ui| primary(ui,t,"Send in new session")).inner.clicked() {
+                    let text = if s.draft.trim().is_empty() { "See the attached files." } else { s.draft.trim() };
+                    let out = Outgoing { text:text.into(), files:s.attach.clone(), target:s.cfg.target };
+                    match e.send_separately(si,out) {
+                        Ok(id) => {
+                            e.sessions[si].draft.clear();
+                            e.sessions[si].attach.clear();
+                            self.opened=Some(id);
+                        }
+                        Err(err) => e.toast(err,true),
+                    }
+                }
+                ScrollArea::vertical().max_height(240.).show(ui,|ui| {
+                    for (chat,parent) in e.linked_chats(si) {
+                        let label = if parent { "Parent" } else if chat.any_busy() { "Working" } else { "Session" };
+                        if ui.add(Label::new(txt(format!("{label}  ·  {}",chat.title),t,-0.5,t.accent)).wrap().sense(Sense::click())).clicked() {
+                            self.opened=Some(chat.id.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+        let studio = if !t.compact && ui.available_width() > 370. {
+            ui.add(Button::new(txt(format!("{}  Studio", ic::SQUARE_SPLIT_HORIZONTAL), t, -0.5, t.accent))
+                .selected(self.studio.open).corner_radius(t.r_small()))
+        } else {
+            icon_on(ui, t, ic::ROBOT, "Studio", self.studio.open)
+        };
+        if studio.on_hover_text("Agent activity, workflows and previews").clicked() {
+            self.find.open = false;
+            self.office.open = false;
+            self.studio.open ^= true;
+        }
     }
 
     pub(super) fn welcome(&self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session) {

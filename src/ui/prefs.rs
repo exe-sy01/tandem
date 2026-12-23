@@ -40,6 +40,8 @@ const TABS: [(Tab, &str, &str); 11] = [
 
 #[derive(Default)]
 pub struct Prefs {
+    pub changelog: bool,
+    pub command: Option<(String, String, Vec<String>)>,
     pub tab: Tab,
     last: Option<Tab>,
     entered: Option<f64>,
@@ -273,7 +275,7 @@ impl Prefs {
                         Tab::Skills => self.skills(ui, t, e, cwd),
                         Tab::Addons => self.addons(ui, t, e, cwd),
                         Tab::Phone => phone(ui, t, &mut e.set),
-                        Tab::General => general(ui, t, e),
+                        Tab::General => general(ui, t, e, &mut self.changelog),
                     }
                 });
             });
@@ -407,7 +409,7 @@ impl Prefs {
                         }
                         // Desktop apps update their own copy.
                         if !a.connection() && used.as_ref().is_none_or(|c| !c.source.contains("desktop")) && plain(ui, t, "Update").clicked() {
-                            self.run = Some((format!("{} update", a.name()), x, up));
+                            self.command = Some((format!("{} update", a.name()), x, up));
                         }
                     }
                     if plain(ui, t, "Reconnect").clicked() {
@@ -921,7 +923,7 @@ impl Prefs {
                         }
                         if let Some((exe, args)) = m.setup_cmd() {
                             if plain(ui, t, "Set up").on_hover_text("Runs the one-time setup in a terminal tab").clicked() {
-                                self.run = Some((format!("{} setup", m.title), exe, args));
+                                self.command = Some((format!("{} setup", m.title), exe, args));
                             }
                         }
                     });
@@ -1466,6 +1468,13 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>
 fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     title(ui, t, "Appearance", "Adjust the workspace for your screen and reading comfort.");
     let s = &mut e.set;
+    section(ui, t, "Workspace");
+    row(ui, t, "Layout", "Compact uses a smaller sidebar, header and composer.", |ui| {
+        if segmented(ui,t,"workspace-layout",&mut s.compact,&[(false,"Standard",t.accent),(true,"Compact",t.accent)]) {
+            s.tools_collapsed = s.compact;
+        }
+    });
+    row(ui,t,"Collapse chat toolbar","Use the chevron in any chat to show or hide tools.",|ui| toggle(ui,t,&mut s.tools_collapsed,"Collapse chat toolbar"));
     section(ui, t, "Size and spacing");
     row(ui, t, "Interface scale", "Resize text, icons and controls together.", |ui| {
         // Scaling while dragging would move the slider under the pointer.
@@ -1477,7 +1486,6 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
         ui.data_mut(|d| { if r.dragged() { d.insert_temp(Id::unique("scale"), v); } else { d.remove::<f32>(Id::unique("scale")); } });
     });
     row(ui, t, "Chat width", "Limit the line length on wider screens.", |ui| ui.add(Slider::new(&mut s.chat_width, 560.0..=1400.0).step_by(20.0).suffix(" pt")));
-    row(ui, t, "Compact spacing", "Fit more messages on screen.", |ui| toggle(ui, t, &mut s.compact, "Compact spacing"));
     section(ui, t, "Team office");
     row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The eye button always opens the office.", |ui| {
         toggle(ui, t, &mut s.offer_office, "Offer to watch agents work")
@@ -1533,7 +1541,7 @@ fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     }
 }
 
-fn general(ui: &mut Ui, t: &Theme, e: &mut Engine) {
+fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
     title(ui, t, "General", "");
     let s = &mut e.set;
     #[cfg(windows)]
@@ -1548,9 +1556,16 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine) {
             action.is_some_and(|label| plain(ui, t, label).clicked())
         });
         if clicked {
-            e.updater.start(ui.ctx(), e.updater.available());
+            if e.updater.available() {
+                *changelog = true;
+            } else {
+                e.updater.start(ui.ctx(), false);
+            }
         }
     }
+    row(ui,t,"What’s new","Recent changes to Tandem",|ui| {
+        if plain(ui,t,"Changelog").clicked() { *changelog = true; }
+    });
     section(ui, t, "Chat");
     row(ui, t, "Enter sends the message", "Off: Ctrl+Enter sends and Enter starts a new line", |ui| toggle(ui, t, &mut s.send_on_enter, "Enter sends the message"));
     row(ui, t, "Show thinking", "", |ui| toggle(ui, t, &mut s.show_thinking, "Show thinking"));

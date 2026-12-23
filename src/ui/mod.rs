@@ -3,6 +3,7 @@ pub mod dock;
 mod design;
 mod guild;
 mod navigation;
+mod notifications;
 mod office;
 mod player;
 mod studio;
@@ -68,6 +69,7 @@ pub struct App {
     browser: dock::BrowserUi,
     terms: termview::Terms,
     prefs: prefs::Prefs,
+    notices: notifications::Notices,
     closing: bool,
     shot: Option<Shot>,
     chat_w: f32,
@@ -129,12 +131,17 @@ impl App {
             eng, t, style_dims: (0.,0.), last_view: None, entered: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
             rename: None, confirm: None, new_open: false, new_q: String::new(), show_archived: false, chat: Default::default(),
             files: Default::default(), project: Default::default(), changes: Default::default(), browser: Default::default(), terms: Default::default(),
-            prefs: Default::default(), closing: false, shot, chat_w: 0.0, showing_inspector: false, workflow: false,
+            prefs: Default::default(), notices: Default::default(), closing: false, shot, chat_w: 0.0, showing_inspector: false, workflow: false,
             index: Default::default(), picker: Default::default(),
             workflow_order: Default::default(),
             server: None,
         };
         match hook("TANDEM_VIEW").unwrap_or_default().as_str() {
+            "changelog" => app.prefs.changelog = true,
+            "notices" => {
+                app.prefs.command = Some(("Claude update".into(), "claude".into(), vec!["update".into()]));
+                app.eng.lock().unwrap().toast("Project indexed · 240 searchable files",false);
+            }
             "workflow" => app.workflow = true,
             "usage" => app.page = Page::Usage,
             "new" => app.new_open = true,
@@ -474,38 +481,11 @@ impl App {
         if self.new_open {
             self.new_chat(ctx, e);
         }
-        if !e.toasts.is_empty() {
-            Area::new(Id::unique("toasts")).anchor(Align2::RIGHT_TOP, vec2(-16.0, 56.0)).order(Order::Foreground).show(ctx, |ui| {
-                let mut rm = None;
-                for (n, (m, err, at)) in e.toasts.iter().enumerate() {
-                    if t.anim {
-                        let age = at.elapsed().as_secs_f32();
-                        let left = engine::toast_lifetime(*err).as_secs_f32() - age;
-                        let progress = (age.min(left) / 0.18).clamp(0.,1.);
-                        ui.set_opacity(1. - (1. - progress).powi(3));
-                        if progress < 1. && left > 0. {
-                            ctx.request_repaint();
-                        } else if left > 0.18 {
-                            ctx.request_repaint_after_secs(left - 0.18);
-                        }
-                    }
-                    let col = if *err { t.bad } else { t.good };
-                    let r = Frame::popup(ui.style()).fill(t.raised).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.label(RichText::new(if *err { ic::WARNING_CIRCLE } else { ic::CHECK_CIRCLE }).size(16.0).color(col));
-                            ui.set_max_width(340.0);
-                            ui.add(Label::new(txt(m, &t, -0.5, t.text)).wrap());
-                        });
-                    });
-                    if r.response.interact(Sense::click()).clicked() {
-                        rm = Some(n);
-                    }
-                    ui.add_space(4.0);
-                }
-                if let Some(n) = rm {
-                    e.toasts.remove(n);
-                }
-            });
+        if self.prefs.changelog && !self.new_open && self.confirm.is_none() {
+            self.prefs.changelog = notifications::changelog(ctx, &t, e);
+        }
+        if !self.prefs.changelog && !self.new_open && self.confirm.is_none() {
+            self.notices.show(ctx, &t, e, &mut self.prefs);
         }
     }
 
@@ -550,8 +530,8 @@ impl eframe::App for App {
         let mut g = arc.lock().unwrap();
         let e: &mut Engine = &mut g;
         #[cfg(windows)]
-        if let Some(message) = e.updater.poll() {
-            e.toast(message, false);
+        if let Some((message, error)) = e.updater.poll() {
+            e.toast(message, error);
         }
         crate::remote::sync(&arc, e.set.remote_on && !util::design_preview(), e.set.remote_port);
         #[cfg(windows)]
@@ -579,7 +559,7 @@ impl eframe::App for App {
             theme::load_fonts(&ctx, &e.set, &self.prefs.preview);
             self.chat.reset_heights();
         }
-        if !self.new_open && self.confirm.is_none() {
+        if !self.new_open && !self.prefs.changelog && self.confirm.is_none() {
             self.shortcuts(&ctx, e);
             if self.page == Page::Chat && !self.new_open { self.drops(&ctx, e); }
         }
@@ -630,13 +610,13 @@ impl eframe::App for App {
         if self.page != Page::Chat || self.cur.is_none() || !self.chat.office.open {
             self.chat.office.hide();
         }
+        self.dialogs(&ctx, e);
         if let Some((title, exe, args)) = self.prefs.run.take() {
             e.set.term_open = true;
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             let home = dirs::home_dir().unwrap_or_default().to_string_lossy().to_string();
             self.terms.open(&ctx, &exe, &a, &home, Some(&title));
         }
-        self.dialogs(&ctx, e);
         if let Some(r) = ctx.input(|i| i.viewport().inner_rect)
             && r.width() > 400.0
         {
@@ -820,6 +800,20 @@ fn workspace_interactions() {
         assert!(e.sessions[i].busy(Agent::Claude));
         e.sessions[i].run = Default::default();
     }
+    {
+        let mut e = app.eng.lock().unwrap();
+        e.set.compact = true;
+        e.set.tools_collapsed = true;
+    }
+    click(&mut app, 1027., 20.);
+    assert!(!app.eng.lock().unwrap().set.tools_collapsed);
+    click(&mut app, 854., 20.);
+    assert!(app.eng.lock().unwrap().set.tools_collapsed);
+    {
+        let mut e = app.eng.lock().unwrap();
+        e.set.compact = false;
+        e.set.tools_collapsed = false;
+    }
     click(&mut app, 1016., 28.);
     assert!(app.eng.lock().unwrap().set.plan_open);
     assert!(app.chat_w < 500.);
@@ -861,5 +855,29 @@ fn workspace_interactions() {
     for _ in 0..30 { draw(&mut app, vec![]); }
     let moved = bottom - app.chat.test_scroll.unwrap().2;
     assert!((5.0..120.0).contains(&moved), "scrolled {moved} points");
+    #[cfg(windows)]
+    {
+        app.prefs.changelog = true;
+        for _ in 0..4 { draw(&mut app, vec![]); }
+        assert!(app.prefs.changelog);
+        app.prefs.changelog = false;
+        app.prefs.command = Some(("Test command".into(), "cmd.exe".into(),
+            vec!["/d".into(), "/c".into(), "echo".into(), "tandem-toast".into()]));
+        for _ in 0..5 { draw(&mut app, vec![]); }
+        assert!(app.terms.tabs.is_empty());
+        let pos = pos2(708., 162.);
+        draw(&mut app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true,false] {
+            draw(&mut app, vec![Event::PointerButton { pos, pressed, button:PointerButton::Primary, modifiers:Modifiers::NONE }]);
+        }
+        for _ in 0..5 { draw(&mut app, vec![]); }
+        assert_eq!(app.terms.tabs.len(), 1, "{}", app.terms.error);
+        assert_eq!(app.terms.tabs[0].title, "Test command");
+        for _ in 0..100 {
+            if *app.terms.tabs[0].dead.lock().unwrap() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app.terms.tabs[0].parser.lock().unwrap().screen().contents().contains("tandem-toast"));
+    }
     app.eng.lock().unwrap().shutdown();
 }

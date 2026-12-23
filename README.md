@@ -201,11 +201,18 @@ builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). 
 
 Chats and settings live in `%APPDATA%\Tandem`.
 
+### Workspace and notifications
+
+Choose **Standard** or **Compact** in **Settings → Appearance**. Use the chat header chevron to show or hide the toolbar. Very narrow chats put the tools in the three-dot menu.
+
+Hover over a notification to keep it visible. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
+
 ### Windows updates
 
 Release builds named `Tandem.exe` check the public [current release](https://github.com/exe-sy01/tandem/releases/tag/current)
 on startup. Under **Settings → General → Updates**, you can check manually, switch off startup checks,
 or enable automatic installation. By default Tandem asks you to install an available update.
+Select **Install update** to review the GitHub release notes, then **Download and install** or **Later**. Automatic installation skips this review. **Settings → General → Changelog** also shows the [changes in your running build](CHANGELOG.md).
 Reopen the app when you're ready. A backup named `Tandem.old.<id>.exe` stays beside the updated app.
 
 To publish an update, build with `.\build.ps1` and replace the `Tandem.exe` asset on the `current` release.

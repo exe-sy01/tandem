@@ -25,6 +25,7 @@ pub struct Theme {
     pub code_size: f32,
     pub anim: bool,
     pub gap: f32,
+    pub compact: bool,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -55,7 +56,8 @@ impl Theme {
             good: rgb(0x77D6AA),
             bad: rgb(0xFF8F98),
             warn: rgb(0xF1C478),
-            radius: 11.0,
+            compact: s.compact,
+            radius: if s.compact { 7. } else { 11. },
             size: s.font_size,
             code_size: s.code_size,
             anim: s.animations,
@@ -264,9 +266,11 @@ pub fn title_bar(frame: &eframe::Frame, t: &Theme) {
                 DwmSetWindowAttribute(w.hwnd.get() as *mut _, attr, &v as *const u32 as *const _, 4);
             };
             set(20, 1);
-            set(35, rgb(t.panel));
-            set(36, rgb(t.muted));
-            set(34, rgb(t.line));
+            // Match the chat header and keep Windows snap and caption controls.
+            let header = if t.compact { t.panel } else { t.bg };
+            set(35, rgb(header));
+            set(36, rgb(t.text));
+            set(34, rgb(mix(t.line, t.accent, 0.32)));
         }
     }
     #[cfg(not(windows))]
