@@ -1,5 +1,8 @@
 ## 23 December 2026
 
+- Added JailbrokenAI and two custom OpenAI-compatible endpoints under Settings → Accounts → Direct provider API. Each custom URL has its own saved key.
+- Screenshots and PNG, JPEG and SVG images no longer count toward the 100-artifact limit in each chat.
+- Paired phone chats now accept more than four images per message. The preview tray scrolls, and Tandem warns you if the prepared images exceed 12 MiB.
 - Chat replies and Usage show net cache savings after write premiums, including extra cost when writes outweigh hits. API spending now covers supported models across all ten direct providers. Older spend stays intact.
 - Anthropic API prompt caching is on by default. Review estimated reply costs, cached tokens and spending in Usage. Set your current credit balance there for a local estimate.
 - Notifications, including errors and command previews, now fade out after five seconds. Disabling animations keeps the same timeout.

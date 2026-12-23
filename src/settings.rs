@@ -79,6 +79,7 @@ pub struct Settings {
     pub connection_personas: [Personality; N - 4],
     pub enabled_connections: Vec<Agent>,
     pub api_text_only: Vec<Agent>,
+    pub custom_api_urls: [String; 2],
     /// Direct API providers for which terminal commands are disabled.
     pub anthropic_cache_off: bool,
     pub anthropic_credits: Option<crate::billing::Credits>,
@@ -165,6 +166,7 @@ impl Default for Settings {
             connection_personas: Default::default(),
             enabled_connections: vec![],
             api_text_only: vec![],
+            custom_api_urls: Default::default(),
             anthropic_cache_off: false,
             anthropic_credits: None,
             api_terminal_off: vec![],

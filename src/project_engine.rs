@@ -269,7 +269,10 @@ impl Engine {
     }
 
     fn save_artifact(&mut self, i: usize, title: &str, kind: &str, author: Option<Agent>, data: &[u8], inline: bool) -> Result<Artifact, String> {
-        if self.sessions[i].work.artifacts.len() >= 100 { return Err("This chat already has 100 artifacts.".into()); }
+        let is_image = |kind: &str| matches!(kind, "png" | "jpeg" | "svg");
+        if !is_image(kind) && self.sessions[i].work.artifacts.iter().filter(|a| !is_image(&a.kind)).nth(99).is_some() {
+            return Err("This chat already has 100 non-image artifacts.".into());
+        }
         let artifact = Artifact::write(title, kind, author, data)?;
         // Commit the preview and its project entry together before confirming delivery.
         let session = &mut self.sessions[i];
@@ -514,6 +517,23 @@ mod tests {
     use super::*;
     use crate::engine::tests::engine;
     use std::fs;
+
+    #[test]
+    fn chat_images_are_independent_of_the_document_limit() {
+        let (mut e, _rx, _) = engine();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let doc = e.publish_artifact(0, "Note", "text", None, b"note").unwrap();
+        e.sessions[0].work.artifacts.resize(99, doc.clone());
+        let image = e.publish_artifact(0, "Image", "png", None, png.get_ref()).unwrap();
+        let last = e.publish_artifact(0, "Last note", "text", None, b"last").unwrap();
+        assert!(e.publish_artifact(0, "Extra", "text", None, b"extra").is_err());
+        e.publish_screenshot(0, Agent::Codex, "Screenshot", png.get_ref()).unwrap();
+        assert!(matches!(e.sessions[0].items.last().unwrap().body, Body::Artifact { .. }));
+        for artifact in [&doc, &last, &image, e.sessions[0].work.artifacts.last().unwrap()] {
+            fs::remove_file(artifact.path()).unwrap();
+        }
+    }
 
     #[test]
     fn screenshot_survives_worktree_removal_and_fits_the_model_when_read_back() {

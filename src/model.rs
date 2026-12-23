@@ -25,11 +25,14 @@ pub enum Agent {
     Together,
     Fireworks,
     GeminiCli,
+    JailbrokenAI,
+    CustomApi,
+    CustomApi2,
 }
 /// How many agents there are.
-pub const N: usize = 23;
+pub const N: usize = 26;
 impl Agent {
-    pub const ALL: [Agent; N] = [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Cursor, Agent::OpenCode, Agent::Copilot, Agent::Antigravity, Agent::Kiro, Agent::Vibe, Agent::Kimi, Agent::CustomAcp, Agent::OpenCode2, Agent::OpenAI, Agent::Anthropic, Agent::Gemini, Agent::Xai, Agent::DeepSeek, Agent::Mistral, Agent::Groq, Agent::OpenRouter, Agent::Together, Agent::Fireworks, Agent::GeminiCli];
+    pub const ALL: [Agent; N] = [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Cursor, Agent::OpenCode, Agent::Copilot, Agent::Antigravity, Agent::Kiro, Agent::Vibe, Agent::Kimi, Agent::CustomAcp, Agent::OpenCode2, Agent::OpenAI, Agent::Anthropic, Agent::Gemini, Agent::Xai, Agent::DeepSeek, Agent::Mistral, Agent::Groq, Agent::OpenRouter, Agent::Together, Agent::Fireworks, Agent::GeminiCli, Agent::JailbrokenAI, Agent::CustomApi, Agent::CustomApi2];
     pub fn i(self) -> usize {
         self as usize
     }
@@ -103,6 +106,9 @@ impl Agent {
             Agent::Together => Author::Together,
             Agent::Fireworks => Author::Fireworks,
             Agent::GeminiCli => Author::GeminiCli,
+            Agent::JailbrokenAI => Author::JailbrokenAI,
+            Agent::CustomApi => Author::CustomApi,
+            Agent::CustomApi2 => Author::CustomApi2,
 
         }
     }
@@ -152,6 +158,9 @@ pub enum Author {
     Together,
     Fireworks,
     GeminiCli,
+    JailbrokenAI,
+    CustomApi,
+    CustomApi2,
     System,
 }
 impl Author {
@@ -611,6 +620,7 @@ pub enum Ev {
 #[derive(Clone, Debug)]
 pub enum Global {
     Models(Agent, Vec<ModelInfo>),
+    ApiModels(Agent, String, Result<Vec<ModelInfo>, String>),
     Clis(Agent, Vec<crate::util::Cli>),
     /// What "Default" means right now: model, effort.
     Default(Agent, String, String),

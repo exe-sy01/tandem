@@ -4,16 +4,17 @@ use serde_json::{Value, json};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
+#[derive(Clone)]
 pub struct Provider {
     pub agent: Agent,
     pub name: &'static str,
-    pub base: &'static str,
+    pub base: std::borrow::Cow<'static, str>,
     pub env: &'static str,
 }
 
 macro_rules! provider {
     ($id:ident, $name:literal, $url:literal, $env:literal) => {
-        Provider { agent: Agent::$id, name: $name, base: $url, env: $env }
+        Provider { agent: Agent::$id, name: $name, base: std::borrow::Cow::Borrowed($url), env: $env }
     };
 }
 
@@ -28,6 +29,9 @@ pub const PROVIDERS: &[Provider] = &[
     provider!(OpenRouter, "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     provider!(Together, "Together AI", "https://api.together.ai/v1", "TOGETHER_API_KEY"),
     provider!(Fireworks, "Fireworks AI", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY"),
+    provider!(JailbrokenAI, "JailbrokenAI", "https://jailbrokenai.net/v1", "JAILBROKENAI_API_KEY"),
+    provider!(CustomApi, "Custom API", "", "CUSTOM_API"),
+    provider!(CustomApi2, "Custom API 2", "", "CUSTOM_API_2"),
 ];
 
 #[cfg(windows)]
@@ -86,7 +90,7 @@ pub fn save_key(p: &Provider, key: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        vault::write(p.env, key)
+        vault::write(&p.credential()?, key)
     }
     #[cfg(not(windows))]
     {
@@ -96,7 +100,7 @@ pub fn save_key(p: &Provider, key: &str) -> Result<(), String> {
 pub fn remove_key(p: &Provider) -> Result<(), String> {
     #[cfg(windows)]
     {
-        vault::remove(p.env)
+        vault::remove(&p.credential()?)
     }
     #[cfg(not(windows))]
     {
@@ -108,8 +112,11 @@ pub fn has_key(p: &Provider) -> bool {
 }
 fn key(p: &Provider) -> Result<String, String> {
     #[cfg(windows)]
-    if let Some(v) = vault::read(p.env) {
+    if let Some(v) = vault::read(&p.credential()?) {
         return Ok(v);
+    }
+    if p.slot().is_some() {
+        return Err(format!("Save the URL and key for {} in Settings › Accounts.", p.name));
     }
     std::env::var(p.env)
         .ok()
@@ -131,7 +138,54 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|err| err.to_string())
 }
 
+pub fn normalize_base(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let invalid = "Enter an HTTPS base URL without credentials, a query or a fragment. HTTP is allowed on localhost.";
+    let url = reqwest::Url::parse(input).map_err(|_| invalid)?;
+    let local = match url.host_str() {
+        Some("localhost" | "[::1]") => true,
+        Some(host) => host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+        None => return Err(invalid.into()),
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+        || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || input.contains(char::is_whitespace) || input.contains('\\') || !input.contains("://") {
+        return Err(invalid.into());
+    }
+    let base = url.as_str().trim_end_matches('/');
+    if base.ends_with("/chat/completions") || base.ends_with("/models") {
+        return Err("Use the base URL only. Tandem adds /models and /chat/completions.".into());
+    }
+    Ok(base.to_owned())
+}
+
 impl Provider {
+    pub fn slot(&self) -> Option<usize> {
+        match self.agent {
+            Agent::CustomApi => Some(0),
+            Agent::CustomApi2 => Some(1),
+            _ => None,
+        }
+    }
+
+    // Snapshot the destination once for model discovery or an entire turn, including helpers.
+    pub fn configured(&self, settings: &crate::settings::Settings) -> Self {
+        let mut p = self.clone();
+        if let Some(i) = self.slot() {
+            p.base = normalize_base(&settings.custom_api_urls[i]).unwrap_or_default().into();
+        }
+        p
+    }
+
+    #[cfg(windows)]
+    fn credential(&self) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        if self.slot().is_none() { return Ok(self.env.into()); }
+        let base = normalize_base(&self.base)?;
+        Ok(format!("{}/{:x}", self.env, Sha256::digest(base.as_bytes())))
+    }
+
     fn anthropic(&self) -> bool {
         self.agent == Agent::Anthropic
     }
@@ -162,10 +216,10 @@ impl Provider {
     }
 }
 
-pub fn list(p: &'static Provider, tx: mpsc::Sender<Msg>) {
+pub fn list(p: Provider, tx: mpsc::Sender<Msg>) {
     runtime().spawn(async move {
         let result = async {
-            let response = p.request(&client()?, &key(p)?, "models", None).await?;
+            let response = p.request(&client()?, &key(&p)?, "models", None).await?;
             let mut rows: Vec<_> = response["data"]
                 .as_array()
                 .into_iter()
@@ -182,14 +236,7 @@ pub fn list(p: &'static Provider, tx: mpsc::Sender<Msg>) {
             Ok(rows)
         }
         .await;
-        match result {
-            Ok(rows) => {
-                let _ = tx.send(Msg::Global(Global::Models(p.agent, rows)));
-            }
-            Err(error) => {
-                let _ = tx.send(Msg::Global(Global::Toast(error, true)));
-            }
-        }
+        let _ = tx.send(Msg::Global(Global::ApiModels(p.agent, p.base.into_owned(), result)));
     });
 }
 
@@ -239,7 +286,7 @@ pub fn analysis_tool() -> Value {
 
 pub struct Turn {
     pub cache: bool,
-    pub provider: &'static Provider,
+    pub provider: Provider,
     pub model: String,
     pub system: String,
     pub history: Vec<Value>,
@@ -256,7 +303,7 @@ impl Turn {
         if self.model.trim().is_empty() {
             return Err(format!("Select a model for {} in Settings › Accounts or in the composer.", self.provider.name));
         }
-        let key = key(self.provider)?;
+        let key = key(&self.provider)?;
         Ok(Task(runtime().spawn(async move {
             self.event(Ev::TurnStarted(String::new()));
             let error = self.run_http(&key).await.err();

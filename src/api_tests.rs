@@ -7,7 +7,13 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
     let anthropic = agent == Agent::Anthropic;
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
-    let endpoint = Box::leak(Box::new(Provider { agent, name: "Fixture", base: Box::leak(base.into_boxed_str()), env: "TANDEM_FIXTURE" }));
+    let endpoint = if agent == Agent::CustomApi {
+        let mut settings = crate::settings::Settings::default();
+        settings.custom_api_urls[0] = format!("{base}/gateway/v1/");
+        agent.api().unwrap().configured(&settings)
+    } else {
+        Provider { agent, name: "Fixture", base: base.into(), env: "TANDEM_FIXTURE" }
+    };
     let worker = std::thread::spawn(move || {
         let helpers = if game { 2 } else { 0 };
         for n in 0..2 + helpers {
@@ -16,7 +22,9 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
             let mut reader = BufReader::new(&socket);
             let mut start = String::new();
             reader.read_line(&mut start).unwrap();
-            assert!(start.contains(if anthropic { "POST /messages " } else { "POST /chat/completions " }));
+            assert!(start.contains(if anthropic { "POST /messages " } else if agent == Agent::CustomApi {
+                "POST /gateway/v1/chat/completions "
+            } else { "POST /chat/completions " }));
             let mut headers = String::new();
             loop {
                 let mut line = String::new();
@@ -127,6 +135,8 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
 #[test]
 fn direct_chat_completions_calls_workspace_tool() {
     exchange(Agent::OpenAI, false, true);
+    exchange(Agent::CustomApi, false, true);
+    exchange(Agent::JailbrokenAI, false, true);
 }
 #[test]
 fn direct_anthropic_messages_calls_workspace_tool() {
@@ -145,7 +155,7 @@ fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
     for agent in [Agent::OpenAI, Agent::Anthropic] {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.local_addr().unwrap());
-        let provider = Box::leak(Box::new(Provider { agent, name: "fixture", base: Box::leak(base.into_boxed_str()), env: "TEST" }));
+        let provider = Provider { agent, name: "fixture", base: base.into(), env: "TEST" };
         let (tx, rx) = mpsc::channel();
         let turn = Turn {
             cache: true, provider, model: "fixture".into(), system: "parent only".into(), history: vec![], game_briefs: vec![],
@@ -224,9 +234,36 @@ fn vault_round_trip_uses_a_separate_credential() {
 }
 
 #[test]
+fn custom_urls_validate_and_separate_destinations() {
+    assert_eq!(normalize_base(" https://EXAMPLE.org:443/custom/v1/// ").unwrap(), "https://example.org/custom/v1");
+    for local in ["http://localhost:8080/v1", "http://127.0.0.1:5000", "http://[::1]/v1"] {
+        assert_eq!(normalize_base(local).unwrap(), local);
+    }
+    for bad in ["", "file:///test", "http://example.org", "https://user:key@example.org", "https://example.org/?token=x",
+        "https://example.org/#test", "https://example.org/v1/chat/completions/", "https://example.org/v1/models"] {
+        assert!(normalize_base(bad).is_err(), "{bad}");
+    }
+    let mut settings = crate::settings::Settings::default();
+    let custom = Agent::CustomApi.api().unwrap();
+    assert!(custom.configured(&settings).base.is_empty());
+    settings.custom_api_urls = ["https://example.org/v1".into(), "https://example.org/v1".into()];
+    let original = custom.configured(&settings);
+    settings.custom_api_urls[0] = "https://example.org/v2".into();
+    assert_eq!(original.base, "https://example.org/v1");
+    assert_eq!(custom.configured(&settings).base, "https://example.org/v2");
+    assert_eq!(Agent::JailbrokenAI.api().unwrap().configured(&settings).base, "https://jailbrokenai.net/v1");
+    #[cfg(windows)]
+    {
+        assert_ne!(original.credential().unwrap(), custom.configured(&settings).credential().unwrap());
+        assert_ne!(original.credential().unwrap(), Agent::CustomApi2.api().unwrap().configured(&settings).credential().unwrap());
+        assert_eq!(Agent::OpenAI.api().unwrap().credential().unwrap(), "OPENAI_API_KEY");
+    }
+}
+
+#[test]
 fn routes_are_distinct_and_new_targets_round_trip() {
     for provider in PROVIDERS {
-        assert!(provider.base.starts_with("https://"));
+        assert!(provider.slot().is_some() || provider.base.starts_with("https://"));
         assert_eq!(Agent::named(provider.name), Some(provider.agent));
         assert_eq!(provider.agent.author().agent(), Some(provider.agent));
         let t = provider.agent.target();

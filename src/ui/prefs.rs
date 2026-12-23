@@ -50,6 +50,7 @@ pub struct Prefs {
     cli_details: Option<Agent>,
     api_provider: Option<Agent>,
     api_key: String,
+    api_url: String,
     has_api_key: bool,
     fonts: Arc<Mutex<Option<Vec<(String, bool)>>>>,
     font_q: String,
@@ -459,14 +460,56 @@ impl Prefs {
                     ui.selectable_value(&mut selected, p.agent, label);
                 }
             });
-            let p = selected.api().unwrap();
+            let provider = selected.api().unwrap().configured(&e.set);
+            let p = &provider;
             if self.api_provider != Some(selected) {
                 self.api_key.clear();
                 self.api_provider = Some(selected);
+                self.api_url = p.base.to_string();
                 self.has_api_key = !util::design_preview() && crate::api::has_key(p);
                 if self.has_api_key && e.models[selected.i()].is_empty() { e.connect(selected); }
             }
-            ui.label(txt(p.base, t, -1.5, t.muted));
+            if let Some(slot) = p.slot() {
+                ui.label(strong("OpenAI-compatible base URL", t, 0.0));
+                ui.add(TextEdit::singleline(&mut self.api_url).desired_width(f32::INFINITY)
+                    .hint_text("https://example.com/v1"));
+                ui.label(txt("Include the API prefix. Tandem adds /models and /chat/completions. Keys are separate for each URL.", t, -1.5, t.muted));
+                if self.api_url != p.base || p.base.is_empty() {
+                    if !p.base.is_empty() {
+                        ui.label(txt(format!("Current URL  ·  {}", p.base), t, -1., t.muted));
+                        ui.label(txt("Changing the URL redirects future messages in chats using this slot, including shared history. Use another slot to keep them separate.", t, -1., t.warn));
+                    }
+                    let busy = e.sessions.iter().any(|s| s.busy(selected));
+                    if busy { ui.label(txt("Wait for active requests to finish before changing this URL.", t, -1., t.warn)); }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled_ui(!busy, |ui| primary(ui, t, "Save URL")).inner.clicked() {
+                            match crate::api::normalize_base(&self.api_url) {
+                                Ok(base) => {
+                                    if base != p.base {
+                                        e.revoke_api_terminal(selected);
+                                        e.models[selected.i()].clear();
+                                        e.set.defaults.of_mut(selected).model.clear();
+                                        e.set.custom_api_urls[slot] = base.clone();
+                                        self.api_key.clear();
+                                        let saved = p.configured(&e.set);
+                                        self.has_api_key = !util::design_preview() && crate::api::has_key(&saved);
+                                        if self.has_api_key { e.connect(selected); }
+                                    }
+                                    self.api_url = base;
+                                    e.toast("Endpoint saved.", false);
+                                }
+                                Err(err) => e.toast(err, true),
+                            }
+                        }
+                        if !p.base.is_empty() && plain(ui, t, "Cancel").clicked() {
+                            self.api_url = p.base.to_string();
+                        }
+                    });
+                    return;
+                }
+            } else {
+                ui.label(txt(p.base.as_ref(), t, -1.5, t.muted));
+            }
             ui.add_space(6.0);
             let mut on = e.set.enabled_connections.contains(&selected);
             row(ui, t, "Available in chat", "", |ui| {
@@ -513,7 +556,7 @@ impl Prefs {
                 if demo { ui.label(txt("Keys can be entered in your regular workspace.", t, -1.0, t.muted)); }
             });
             ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).password(true)
-                .hint_text(format!("Paste an API key or set {}", p.env)).desired_width(f32::INFINITY));
+                .hint_text(if p.slot().is_some() { "Paste a key for this URL".into() } else { format!("Paste an API key or set {}", p.env) }).desired_width(f32::INFINITY));
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(!demo && !self.api_key.trim().is_empty(), |ui| primary(ui, t, "Save key")).inner.clicked() {
                     match crate::api::save_key(p, self.api_key.trim()) {

@@ -40,15 +40,15 @@ fn save_in(images: &Value, dir: &Path) -> Result<Vec<String>, String> {
     let images = match images {
         Value::Null => return Ok(vec![]),
         Value::Array(v) if v.is_empty() => return Ok(vec![]),
-        Value::Array(v) if v.len() <= 4 => v,
-        _ => return Err("Attach up to four images at once.".into()),
+        Value::Array(v) => v,
+        _ => return Err("Expected a list of images.".into()),
     };
     const STORAGE: &str = "Could not save the image on this computer.";
     fs::create_dir_all(dir).map_err(|_| STORAGE)?;
     if !safe_dir(dir) {
         return Err(STORAGE.into());
     }
-    let mut files = Vec::with_capacity(images.len());
+    let mut files = Vec::new();
     let mut total = 0;
     let result = images.iter().try_for_each(|value| -> Result<(), &'static str> {
         const LARGE: &str = "Each image must be 4 MiB or smaller.";
@@ -135,6 +135,18 @@ mod tests {
     }
 
     #[test]
+    fn phone_uploads_preserve_more_than_four_images_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs: Vec<_> = (1..=12).map(|width| sample(ImageFormat::Png, width)).collect();
+        let images = json!(inputs.iter().map(|png| STANDARD.encode(png)).collect::<Vec<_>>());
+        let files = save_in(&images, dir.path()).unwrap();
+        assert_eq!(files.len(), inputs.len());
+        for (path, bytes) in files.iter().zip(inputs) {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn invalid_phone_uploads_leave_no_partial_files() {
         let dir = tempfile::tempdir().unwrap();
         let save = |v| save_in(&v, dir.path());
@@ -142,14 +154,14 @@ mod tests {
         assert!(save(json!({"path": "private.png"})).is_err());
         let png = sample(ImageFormat::Png, 32);
         let valid = STANDARD.encode(&png);
-        assert!(save(json!([valid, valid, valid, valid, valid])).is_err());
+        assert!(save(json!(valid)).is_err());
         for bad in [
             json!(null), json!("%%%"), json!(STANDARD.encode(&png[..png.len() / 2])),
             json!(STANDARD.encode(sample(ImageFormat::Bmp, 8))),
             json!(STANDARD.encode(sample(ImageFormat::Png, 4097))),
             json!(STANDARD.encode(vec![0_u8; MAX_FILE + 1])),
         ] {
-            assert!(save(json!([valid, bad])).is_err());
+            assert!(save(json!([valid, valid, valid, valid, valid, bad])).is_err());
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         }
     }

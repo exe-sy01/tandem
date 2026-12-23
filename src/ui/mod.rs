@@ -102,7 +102,7 @@ impl App {
         if util::design_preview() && e.sessions.is_empty() { design::seed(&mut e)?; }
         if util::design_preview() {
             if e.set.demo_revision < 2 {design::seed_review(&mut e)?;}
-            for (p, sample) in crate::api::PROVIDERS.iter().zip(["gpt-sample", "claude-sample", "gemini-sample", "grok-sample", "deepseek-sample", "mistral-sample", "groq-sample", "router-sample", "together-sample", "fireworks-sample"]) {
+            for (p, sample) in crate::api::PROVIDERS.iter().zip(["gpt-sample", "claude-sample", "gemini-sample", "grok-sample", "deepseek-sample", "mistral-sample", "groq-sample", "router-sample", "together-sample", "fireworks-sample", "jailbroken-sample", "custom-sample", "custom-2-sample"]) {
                 e.models[p.agent.i()] = vec![ModelInfo { id:sample.into(),name:format!("{sample} (preview)"),..Default::default() }];
             }
         }

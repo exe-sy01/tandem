@@ -81,7 +81,9 @@ quota before integrating it.
 
 ## Model connections
 
-In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
+In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI, Fireworks AI or JailbrokenAI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
+
+**JailbrokenAI** uses `https://jailbrokenai.net/v1` and its own key (`JAILBROKENAI_API_KEY`). For other OpenAI-compatible servers, select **Custom API** or **Custom API 2**, enter the HTTPS base URL including its API prefix and click **Save URL**. HTTP is accepted on loopback. Tandem appends `/models` and `/chat/completions`. Save the key for that URL, choose the model and enable **Available in chat**. Custom credentials are stored separately by slot and URL in Windows Credential Manager. Changing a slot changes where future requests from existing chats go. Only use a server you trust with the conversation and any shared files.
 
 In a chat, use the sliders button in the composer to open model controls. **API provider** selects the provider and its adjacent model control. Each provider retains its model selection. Use the team picker to target multiple providers. Requests go directly to the selected provider. Direct connections support conversation history, images for supported models, planning questions, artifacts, and Tandem tools. Turn off **Send Tandem tools with requests** for models that only accept text or images. Replies appear after each provider response. In **Code** mode, tool-enabled direct API models can list project folders and read, create and edit UTF-8 text files up to 512 KiB. File contents read by the model are sent to its provider. The file tools cannot delete files.
 
@@ -111,7 +113,7 @@ New sessions start in Chat mode with fresh conversation history. They retain the
 
 ### Phone chat and screenshots
 
-Open **Settings → Phone**, enable phone control and pair on a trusted network. Use the image button in the phone composer to preview, remove or send up to four photos per message. Captions are optional. Tandem prepares a PNG or JPEG copy on the phone before uploading. Choose an image-capable model to discuss it. The recipient button opens the team list with model, permissions, activity and skills.
+Open **Settings → Phone**, enable phone control and pair on a trusted network. Use the image button in the phone composer to preview, remove or send photos. Captions are optional. Tandem prepares PNG or JPEG copies on the phone before uploading. There is no fixed photo count. The prepared images must fit within 12 MiB per message. Choose an image-capable model to discuss them. The recipient button opens the team list with model, permissions, activity and skills.
 
 Ask a tool-enabled agent to show you a screenshot. It can use `send_screenshot` with a project-relative PNG or JPEG, or `browser_send_screenshot` for a verified tab in Tandem’s browser when browser tools are enabled. The project tool accepts images up to 24 MiB, 16 megapixels and 8192 pixels per side. Capturing a game or a desktop app requires the agent to have a way to save a screenshot in the project.
 

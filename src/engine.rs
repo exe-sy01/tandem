@@ -716,7 +716,7 @@ impl Engine {
     /// Bring one agent up far enough to know models, plans and limits.
     pub fn connect(&mut self, a: Agent) {
         if crate::util::design_preview() { return; }
-        if let Some(provider) = a.api() { return crate::api::list(provider, self.tx.clone()); }
+        if let Some(provider) = a.api() { return crate::api::list(provider.configured(&self.set), self.tx.clone()); }
         self.account[a.i()] = AccountInfo::default();
         self.models[a.i()].clear();
         if a == Agent::Codex {
@@ -2002,7 +2002,7 @@ impl Engine {
                     };
                 }
             }
-            let turn = crate::api::Turn { cache: !self.set.anthropic_cache_off, provider, model: model.clone(), system, history, prompt, images,
+            let turn = crate::api::Turn { cache: !self.set.anthropic_cache_off, provider: provider.configured(&self.set), model: model.clone(), system, history, prompt, images,
                 game_briefs: if game && !in_plan && !tools.is_empty() {
                     std::mem::take(&mut s.run[a.i()].game_briefs)
                 } else { vec![] },
@@ -2446,6 +2446,14 @@ impl Engine {
 
     fn global(&mut self, g: Global) {
         match g {
+            Global::ApiModels(a, base, result) => {
+                if a.api().is_some_and(|p| p.configured(&self.set).base == base) {
+                    match result {
+                        Ok(rows) => self.models[a.i()] = rows,
+                        Err(error) => self.toast(error, true),
+                    }
+                }
+            }
             Global::Models(a, m) => self.models[a.i()] = m,
             Global::Default(a, m, e) => self.default_model[a.i()] = (m, e),
             Global::Clis(a, c) => {
