@@ -1,5 +1,6 @@
 ## 23 December 2026
 
+- Added Linux support (Wayland, Hyprland/wlroots, and X11): enabled `eframe` Wayland/X11 backends and `app_id`, followed XDG Base Directories for config/data/cache/state (with legacy `settings.json` fallback), added Unix process-group cleanup, executable-aware `PATH` lookup, case-sensitive path normalization, Secret Service (`secret-tool`) API key storage with env-var fallback, Linux browser discovery (`--disable-dev-shm-usage`), portable Git `core.hooksPath=/dev/null`, open-font fallbacks, optional `--features voice` local Whisper dictation, one-command `install.sh`, `build.sh` (including portable `bundle` tarball + prebuilt installer), `.gitattributes`, Linux CI workflow, desktop entry (absolute `Exec`/`TryExec` on local installs), scalable icon, Arch `PKGBUILD`, and distro dependency docs (fixed Fedora `libwayland-client` package name). Verified across Ubuntu 26.04.1 LTS, Arch Linux, Fedora 45, openSUSE Tumbleweed (WSL 2), and CachyOS (KDE Wayland VM).
 - Choose Standard or Compact in Settings → Appearance. Compact gives chats more room and starts with the toolbar collapsed. Use the chevron to show or hide tools in either layout.
 - The Windows title bar now matches the chat header.
 - Notifications now wrap, pause on hover and have individual dismiss buttons. Repeated messages share a card.

@@ -249,7 +249,7 @@ pub fn search(query: &str, source: &str, limit: usize) -> Result<Results, String
         _ => return Err("Choose all, apis or services".into()),
     };
     let offline = crate::util::design_preview() || std::env::var_os("TANDEM_OFFLINE").is_some();
-    let dir = crate::util::data_dir().join("directories");
+    let dir = crate::util::cache_dir().join("directories");
     let mut results = Results::default();
     let guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     let entries: Vec<_> = sources

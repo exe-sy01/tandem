@@ -83,6 +83,7 @@ pub fn verify(artifact: &crate::snap::ReviewArtifact, check: &Check) -> CheckRes
     let result = match (added, cwd) {
         (Ok(output), Some(cwd)) if output.status.success() => {
             let mut command = Command::new(check.program.trim());
+            util::own_group(&mut command);
             util::quiet(&mut command);
             command.args(check.arguments.lines().filter(|line| !line.is_empty())).current_dir(cwd).env_remove("CARGO_TARGET_DIR")
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());

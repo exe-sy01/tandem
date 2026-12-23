@@ -222,12 +222,39 @@ pub fn load_fonts(ctx: &egui::Context, s: &Settings, preview_name: &str) {
         d.font_data.insert(key.into(), Arc::new(f));
         Some(key.to_string())
     };
-    let ui = put("ui", &s.ui_font, 400);
-    let uib = put("ui-b", &s.ui_font, 600);
-    let code = put("code", &s.code_font, 400);
+    let first_of = |key: &str, name: &str, names: &[&str], w: u16, put: &mut dyn FnMut(&str, &str, u16) -> Option<String>| -> Option<String> {
+        if !name.is_empty() {
+            return put(key, name, w);
+        }
+        names.iter().find_map(|candidate| put(key, candidate, w))
+    };
+    let ui_fallbacks: &[&str] = if cfg!(windows) {
+        &[]
+    } else {
+        &["Inter", "Noto Sans", "Cantarell", "Liberation Sans", "DejaVu Sans"]
+    };
+    let mono_fallbacks: &[&str] = if cfg!(windows) {
+        &[]
+    } else {
+        &["JetBrains Mono", "Fira Code", "Noto Sans Mono", "Liberation Mono", "DejaVu Sans Mono"]
+    };
+    let ui = first_of("ui", &s.ui_font, ui_fallbacks, 400, &mut put);
+    let uib = first_of("ui-b", &s.ui_font, ui_fallbacks, 600, &mut put);
+    let code = first_of("code", &s.code_font, mono_fallbacks, 400, &mut put);
     let pv = if preview_name.is_empty() { None } else { put("pv", preview_name, 400) };
     // Symbols and scripts the chosen font lacks.
-    let fall: Vec<String> = [("fb1", "Segoe UI Symbol"), ("fb2", "Microsoft YaHei"), ("fb3", "Malgun Gothic")].iter().filter_map(|(k, n)| put(k, n, 400)).collect();
+    let fall_names: &[(&str, &str)] = if cfg!(windows) {
+        &[("fb1", "Segoe UI Symbol"), ("fb2", "Microsoft YaHei"), ("fb3", "Malgun Gothic")]
+    } else {
+        &[
+            ("fb1", "Noto Sans Symbols 2"),
+            ("fb2", "Noto Sans CJK SC"),
+            ("fb3", "Noto Sans CJK KR"),
+            ("fb4", "Noto Sans CJK JP"),
+            ("fb5", "DejaVu Sans"),
+        ]
+    };
+    let fall: Vec<String> = fall_names.iter().filter_map(|(k, n)| put(k, n, 400)).collect();
     let chain = |first: Option<String>, rest: &[String]| -> Vec<String> {
         // The icon font blanks plain letters, so a text font must come first.
         let mut v: Vec<String> = first.into_iter().collect();

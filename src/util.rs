@@ -79,6 +79,17 @@ pub fn adopt(child: &Child) {
     let _ = child;
 }
 
+/// Put a child process in its own process group on Unix so `kill_tree` can stop
+/// the whole tree (for example `sh -c` or Chromium subprocesses).
+pub fn own_group(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
 pub fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -86,6 +97,19 @@ pub fn kill_tree(child: &mut Child) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // Only signal a process group if this child is its own group leader.
+            // SAFETY: getpgid/kill are plain POSIX calls with validated pid > 0.
+            unsafe {
+                if libc::getpgid(pid) == pid {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -159,7 +183,50 @@ pub fn wait_cancellable(mut child: Child, deadline: Instant, limit: Option<usize
 
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| is_executable(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Normalize a path string for grouping/comparison: case-insensitive on Windows,
+/// case-sensitive on Unix.
+pub fn norm_path(s: &str) -> String {
+    let p = s.replace('\\', "/");
+    let trimmed = p.trim_end_matches('/');
+    let out = if trimmed.is_empty() && !p.is_empty() { "/" } else { trimmed };
+    if cfg!(windows) { out.to_lowercase() } else { out.to_string() }
+}
+
+/// Default interactive shell for new terminal tabs.
+pub fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        "powershell.exe".into()
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(shell) = std::env::var_os("SHELL") {
+            let p = PathBuf::from(&shell);
+            if p.is_absolute() && is_executable(&p) {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+        if which("bash").is_some() { "bash".into() } else { "/bin/sh".into() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,20 +262,22 @@ fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
                 v.push((h.join(".local").join("bin").join(&exe), "Claude Code"));
             }
             v.extend(which(&exe).map(|p| (p, "Claude Code")));
-            let mut roots: Vec<PathBuf> = dirs::data_dir().into_iter().map(|d| d.join("Claude").join("claude-code")).collect();
-            if let Some(l) = dirs::data_local_dir() {
-                for e in std::fs::read_dir(l.join("Packages")).into_iter().flatten().flatten() {
-                    if e.file_name().to_string_lossy().starts_with("Claude_") {
-                        roots.push(e.path().join("LocalCache").join("Roaming").join("Claude").join("claude-code"));
+            if cfg!(windows) {
+                let mut roots: Vec<PathBuf> = dirs::data_dir().into_iter().map(|d| d.join("Claude").join("claude-code")).collect();
+                if let Some(l) = dirs::data_local_dir() {
+                    for e in std::fs::read_dir(l.join("Packages")).into_iter().flatten().flatten() {
+                        if e.file_name().to_string_lossy().starts_with("Claude_") {
+                            roots.push(e.path().join("LocalCache").join("Roaming").join("Claude").join("claude-code"));
+                        }
                     }
                 }
-            }
-            for r in roots {
-                // <version>/claude.exe, or <version>/<build>/claude.exe
-                for e in std::fs::read_dir(r).into_iter().flatten().flatten() {
-                    v.push((e.path().join(&exe), "Claude desktop app"));
-                    for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                        v.push((f.path().join(&exe), "Claude desktop app"));
+                for r in roots {
+                    // <version>/claude.exe, or <version>/<build>/claude.exe
+                    for e in std::fs::read_dir(r).into_iter().flatten().flatten() {
+                        v.push((e.path().join(&exe), "Claude desktop app"));
+                        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                            v.push((f.path().join(&exe), "Claude desktop app"));
+                        }
                     }
                 }
             }
@@ -297,7 +366,7 @@ pub fn command(p: &Path) -> Command {
 /// Every installed copy, newest first. Runs each one briefly, so call it off the UI thread.
 pub fn detect(a: crate::model::Agent) -> Vec<Cli> {
     let mut out: Vec<Cli> = vec![];
-    let flat = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let flat = |p: &Path| norm_path(&p.to_string_lossy());
     for (p, source) in candidates(a) {
         if !p.is_file() || out.iter().any(|c| flat(&c.path) == flat(&p)) {
             continue;
@@ -326,20 +395,37 @@ pub fn version_key(v: &str) -> (Vec<u64>, u8, Vec<u64>) {
 
 pub fn find_chrome(custom: &str) -> Option<PathBuf> {
     if !custom.trim().is_empty() {
-        return Some(PathBuf::from(custom.trim())).filter(|p| p.is_file());
+        return Some(PathBuf::from(custom.trim())).filter(|p| is_executable(p));
     }
-    let mut c: Vec<PathBuf> = vec![];
-    for v in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-        if let Some(b) = std::env::var_os(v) {
-            let b = PathBuf::from(b);
-            c.push(b.join("Google/Chrome/Application/chrome.exe"));
-            c.push(b.join("Microsoft/Edge/Application/msedge.exe"));
-            c.push(b.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
-            c.push(b.join("Chromium/Application/chrome.exe"));
+    #[cfg(windows)]
+    {
+        let mut c: Vec<PathBuf> = vec![];
+        for v in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(b) = std::env::var_os(v) {
+                let b = PathBuf::from(b);
+                c.push(b.join("Google/Chrome/Application/chrome.exe"));
+                c.push(b.join("Microsoft/Edge/Application/msedge.exe"));
+                c.push(b.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
+                c.push(b.join("Chromium/Application/chrome.exe"));
+            }
         }
+        c.sort_by_key(|p| !p.ends_with("chrome.exe"));
+        c.into_iter().find(|p| p.is_file()).or_else(|| which("google-chrome")).or_else(|| which("chromium"))
     }
-    c.sort_by_key(|p| !p.ends_with("chrome.exe"));
-    c.into_iter().find(|p| p.is_file()).or_else(|| which("google-chrome")).or_else(|| which("chromium"))
+    #[cfg(not(windows))]
+    {
+        const NAMES: &[&str] = &[
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+            "brave",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ];
+        NAMES.iter().find_map(|n| which(n))
+    }
 }
 
 pub fn design_preview() -> bool {
@@ -347,14 +433,55 @@ pub fn design_preview() -> bool {
     *PREVIEW.get_or_init(|| std::env::args_os().any(|arg| arg == "--design-preview"))
 }
 
+fn use_isolated_data_root() -> bool {
+    cfg!(windows) || cfg!(test) || design_preview() || std::env::var_os("TANDEM_DATA").is_some()
+}
+
+fn app_dir_name() -> &'static str {
+    if cfg!(windows) { "Tandem" } else { "tandem" }
+}
+
 pub fn data_dir() -> PathBuf {
     // Tests never touch the user's own chats, settings or snapshots.
     #[cfg(test)]
     let default = || std::env::temp_dir().join("tandem-tests");
     #[cfg(not(test))]
-    let default = || dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Tandem");
+    let default = || dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(app_dir_name());
     let d = std::env::var_os("TANDEM_DATA").map(PathBuf::from).unwrap_or_else(default);
     let d = if design_preview() { d.join("design-preview") } else { d };
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// User configuration directory (`$XDG_CONFIG_HOME/tandem` on Linux).
+/// Keeps everything under `data_dir()` on Windows, tests, Design Preview, or `TANDEM_DATA`.
+pub fn config_dir() -> PathBuf {
+    if use_isolated_data_root() {
+        return data_dir();
+    }
+    let d = dirs::config_dir().unwrap_or_else(data_dir).join(app_dir_name());
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Disposable cache directory (`$XDG_CACHE_HOME/tandem` on Linux).
+/// Keeps everything under `data_dir()` on Windows, tests, Design Preview, or `TANDEM_DATA`.
+pub fn cache_dir() -> PathBuf {
+    if use_isolated_data_root() {
+        return data_dir();
+    }
+    let d = dirs::cache_dir().unwrap_or_else(data_dir).join(app_dir_name());
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Runtime state/log directory (`$XDG_STATE_HOME/tandem` on Linux).
+/// Keeps everything under `data_dir()` on Windows, tests, Design Preview, or `TANDEM_DATA`.
+pub fn state_dir() -> PathBuf {
+    if use_isolated_data_root() {
+        return data_dir();
+    }
+    let d = dirs::state_dir().unwrap_or_else(data_dir).join(app_dir_name());
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -366,10 +493,9 @@ pub fn talk_dir() -> String {
     d.to_string_lossy().to_string()
 }
 pub fn is_talk_dir(p: &str) -> bool {
-    let n = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
     // Drawing a project name must not create or check directories on every frame.
     static TALK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    n(p) == *TALK.get_or_init(|| n(&data_dir().join("talk").to_string_lossy()))
+    norm_path(p) == *TALK.get_or_init(|| norm_path(&data_dir().join("talk").to_string_lossy()))
 }
 /// What a chat's folder is called in the sidebar and title bar.
 pub fn place(cwd: &str) -> String {
@@ -438,7 +564,8 @@ pub fn rel(path: &str, cwd: &str) -> String {
     let c = c.trim_end_matches('/');
     if !c.is_empty() && p.len() > c.len() && p.is_char_boundary(c.len()) {
         let (head, tail) = p.split_at(c.len());
-        if head.eq_ignore_ascii_case(c) && tail.starts_with('/') {
+        let matches = if cfg!(windows) { head.eq_ignore_ascii_case(c) } else { head == c };
+        if matches && tail.starts_with('/') {
             return tail[1..].to_string();
         }
     }
@@ -487,9 +614,61 @@ mod tests {
     }
     #[test]
     fn rel_paths() {
-        assert_eq!(rel(r"D:\a\b\c.rs", r"d:\a"), "b/c.rs");
-        assert_eq!(rel(r"D:\ab\c.rs", r"D:\a"), "D:/ab/c.rs");
-        assert_eq!(rel("x.rs", r"D:\a"), "x.rs");
+        #[cfg(windows)]
+        {
+            assert_eq!(rel(r"D:\a\b\c.rs", r"d:\a"), "b/c.rs");
+            assert_eq!(rel(r"D:\ab\c.rs", r"D:\a"), "D:/ab/c.rs");
+            assert_eq!(rel("x.rs", r"D:\a"), "x.rs");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(rel("/home/u/proj/src/lib.rs", "/home/u/proj"), "src/lib.rs");
+            assert_eq!(rel("/home/u/Proj/src/lib.rs", "/home/u/proj"), "/home/u/Proj/src/lib.rs");
+            assert_eq!(rel("/home/u/proj2/lib.rs", "/home/u/proj"), "/home/u/proj2/lib.rs");
+            assert_eq!(rel("x.rs", "/home/u/proj"), "x.rs");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_which_requires_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fake-tool");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        assert!(!is_executable(&file));
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&file, perms).unwrap();
+        assert!(is_executable(&file));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_norm_path_and_xdg_dirs_are_sane() {
+        assert_eq!(norm_path("/tmp/App/"), "/tmp/App");
+        assert_ne!(norm_path("/tmp/App"), norm_path("/tmp/app"));
+        assert_eq!(norm_path("/"), "/");
+        assert_eq!(config_dir(), data_dir());
+        assert_eq!(cache_dir(), data_dir());
+        assert_eq!(state_dir(), data_dir());
+        assert!(!default_shell().is_empty());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn kill_tree_stops_process_group_descendants() {
+        use std::io::Read;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let mut out = String::new();
+        let mut buf = [0u8; 64];
+        let n = child.stdout.as_mut().unwrap().read(&mut buf).unwrap();
+        out.push_str(&String::from_utf8_lossy(&buf[..n]));
+        let descendant: i32 = out.trim().parse().unwrap();
+        kill_tree(&mut child);
+        std::thread::sleep(Duration::from_millis(100));
+        // Signal 0 checks whether the process still exists.
+        assert_eq!(unsafe { libc::kill(descendant, 0) }, -1);
     }
     #[test]
     fn billing_vars_are_stripped() {
@@ -511,7 +690,9 @@ mod tests {
 pub fn unity_cli() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "unity.exe" } else { "unity" };
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    dirs.extend(dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps")));
+    if cfg!(windows) {
+        dirs.extend(dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps")));
+    }
     dirs.extend(dirs::home_dir().map(|h| h.join(".local").join("bin")));
     dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.symlink_metadata().is_ok())
 }

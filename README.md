@@ -1,6 +1,6 @@
 # Tandem
 
-Tandem is a native Windows workspace for conversations, collaborative planning, artifacts and code review.
+Tandem is a native desktop workspace (Windows and Linux) for conversations, collaborative planning, artifacts and code review.
 
 ![Claude and ChatGPT replying in the same Tandem conversation, with recent chats in the sidebar](docs/screenshots/workspace.png)
 
@@ -81,7 +81,7 @@ quota before integrating it.
 
 ## Model connections
 
-In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
+In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager (or Secret Service via `secret-tool` on Linux) or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
 
 In a chat, use the sliders button in the composer to open model controls. **API provider** selects the provider and its adjacent model control. Each provider retains its model selection. Use the team picker to target multiple providers. Requests go directly to the selected provider. Direct connections support conversation history, images for supported models, planning questions, artifacts, and Tandem tools. Turn off **Send Tandem tools with requests** for models that only accept text or images. Replies appear after each provider response. In **Code** mode, tool-enabled direct API models can list project folders and read, create and edit UTF-8 text files up to 512 KiB. File contents read by the model are sent to its provider. The file tools cannot delete files.
 
@@ -151,6 +151,8 @@ The [bundled client](assets/habblaud/) uses Habblaud’s renderer, pathfinding a
 
 ## Build
 
+### Windows
+
 For Windows builds, install the Rust MSVC toolchain, Visual Studio C++ build tools, CMake and LLVM with libclang for the Whisper bindings.
 
     .\build.ps1            # release build
@@ -160,6 +162,92 @@ For Windows builds, install the Rust MSVC toolchain, Visual Studio C++ build too
 Builds go to the `target` folder here, next to the source, so they never wait on other projects'
 builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). The program is
 `target\release\tandem.exe`. Use an API key or a configured CLI to chat. The browser panel uses Chrome, Edge or Brave.
+
+### Linux (Wayland & X11)
+
+Tandem targets broad Linux compatibility across Wayland (including Hyprland and other wlroots-based compositors) and X11, without requiring GNOME- or KDE-only APIs.
+
+**Quick install (recommended):**
+
+    git clone https://github.com/exe-sy01/tandem.git
+    cd tandem
+    ./install.sh
+
+`./install.sh` auto-detects Debian/Ubuntu, Fedora, Arch/CachyOS/EndeavourOS, and openSUSE, offers to install required dependencies (and Rust via `rustup` if missing), builds Tandem, and adds it to your application menu with its icon.
+
+Useful flags:
+
+    ./install.sh --voice              # enable local Whisper microphone dictation
+    ./install.sh --yes                # skip confirmation prompts
+    ./install.sh --prefix /usr/local  # system-wide install
+    ./install.sh --skip-deps          # if dependencies are already installed
+    ./install.sh --uninstall          # remove binary, desktop entry, and icon
+
+Once installed, open **Tandem** from your application menu (the installed `.desktop` entry points straight to the binary even if `~/.local/bin` isn't in your session `PATH`). If you receive a prebuilt `tandem-linux-<arch>.tar.gz` bundle created by `./build.sh bundle`, extract it and run `./install.sh` inside it with no compiler needed.
+
+**Manual dependencies & build (for power users / packagers):**
+
+**Build dependencies (required):**
+- Rust toolchain (1.85+ for edition 2024; `rustup` recommended)
+- C compiler, `pkg-config`, and OpenSSL development headers (`reqwest` uses `native-tls`)
+- Wayland / X11 / OpenGL client libraries loaded by `eframe`/`winit`/`glutin` (most are loaded dynamically at runtime via `dlopen`, so runtime packages are needed when running)
+
+**Runtime dependencies:**
+- **Required for GUI:** Mesa/OpenGL drivers (`EGL` on Wayland or `GLX` on X11) and either a Wayland compositor (`libwayland-client`, `libxkbcommon`) or X11 (`libx11`, `libxkbcommon-x11`, `libxcursor`, `libxi`, `libxrandr`).
+- **Optional:**
+  - `git` — required for Undo checkpoints, Build & Review, Separate Copies, and installing skills from GitHub
+  - `xdg-desktop-portal` plus a compositor backend (e.g. `xdg-desktop-portal-hyprland`, `xdg-desktop-portal-wlr`, `xdg-desktop-portal-gtk`, or `xdg-desktop-portal-kde`) — native file pickers via `rfd`
+  - `xdg-utils` (`xdg-open`) — opening links, files, and folders in default applications
+  - `libsecret` (`secret-tool`) plus a running Secret Service daemon (e.g. GNOME Keyring, KWallet, KeePassXC) — storing direct API keys outside environment variables
+  - A native Chromium-based browser (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `brave-browser`, `brave`, `microsoft-edge`, or `microsoft-edge-stable`) — built-in browser panel, Team Office, and Audio/Video previews (native packages recommended; Flatpak/Snap sandboxes may block `--user-data-dir`/`DevToolsActivePort`)
+  - Fonts such as Noto Sans, Noto Sans Mono, Noto Sans Symbols 2, Noto Sans CJK, or DejaVu Sans — fallback glyphs and symbols
+  - **Optional local Whisper dictation (`--features voice`):** requires ALSA dev headers, CMake, and `libclang` (`libasound2-dev cmake clang libclang-dev` on Debian/Ubuntu, `alsa-lib-devel cmake clang clang-devel` on Fedora, `alsa-lib cmake clang` on Arch, `alsa-devel cmake clang` on openSUSE). Off by default on Linux; always enabled on Windows.
+
+**Distro dependency commands:**
+
+- **Debian / Ubuntu (and derivatives):**
+  - Build: `sudo apt install build-essential pkg-config libssl-dev libwayland-dev`
+  - Runtime (required + common): `sudo apt install libgl1 libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 libx11-6 libxcursor1 libxi6 libxrandr2`
+  - Optional: `sudo apt install git xdg-utils xdg-desktop-portal libsecret-tools chromium` (or `google-chrome-stable` / `brave-browser`) `fonts-noto-core fonts-noto-cjk`
+
+- **Fedora (and derivatives):**
+  - Build: `sudo dnf install gcc pkgconf-pkg-config openssl-devel wayland-devel`
+  - Runtime (required + common): `sudo dnf install mesa-libGL mesa-libEGL mesa-dri-drivers libxkbcommon libxkbcommon-x11 libwayland-client libwayland-egl libwayland-cursor libX11 libXcursor libXi libXrandr`
+  - Optional: `sudo dnf install git xdg-utils xdg-desktop-portal libsecret chromium google-noto-sans-fonts google-noto-sans-cjk-fonts`
+
+- **Arch Linux (and derivatives):**
+  - Build: `sudo pacman -S --needed base-devel pkgconf openssl wayland`
+  - Runtime (required + common): `sudo pacman -S --needed mesa libxkbcommon libxkbcommon-x11 wayland libx11 libxcursor libxi libxrandr`
+  - Optional: `sudo pacman -S --needed git xdg-utils xdg-desktop-portal libsecret chromium noto-fonts noto-fonts-cjk` (plus `xdg-desktop-portal-hyprland` on Hyprland, or `xdg-desktop-portal-wlr` on other wlroots compositors)
+
+- **openSUSE (Tumbleweed / Leap):**
+  - Build: `sudo zypper install gcc pkg-config libopenssl-devel wayland-devel`
+  - Runtime (required + common): `sudo zypper install Mesa-libGL1 Mesa-libEGL1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libX11-6 libXcursor1 libXi6 libXrandr2`
+  - Optional: `sudo zypper install git xdg-utils xdg-desktop-portal libsecret-tools chromium noto-sans-fonts`
+
+**Build, test, and install:**
+
+    ./build.sh            # release build (target/release/tandem)
+    ./build.sh voice      # release build with optional local Whisper dictation
+    ./build.sh test       # run tests
+    ./build.sh bundle     # create dist/tandem-linux-<arch>.tar.gz for easy sharing
+    ./build.sh install    # build and install to ~/.local (bin, desktop entry, icon)
+    ./build.sh uninstall  # remove installed files
+
+On Arch Linux, a packaging recipe is also included at `packaging/arch/PKGBUILD` (`makepkg` from `packaging/arch`).
+
+Override `PREFIX` (default `~/.local`), `DESTDIR`, and `CARGO_FEATURES` (for example `CARGO_FEATURES=voice`) for custom or staged packaging:
+
+    PREFIX=/usr/local ./build.sh install
+
+Run directly with `./target/release/tandem` (or `tandem` once `~/.local/bin` is in `PATH`). To try the sample workspace, run `tandem --design-preview`.
+
+**Linux notes & current limitations:**
+- **XDG directories:** Data lives in `$XDG_DATA_HOME/tandem` (`~/.local/share/tandem`), settings in `$XDG_CONFIG_HOME/tandem/settings.json` (`~/.config/tandem/settings.json`), disposable caches in `$XDG_CACHE_HOME/tandem` (`~/.cache/tandem`), and state in `$XDG_STATE_HOME/tandem` (`~/.local/state/tandem`). Legacy `settings.json` in the data dir is read automatically if no XDG config file exists yet. Setting `TANDEM_DATA` or running `--design-preview` keeps everything under that single folder.
+- **Wayland / Hyprland:** Both Wayland and X11 backends are enabled in `eframe`, including `wayland-data-control` for clipboard support on wlroots compositors. The window sets `app_id`/`WM_CLASS` to `tandem` to match `packaging/tandem.desktop`. `winit` chooses Wayland whenever `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set (it ignores `WINIT_UNIX_BACKEND`); force X11/XWayland with `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET tandem`. Native file dialogs require `xdg-desktop-portal` and a matching backend.
+- **Verified environments:** Built, tested (`202 passed; 0 failed` on Fedora 45 and openSUSE Tumbleweed; `199 passed; 0 failed` prior to the 3 new tests on Ubuntu 26.04.1 LTS and Arch, plus the new tests and `--features voice` verified on Arch), and staged-installed cleanly (0 warnings) on **Ubuntu 26.04.1 LTS**, **Arch Linux**, **Fedora Linux 45**, and **openSUSE Tumbleweed** (WSL 2). Native Wayland (headless Weston), X11 (`xvfb-run`), and Secret Service (`gnome-keyring` + `secret-tool`) were verified on Ubuntu and Arch; headless Chromium 159 browser/office tests were verified on Arch. Live Hyprland desktop/VM sessions and Windows MSVC regression builds have not yet been verified interactively.
+- **Dictation:** Local `whisper.cpp` dictation is always on for Windows and opt-in on Linux via `--features voice` (`./build.sh voice`). Without `--features voice`, Linux users can enable the **VoiceMode** MCP server under **Settings → Add-ons**.
+- **Self-updater:** The rolling `Tandem.exe` GitHub auto-updater is Windows-only. Update Linux builds by pulling and rebuilding with `./build.sh install`.
 
 ## Working with agents
 
@@ -199,7 +287,7 @@ builds (a global `CARGO_TARGET_DIR` would otherwise send them to a shared one). 
 | `src/store.rs` | Saved chats (SQLite) |
 | `src/ui/` | Interface |
 
-Chats and settings live in `%APPDATA%\Tandem`.
+On Windows, chats and settings live in `%APPDATA%\Tandem`. On Linux, Tandem follows the XDG Base Directory specification (`~/.local/share/tandem`, `~/.config/tandem`, `~/.cache/tandem`, `~/.local/state/tandem`).
 
 ### Workspace and notifications
 

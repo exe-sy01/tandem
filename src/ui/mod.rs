@@ -575,7 +575,7 @@ impl eframe::App for App {
             || self.cur.as_ref()!=Some(&p.session) || !e.sessions.iter().any(|s|s.id==p.session && s.cfg.game_development && !s.cfg.talk)) {
             self.files.player=None;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
         {
             let active = self.cur.as_deref().filter(|id| self.page == Page::Chat && e.idx(id).is_some());
             let result = e.voice.poll(active);
@@ -626,7 +626,7 @@ impl eframe::App for App {
             if hook("TANDEM_WIDTHS").is_some() && s.frames % 30 == 5 {
                 use std::io::Write;
                 let w = |n: &str| PanelState::load(&ctx, root.scope_id().with(n)).map(|p| p.size());
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(util::data_dir().join("widths.txt")) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(util::state_dir().join("widths.txt")) {
                     let _ = writeln!(f, "{} side={:?} dock={:?} central={:?}", s.frames, w("side"), w("dock"), self.chat_w);
                 }
             }
@@ -743,7 +743,7 @@ fn workspace_interactions() {
     assert!(!app.new_open);
     let first = app.cur.clone().expect("Just talk created a chat");
     assert!(app.eng.lock().unwrap().sessions[0].cfg.talk);
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
     {
         let mut e = app.eng.lock().unwrap();
         e.sessions[0].draft = "Please".into();
@@ -855,14 +855,17 @@ fn workspace_interactions() {
     for _ in 0..30 { draw(&mut app, vec![]); }
     let moved = bottom - app.chat.test_scroll.unwrap().2;
     assert!((5.0..120.0).contains(&moved), "scrolled {moved} points");
-    #[cfg(windows)]
     {
         app.prefs.changelog = true;
         for _ in 0..4 { draw(&mut app, vec![]); }
         assert!(app.prefs.changelog);
         app.prefs.changelog = false;
-        app.prefs.command = Some(("Test command".into(), "cmd.exe".into(),
-            vec!["/d".into(), "/c".into(), "echo".into(), "tandem-toast".into()]));
+        let cmd = if cfg!(windows) {
+            ("cmd.exe".into(), vec!["/d".into(), "/c".into(), "echo".into(), "tandem-toast".into()])
+        } else {
+            ("/bin/sh".into(), vec!["-c".into(), "echo tandem-toast".into()])
+        };
+        app.prefs.command = Some(("Test command".into(), cmd.0, cmd.1));
         for _ in 0..5 { draw(&mut app, vec![]); }
         assert!(app.terms.tabs.is_empty());
         let pos = pos2(708., 162.);

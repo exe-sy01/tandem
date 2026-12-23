@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Tandem
+GenericName=AI Workspace
+Comment=Claude, ChatGPT, Grok and Cursor side by side, in one native workspace
+Exec=tandem
+TryExec=tandem
+Icon=tandem
+Terminal=false
+Categories=Development;
+Keywords=AI;Claude;ChatGPT;Codex;Grok;Cursor;Chat;Code;
+StartupNotify=true
+StartupWMClass=tandem

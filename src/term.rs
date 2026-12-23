@@ -33,7 +33,7 @@ impl Term {
         let mut c = if std::path::Path::new(shell).is_file() {
             CommandBuilder::new(shell)
         } else {
-            let mut c = CommandBuilder::new(parts.next().unwrap_or("powershell.exe"));
+            let mut c = CommandBuilder::new(parts.next().unwrap_or(if cfg!(windows) { "powershell.exe" } else { "sh" }));
             c.args(parts);
             c
         };
@@ -140,12 +140,13 @@ impl Drop for Term {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn rapid_resizes_apply_the_latest_grid_to_the_parser_and_console() {
-        let mut term = Term::open("cmd.exe", &[], ".", "resize test", || {}).unwrap();
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let mut term = Term::open(shell, &[], ".", "resize test", || {}).unwrap();
         term.next_resize = Some(Instant::now() + Duration::from_secs(5));
         assert!(term.resize(30, 110).is_some());
         assert!(term.resize(36, 120).is_some());
@@ -160,8 +161,13 @@ mod tests {
 
     #[test]
     fn runs_a_command() {
-        let mut t = Term::open("cmd.exe", &[], ".", "t", || {}).unwrap();
-        t.write(b"echo tan^dem-ok\r");
+        let (shell, cmd) = if cfg!(windows) {
+            ("cmd.exe", &b"echo tan^dem-ok\r"[..])
+        } else {
+            ("/bin/sh", &b"printf 'tan%s-ok\\n' dem\r"[..])
+        };
+        let mut t = Term::open(shell, &[], ".", "t", || {}).unwrap();
+        t.write(cmd);
         for _ in 0..80 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if t.visible_text().contains("tandem-ok") {

@@ -80,25 +80,123 @@ mod vault {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod vault {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn tool() -> Option<std::path::PathBuf> {
+        crate::util::which("secret-tool")
+    }
+
+    pub fn read(name: &str) -> Option<String> {
+        let exe = tool()?;
+        let mut cmd = Command::new(exe);
+        cmd.args(["lookup", "service", "tandem", "account", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8(out.stdout).ok()?;
+        let v = s.trim_end_matches(['\r', '\n']);
+        (!v.is_empty()).then(|| v.to_owned())
+    }
+
+    pub fn remove(name: &str) -> Result<(), String> {
+        let Some(exe) = tool() else {
+            return Err(format!("secret-tool is not installed. Remove {name} from your environment."));
+        };
+        let status = Command::new(exe)
+            .args(["clear", "service", "tandem", "account", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Could not run secret-tool: {e}"))?;
+        if status.status.success() || status.status.code() == Some(1) {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&status.stderr).trim().to_string();
+            Err(if err.is_empty() { "Could not clear key from Secret Service.".into() } else { err })
+        }
+    }
+
+    pub fn write(name: &str, value: &str) -> Result<(), String> {
+        let Some(exe) = tool() else {
+            return Err(format!("Install libsecret (secret-tool) or set {name} in the Tandem process environment."));
+        };
+        let label = format!("Tandem API key ({name})");
+        let mut child = Command::new(exe)
+            .args(["store", &format!("--label={label}"), "service", "tandem", "account", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not run secret-tool: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(value.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("No Secret Service keyring is available. Start a keyring daemon or set {name} in the environment.")
+            } else {
+                err
+            })
+        }
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod vault_tests {
+    use super::*;
+
+    #[test]
+    fn save_key_rejects_empty_and_control_characters() {
+        let p = &PROVIDERS[0];
+        assert!(save_key(p, "").is_err());
+        assert!(save_key(p, "sk-bad\nkey").is_err());
+        assert!(save_key(p, &"x".repeat(2501)).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a running Secret Service daemon (for example dbus-run-session + gnome-keyring-daemon) and secret-tool"]
+    fn secret_service_round_trip() {
+        let key_name = format!("TANDEM_TEST_KEY_{}", uuid::Uuid::new_v4().simple());
+        vault::write(&key_name, "test-vault-secret").expect("write to Secret Service");
+        assert_eq!(vault::read(&key_name).as_deref(), Some("test-vault-secret"));
+        vault::remove(&key_name).expect("remove from Secret Service");
+        assert_eq!(vault::read(&key_name), None);
+        // Removing a missing key must remain idempotent.
+        vault::remove(&key_name).expect("idempotent remove");
+    }
+}
+
 pub fn save_key(p: &Provider, key: &str) -> Result<(), String> {
     if key.is_empty() || key.len() > 2500 || key.chars().any(char::is_control) {
         return Err("Enter a valid API key.".into());
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     {
         vault::write(p.env, key)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
         Err(format!("Set {} in the Tandem process environment.", p.env))
     }
 }
 pub fn remove_key(p: &Provider) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     {
         vault::remove(p.env)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
         Err(format!("Remove {} from your environment.", p.env))
     }
@@ -107,7 +205,7 @@ pub fn has_key(p: &Provider) -> bool {
     key(p).is_ok()
 }
 fn key(p: &Provider) -> Result<String, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     if let Some(v) = vault::read(p.env) {
         return Ok(v);
     }

@@ -224,6 +224,7 @@ fn run(
         cmd.args(["-c", command]);
         cmd
     };
+    util::own_group(&mut cmd);
     util::quiet(&mut cmd)
         .current_dir(root)
         .stdin(Stdio::null())

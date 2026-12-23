@@ -3,7 +3,7 @@ use super::*;
 
 /// Normalize the folder for grouping and filtering chats.
 pub(super) fn server_of(cwd: &str) -> String {
-    cwd.replace('\\', "/").trim_end_matches('/').to_lowercase()
+    crate::util::norm_path(cwd)
 }
 
 pub(super) fn initials(name: &str) -> String {

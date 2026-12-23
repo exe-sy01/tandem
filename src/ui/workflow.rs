@@ -39,12 +39,14 @@ impl Destination {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) struct Request {
     session: Option<String>,
     view: Option<Destination>,
 }
 
 impl Request {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn parse(bytes: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(bytes).ok()?;
         if text == "workflow" {
@@ -63,6 +65,7 @@ impl Request {
 }
 
 impl App {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn open_workflow(&mut self, e: &mut Engine, request: Request) {
         self.workflow = true;
         e.set.side_open = true;

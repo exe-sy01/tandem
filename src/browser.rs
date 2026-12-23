@@ -115,7 +115,7 @@ impl Browser {
 // Use a stable, isolated cache even if Windows exits while Chromium still
 // holds files. Concurrent views must never connect to each other's sessions.
 fn office_profile() -> std::io::Result<(PathBuf, std::fs::File)> {
-    let root = crate::util::data_dir().join("office-cache");
+    let root = crate::util::cache_dir().join("office-cache");
     std::fs::create_dir_all(&root)?;
     for slot in 0..8 {
         let file = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(format!("{slot}.lock")))?;
@@ -200,11 +200,14 @@ impl Worker {
         let _ = std::fs::remove_file(&port_file);
         let mut c = Command::new(&chrome);
         c.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars=false"]);
+        #[cfg(target_os = "linux")]
+        c.arg("--disable-dev-shm-usage");
         if media.is_none() { c.arg("--mute-audio=false"); }
         if office {
             c.args(["--incognito", "--disable-background-networking", "--disable-extensions", "--disable-component-update", "--disable-sync"]);
         }
         c.arg(format!("--user-data-dir={}", profile.display())).arg("about:blank");
+        crate::util::own_group(&mut c);
         crate::util::quiet(&mut c).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = c.spawn().map_err(|e| format!("Could not start Chrome: {e}"))?;
         crate::util::adopt(&child);

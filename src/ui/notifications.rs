@@ -172,7 +172,7 @@ impl Notices {
     }
 }
 
-pub(super) fn changelog(ctx: &Context, t: &Theme, e: &mut Engine) -> bool {
+pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow(unused_variables))] e: &mut Engine) -> bool {
     let mut close = false;
     let id = Id::unique("changelog");
     let modal = Modal::new(id)
