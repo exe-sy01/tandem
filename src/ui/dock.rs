@@ -240,7 +240,7 @@ impl Files {
                 if plain(ui,t,"Media").on_hover_text("View images and play local clips").clicked(){
                     super::gallery::request(ui.ctx(),None);
                 }
-                if icon(ui, t, ic::FOLDER_OPEN, "Open in Explorer").clicked() {
+                if icon(ui, t, ic::FOLDER_OPEN, if cfg!(windows) { "Open in Explorer" } else { "Open in file manager" }).clicked() {
                     let _ = open::that(&cwd);
                 }
                 if icon(ui, t, ic::ARROW_CLOCKWISE, "Refresh files").clicked() {
@@ -379,6 +379,11 @@ impl Files {
             #[cfg(windows)]
             if menu_item(ui, t, ic::FOLDER_OPEN, "Show in Explorer") {
                 let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{ps}")).spawn();
+            }
+            #[cfg(not(windows))]
+            if menu_item(ui, t, ic::FOLDER_OPEN, "Show in file manager") {
+                let target = if is_dir { p } else { p.parent().unwrap_or(p) };
+                let _ = open::that_detached(target);
             }
         });
     }
@@ -753,7 +758,7 @@ impl BrowserUi {
             }
             if !compact { address(ui, ui.available_width() - 66.); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open in Chrome").clicked() && (url.starts_with("http://") || url.starts_with("https://")) {
+                if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open in default browser").clicked() && (url.starts_with("http://") || url.starts_with("https://")) {
                     let _ = open::that_detached(&url);
                 }
                 if icon(ui, t, ic::PLUS, "New tab").clicked() {

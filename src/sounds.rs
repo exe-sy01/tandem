@@ -1,5 +1,6 @@
 //! Short, locally synthesized interface sounds. Events are coalesced per UI pass.
 use crate::settings::Settings;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ impl Cue {
     }
 
     // Fundamental, sweep in Hz/s, decay length, second resonance, delayed echo.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn voice(self) -> (f32, f32, f32, f32, f32) {
         match self {
             Provider => (465., -770., 0.39, 1.49, 0.148),
@@ -88,6 +90,7 @@ impl Cue {
             Info => (526., 0., 0.18, 2.01, 0.),
         }
     }
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn render(self) -> Vec<u8> {
         const HZ: u32 = 44100;
         let (base, slope, duration, ratio, echo) = self.voice();

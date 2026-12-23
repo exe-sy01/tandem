@@ -234,6 +234,7 @@ fn run_for_chat(
         cmd
     };
     crate::timelapse::configure(&mut cmd, chat);
+    util::own_group(&mut cmd);
     util::quiet(&mut cmd)
         .current_dir(root)
         .stdin(Stdio::null())

@@ -20,7 +20,7 @@ fn timestamp(t: f64) -> String {
 
 impl Player {
     pub fn new(ctx: &Context, chrome: &str, path: &Path) -> Result<Self, String> {
-        let exe = util::find_chrome(chrome).ok_or("Install Chrome or Edge to play media.")?;
+        let exe = util::find_chrome(chrome).ok_or("Install Chrome, Chromium, Brave or Edge to play media.")?;
         if !path.is_file() {
             return Err("Media file unavailable.".into());
         }

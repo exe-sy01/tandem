@@ -230,8 +230,13 @@ impl Voice {
             let (stop, signal) = mpsc::channel();
             self.stop = Some(stop);
             std::thread::spawn(move || {
+                let hint = if cfg!(windows) {
+                    "Check the default microphone and Windows microphone permissions"
+                } else {
+                    "Check your default microphone (PipeWire/PulseAudio/ALSA)"
+                };
                 let result = record(&tx, signal)
-                    .context("Check the default microphone and Windows microphone permissions")
+                    .context(hint)
                     .and_then(transcribe);
                 let _ = tx.send(Event::Done(result));
             });

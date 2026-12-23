@@ -306,8 +306,8 @@ impl Default for Settings {
             scale: 1.0,
             check_updates: true,
             install_updates: false,
-            ui_font: "Segoe UI".into(),
-            code_font: "Cascadia Mono".into(),
+            ui_font: if cfg!(windows) { "Segoe UI".into() } else { String::new() },
+            code_font: if cfg!(windows) { "Cascadia Mono".into() } else { String::new() },
             font_size: 14.5,
             code_size: 13.0,
             chat_width: 820.0,
@@ -357,7 +357,7 @@ impl Default for Settings {
             project_skills: Default::default(),
             project_presets: Default::default(),
             recent: vec![],
-            shell: if cfg!(windows) { "powershell.exe".into() } else { "bash".into() },
+            shell: util::default_shell(),
             send_on_enter: true,
             notify: true,
             show_thinking: true,
@@ -380,21 +380,29 @@ impl Default for Settings {
 }
 impl Settings {
     fn path() -> std::path::PathBuf {
-        util::data_dir().join("settings.json")
+        util::config_dir().join("settings.json")
     }
-    pub fn load() -> Self {
-        let Ok(s) = std::fs::read_to_string(Self::path()) else { return Self::default() };
+    fn load_from(config: &std::path::Path, legacy: &std::path::Path) -> Self {
+        let chosen = if config.is_file() { config } else if legacy.is_file() { legacy } else { config };
+        let Ok(s) = std::fs::read_to_string(chosen) else { return Self::default() };
         serde_json::from_str(&s).unwrap_or_else(|_| {
             // Keep the unreadable file so nothing is silently lost.
-            let _ = std::fs::copy(Self::path(), Self::path().with_extension("json.bad"));
+            let _ = std::fs::copy(chosen, chosen.with_extension("json.bad"));
             Self::default()
         })
     }
+    pub fn load() -> Self {
+        Self::load_from(&Self::path(), &util::data_dir().join("settings.json"))
+    }
     pub fn save(&self) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let tmp = Self::path().with_extension("tmp");
+            let p = Self::path();
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = p.with_extension("tmp");
             if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, Self::path());
+                let _ = std::fs::rename(&tmp, p);
             }
         }
     }
@@ -436,7 +444,8 @@ impl Settings {
         }
     }
     pub fn add_recent(&mut self, p: &str) {
-        self.recent.retain(|r| !r.eq_ignore_ascii_case(p));
+        let key = util::norm_path(p);
+        self.recent.retain(|r| util::norm_path(r) != key);
         self.recent.insert(0, p.to_string());
         self.recent.truncate(12);
     }
@@ -472,5 +481,23 @@ mod tests {
             assert_eq!(s.font_size, 17.0);
             assert_eq!(s.dock, "project");
         }
+    }
+
+    #[test]
+    fn loads_legacy_settings_until_config_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config").join("settings.json");
+        let legacy = dir.path().join("data").join("settings.json");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, r#"{"last_session":"from-legacy"}"#).unwrap();
+        assert_eq!(Settings::load_from(&config, &legacy).last_session, "from-legacy");
+
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, r#"{"last_session":"from-config"}"#).unwrap();
+        assert_eq!(Settings::load_from(&config, &legacy).last_session, "from-config");
+
+        std::fs::write(&config, "{not valid json").unwrap();
+        assert_eq!(Settings::load_from(&config, &legacy).last_session, "");
+        assert!(config.with_extension("json.bad").is_file());
     }
 }

@@ -1,5 +1,7 @@
 ## 25 December 2026
 
+- Updated the Linux port for the latest upstream changes: Secret Service storage now supports JailbrokenAI and custom API endpoints, Blender `.blend` watching locates `blender` on `PATH` on Linux, theme font fallbacks integrate with the new theme engine, and `api_terminal` preserves both Blender timelapse hooks and Unix process-group cleanup.
+
 - Choose ten new themes or randomise a coordinated palette, adjust background patterns and intensity and preview Chat, Studio, Usage and Settings before applying.
 - Original notification sounds have a master mute and individual switches. Major errors keep red text across themes and distinguish API, connection and local problems.
 - Agent avatars now use locally bundled provider marks tinted with your theme across chat, Studio, accounts and usage.
@@ -27,6 +29,7 @@
 - Anthropic API prompt caching is on by default. Review estimated reply costs, cached tokens and spending in Usage. Set your current credit balance there for a local estimate.
 - Notifications, including errors and command previews, now fade out after five seconds. Disabling animations keeps the same timeout.
 - Fixed Unreal checkpoints failing when Git already ignores generated folders. The Git warning keeps Run command above long paths. It runs in the original project directory and changes only Tandem’s checkpoint settings.
+- Added Linux support (Wayland, Hyprland/wlroots, and X11): enabled `eframe` Wayland/X11 backends and `app_id`, followed XDG Base Directories for config/data/cache/state (with legacy `settings.json` fallback), added Unix process-group cleanup, executable-aware `PATH` lookup, case-sensitive path normalization, Secret Service (`secret-tool`) API key storage with env-var fallback, Linux browser discovery (`--disable-dev-shm-usage`), portable Git `core.hooksPath=/dev/null`, open-font fallbacks, optional `--features voice` local Whisper dictation, one-command `install.sh`, `build.sh` (including portable `bundle` tarball + prebuilt installer), `.gitattributes`, Linux CI workflow, desktop entry (absolute `Exec`/`TryExec` on local installs), scalable icon, Arch `PKGBUILD`, and distro dependency docs (fixed Fedora `libwayland-client` package name). Verified across Ubuntu 26.04.1 LTS, Arch Linux, Fedora 45, openSUSE Tumbleweed (WSL 2), and CachyOS (KDE Wayland VM).
 - Choose Standard or Compact in Settings → Appearance. Compact gives chats more room and starts with the toolbar collapsed. Use the chevron to show or hide tools in either layout.
 - The Windows title bar now matches the chat header.
 - Notifications now wrap and have individual dismiss buttons. Repeated messages share a card.

@@ -605,7 +605,7 @@ impl Toast {
 }
 
 pub struct Engine {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
     pub voice: crate::voice::Voice,
     #[cfg(windows)]
     pub updater: crate::updater::Updater,
@@ -662,7 +662,7 @@ impl Engine {
             }
         }
         Ok(Self {
-            #[cfg(windows)]
+            #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
             voice: Default::default(),
             #[cfg(windows)]
             updater: Default::default(),
@@ -4371,7 +4371,7 @@ pub(crate) mod tests {
         let mut e = Engine {
             #[cfg(windows)]
             updater: Default::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
             voice: Default::default(),
             api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],

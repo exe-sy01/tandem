@@ -7,6 +7,9 @@ description = "Claude, ChatGPT, Grok and Cursor side by side, in one native work
 [features]
 # Screenshot and scripted-message hooks for testing. Off in normal builds.
 harness = []
+# Optional local Whisper dictation on Linux/Unix (always on for Windows).
+# Requires ALSA dev headers, CMake, and libclang when enabled on Linux.
+voice = ["dep:cpal", "dep:whisper-rs"]
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links"] }
@@ -28,6 +31,7 @@ fontdb = "0.24"
 rfd = "0.18"
 ignore = "0.4"
 dirs = "7"
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 open = "5"
@@ -38,10 +42,15 @@ tempfile = "3"
 resvg = "0.48.1"
 notify = { version = "8", default-features = false }
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+libc = "0.2"
+cpal = { version = "0.16", optional = true }
+whisper-rs = { version = "0.16", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 cpal = "0.16"
 whisper-rs = "0.16"
-sha2 = "0.10"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_Storage_FileSystem"] }
 raw-window-handle = "0.6"
 

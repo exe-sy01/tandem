@@ -103,16 +103,24 @@ fn viewport(port: u16) -> Result<FrameData> {
     Ok(FrameData::Image("Blender MCP".into(), preview(&path)?))
 }
 fn blender_exe() -> Result<PathBuf> {
-    let root = PathBuf::from(
-        std::env::var_os("ProgramFiles").context("Blender needs a Windows installation")?,
-    )
-    .join("Blender Foundation");
-    fs::read_dir(root)?
-        .flatten()
-        .map(|d| d.path().join("blender.exe"))
-        .filter(|p| p.is_file())
-        .max()
-        .context("Install Blender under Program Files to inspect saved files")
+    #[cfg(windows)]
+    {
+        let root = PathBuf::from(
+            std::env::var_os("ProgramFiles").context("Blender needs a Windows installation")?,
+        )
+        .join("Blender Foundation");
+        fs::read_dir(root)?
+            .flatten()
+            .map(|d| d.path().join("blender.exe"))
+            .filter(|p| p.is_file())
+            .max()
+            .context("Install Blender under Program Files to inspect saved files")
+    }
+    #[cfg(not(windows))]
+    {
+        crate::util::which("blender")
+            .context("Install Blender and ensure `blender` is on PATH to inspect saved files")
+    }
 }
 fn export_script(dir: &Path) -> Result<PathBuf> {
     let script = dir.join("preview.py");

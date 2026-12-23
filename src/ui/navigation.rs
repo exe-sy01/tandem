@@ -676,7 +676,11 @@ mod tests {
     #[test]
     fn folder_groups_keep_similar_names_distinct_and_search_is_global() {
         let mut index = ChatIndex::default();
-        for (i, cwd) in ["D:/Team/Alpha", "E:/Other/Alpha", "d:\\team\\alpha\\", "D:/Team/Alpha", "E:/Other/Alpha"].iter().enumerate() {
+        #[cfg(windows)]
+        let cwds = ["D:/Team/Alpha", "E:/Other/Alpha", "d:\\team\\alpha\\", "D:/Team/Alpha", "E:/Other/Alpha"];
+        #[cfg(not(windows))]
+        let cwds = ["/work/team/Alpha", "/other/team/Alpha", "/work/team/Alpha/", "/work/team/Alpha", "/other/team/Alpha"];
+        for (i, cwd) in cwds.iter().enumerate() {
             index.keys.push(RowKey {
                 id: i.to_string(),
                 cwd: (*cwd).into(),
@@ -694,7 +698,7 @@ mod tests {
         assert_eq!(index.groups[1].rows, [2, 0]);
         assert_eq!(index.groups[2].rows, [1]);
         assert_eq!(index.archived, 1);
-        let filter = Some("d:/team/alpha".to_owned());
+        let filter = Some(if cfg!(windows) { "d:/team/alpha" } else { "/work/team/Alpha" }.to_owned());
         index.regroup("", &[], &filter, true);
         assert_eq!(index.groups.len(), 2);
         assert_eq!(index.archived, 0);

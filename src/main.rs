@@ -33,7 +33,7 @@ mod ui;
 mod util;
 #[cfg(windows)]
 mod updater;
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
 mod voice;
 mod workspace;
 
@@ -51,6 +51,7 @@ fn main() -> eframe::Result {
     });
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("tandem")
             .with_title(if util::design_preview() { "Tandem · Design preview" } else { "Tandem" })
             .with_icon(icon())
             // The saved viewport is in zoomed points. Native creation precedes

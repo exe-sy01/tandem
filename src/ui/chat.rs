@@ -1700,7 +1700,7 @@ impl Chat {
                 }
                 let s = &mut e.sessions[si];
                 let count = s.cfg.target.0.count_ones();
-                #[cfg(windows)]
+                #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
                 {
                     use crate::voice::Phase;
                     let status = match e.voice.phase {
@@ -1777,7 +1777,7 @@ impl Chat {
                             }
                         }
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
                     {
                         use crate::voice::Phase;
                         match e.voice.phase {

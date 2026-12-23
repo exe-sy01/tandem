@@ -54,7 +54,7 @@ pub fn store(cwd: &str) -> PathBuf {
 }
 
 pub(crate) fn folder_key(cwd: &str) -> String {
-    let key = cwd.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let key = util::norm_path(cwd);
     // FNV-1a: stable across runs and versions, unlike the standard hasher.
     let h = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     format!("{h:016x}")
@@ -110,7 +110,7 @@ impl Git {
         }
         c.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
         c.env("GIT_AUTHOR_NAME", "Tandem").env("GIT_AUTHOR_EMAIL", "tandem@localhost").env("GIT_COMMITTER_NAME", "Tandem").env("GIT_COMMITTER_EMAIL", "tandem@localhost");
-        c.args(["-c", "core.hooksPath=NUL", "-c", if self.unreal { "core.looseCompression=0" } else { "core.looseCompression=1" }]).args(args).current_dir(&self.cwd);
+        c.args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }, "-c", if self.unreal { "core.looseCompression=0" } else { "core.looseCompression=1" }]).args(args).current_dir(&self.cwd);
         c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut ch = c.spawn().map_err(|e| e.to_string())?;
         // Drain output and observe cancellation even when Git is reading a
@@ -620,7 +620,7 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), "tracked.bin\n").unwrap();
         std::fs::write(dir.join("tracked.bin"), [0, 1]).unwrap();
         run(&["add", "-f", ".gitignore", "tracked.bin"]);
-        run(&["-c", "core.hooksPath=NUL", "commit", "-qm", "start"]);
+        run(&["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }, "commit", "-qm", "start"]);
         let root = dir.to_string_lossy();
         let build = crate::copies::create(&root, &id, crate::model::Agent::Claude).unwrap();
         let reviewer = crate::copies::create(&root, &id, crate::model::Agent::Codex).unwrap();

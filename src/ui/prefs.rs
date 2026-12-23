@@ -609,7 +609,17 @@ impl Prefs {
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(!demo && !self.api_key.trim().is_empty(), |ui| primary(ui, t, "Save key")).inner.clicked() {
                     match crate::api::save_key(p, self.api_key.trim()) {
-                        Ok(()) => { self.api_key.clear(); self.has_api_key = true; e.toast("Key saved to Windows Credential Manager.", false); e.connect(selected); }
+                        Ok(()) => {
+                            self.api_key.clear();
+                            self.has_api_key = true;
+                            let where_saved = if cfg!(windows) {
+                                "Key saved to Windows Credential Manager."
+                            } else {
+                                "Key saved to Secret Service keyring."
+                            };
+                            e.toast(where_saved, false);
+                            e.connect(selected);
+                        }
                         Err(err) => e.toast(err, true),
                     }
                 }
@@ -963,7 +973,7 @@ impl Prefs {
     fn addon_tools(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
         use crate::catalog::MCP;
         let mcp_agents: Vec<Agent> = e.team().into_iter().filter(|a| !a.connection()).collect();
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
         {
             section(ui, t, "VoiceMode · Local dictation");
             card(ui, t, |ui| {
@@ -1727,11 +1737,23 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
         row(ui, t, d, "", |ui| ui.label(RichText::new(k).font(t.mono()).color(t.muted)));
     }
     section(ui, t, "Data");
-    row(ui, t, "Chats and settings", &util::data_dir().to_string_lossy(), |ui| {
+    row(ui, t, if util::config_dir() == util::data_dir() { "Chats and settings" } else { "Chats and data" }, &util::data_dir().to_string_lossy(), |ui| {
         if plain(ui, t, "Open folder").clicked() {
             let _ = open::that(util::data_dir());
         }
     });
+    if util::config_dir() != util::data_dir() {
+        row(ui, t, "Settings", &util::config_dir().to_string_lossy(), |ui| {
+            if plain(ui, t, "Open folder").clicked() {
+                let _ = open::that(util::config_dir());
+            }
+        });
+        row(ui, t, "Cache", &util::cache_dir().to_string_lossy(), |ui| {
+            if plain(ui, t, "Open folder").clicked() {
+                let _ = open::that(util::cache_dir());
+            }
+        });
+    }
     ui.label(txt(format!("Tandem {}", env!("CARGO_PKG_VERSION")), t, -1.5, t.muted));
 }
 
@@ -1751,7 +1773,12 @@ fn phone(ui: &mut Ui, t: &Theme, s: &mut crate::settings::Settings) {
         Some(ip) => format!("http://{ip}:{}", s.remote_port),
         None => "Not connected to a network".into(),
     };
-    row(ui, t, "Address", "Open it on the phone, or type it into the Tandem phone app. Windows may ask once whether to allow Tandem on private networks: allow it", |ui| {
+    let address_hint = if cfg!(windows) {
+        "Open it on the phone, or type it into the Tandem phone app. Windows may ask once whether to allow Tandem on private networks: allow it"
+    } else {
+        "Open it on the phone, or type it into the Tandem phone app. Allow this port in your firewall on your local network if needed"
+    };
+    row(ui, t, "Address", address_hint, |ui| {
         if plain(ui, t, "Copy").clicked() {
             ui.ctx().copy_text(addr.clone());
         }

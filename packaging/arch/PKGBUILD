@@ -1,0 +1,59 @@
+# Maintainer: Tandem contributors
+pkgname=tandem-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Claude, ChatGPT, Grok and Cursor side by side, in one native workspace'
+arch=('x86_64' 'aarch64')
+url='https://github.com/exe-sy01/tandem'
+license=('MIT')
+depends=(
+  'openssl'
+  'mesa'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'wayland'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxrandr'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'pkgconf'
+)
+optdepends=(
+  'git: undo checkpoints, Build & Review, separate copies, and GitHub skill installs'
+  'xdg-utils: open links, files, and folders in default applications'
+  'xdg-desktop-portal: native file dialogs on Wayland and X11'
+  'xdg-desktop-portal-hyprland: portal backend for Hyprland'
+  'libsecret: store direct API keys in Secret Service keyring'
+  'chromium: built-in browser panel, Team Office, and media previews'
+  'noto-fonts: fallback UI and symbol glyphs'
+  'noto-fonts-cjk: CJK fallback glyphs'
+)
+provides=('tandem')
+conflicts=('tandem')
+options=('!lto')
+
+# Build from the enclosing repository checkout when running `makepkg` from packaging/arch.
+build() {
+  local root="$startdir/../.."
+  cd "$root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+check() {
+  local root="$startdir/../.."
+  cd "$root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --locked
+}
+
+package() {
+  local root="$startdir/../.."
+  install -Dm755 "$srcdir/target/release/tandem" "$pkgdir/usr/bin/tandem"
+  install -Dm644 "$root/packaging/tandem.desktop" "$pkgdir/usr/share/applications/tandem.desktop"
+  install -Dm644 "$root/packaging/tandem.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/tandem.svg"
+}

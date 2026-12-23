@@ -49,7 +49,7 @@ fn git_index(dir: &Path, args: &[&str], index: Option<&Path>, input: Option<&[u8
         }
     }
     // The project's hooks are not run for Tandem's own bookkeeping.
-    c.args(["-c", "core.hooksPath=NUL", "-c", "core.quotepath=false"]).args(args).current_dir(dir);
+    c.args(["-c", if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }, "-c", "core.quotepath=false"]).args(args).current_dir(dir);
     c.env("GIT_AUTHOR_NAME", "Tandem").env("GIT_AUTHOR_EMAIL", "tandem@localhost").env("GIT_COMMITTER_NAME", "Tandem").env("GIT_COMMITTER_EMAIL", "tandem@localhost");
     if let Some(index) = index {
         c.env("GIT_INDEX_FILE", index);

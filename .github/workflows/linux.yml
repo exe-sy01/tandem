@@ -1,0 +1,51 @@
+name: Linux
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libwayland-dev \
+            libgl1 libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 \
+            libx11-6 libxcursor1 libxi6 libxrandr2 \
+            git xdg-utils desktop-file-utils libsecret-tools dbus-daemon gnome-keyring
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: ./build.sh test
+      - name: Run UI harness test
+        run: cargo test --features harness -- ui::workspace_interactions --exact
+      - name: Build release and validate staged install
+        run: |
+          DESTDIR=/tmp/tandem-stage PREFIX=/usr/local ./build.sh install
+          desktop-file-validate /tmp/tandem-stage/usr/local/share/applications/tandem.desktop
+          DESTDIR=/tmp/tandem-stage PREFIX=/usr/local ./build.sh uninstall
+      - name: Test Secret Service wrapper
+        run: |
+          dbus-run-session -- sh -c '
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null || true)"
+            cargo test -- --ignored --exact api::vault_tests::secret_service_round_trip
+          '
+
+  check-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and voice dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libwayland-dev \
+            libasound2-dev cmake clang libclang-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check optional voice feature
+        run: cargo check --features voice
