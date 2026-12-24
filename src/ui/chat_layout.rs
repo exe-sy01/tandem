@@ -33,6 +33,9 @@ impl Chat {
                             e.set.tools_collapsed = expanded;
                         }
                     }
+                    if icon(ui,t,ic::IMAGE,"Media · View images and videos or organise images").clicked(){
+                        crate::ui::gallery::request(ui.ctx(),None);
+                    }
                     ui.add_space(if t.compact { 3. } else { 8. });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;

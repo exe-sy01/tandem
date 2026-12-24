@@ -128,6 +128,10 @@ impl Codex {
             p["model"] = json!(cfg.model);
         }
         p["config"] = json!({ "agents.max_concurrent_threads_per_session": crate::engine::MAX_SUBAGENTS, "agents.max_depth": 1 });
+        if !matches!(cfg.perm.as_str(), "talk" | "team-plan")
+            && let Some(paths) = crate::timelapse::scripts(session) {
+            p["config"]["shell_environment_policy.set.BLENDER_SYSTEM_SCRIPTS"] = json!(paths.to_string_lossy());
+        }
         if let Some(m) = mcp {
             p["config"]["mcp_servers.tandem"] = m;
         }

@@ -149,8 +149,8 @@ fn blocks<'a>(p: &mut impl Iterator<Item = Event<'a>>, depth: usize) -> Vec<Bloc
                 s -= 1;
                 st.strike = s > 0;
             }
-            Event::Start(Tag::Link { dest_url, .. }) => st.link = Some(dest_url.to_string()),
-            Event::End(TagEnd::Link) => st.link = None,
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => st.link = Some(dest_url.to_string()),
+            Event::End(TagEnd::Link | TagEnd::Image) => st.link = None,
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => spans.push(Span { text: t.to_string(), ..st.clone() }),
             Event::Code(t) => spans.push(Span { text: t.to_string(), code: true, ..st.clone() }),
             // Chat replies use single line breaks on purpose, so keep them.

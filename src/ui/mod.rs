@@ -6,6 +6,7 @@ mod navigation;
 mod notifications;
 mod office;
 mod player;
+mod gallery;
 mod studio;
 pub mod md;
 pub mod prefs;
@@ -63,6 +64,7 @@ pub struct App {
     new_q: String,
     show_archived: bool,
     chat: chat::Chat,
+    gallery: gallery::Gallery,
     files: dock::Files,
     project: project::ProjectPanel,
     changes: dock::Changes,
@@ -129,7 +131,7 @@ impl App {
         let shot = hook("TANDEM_SHOT").map(|path| Shot { path, frames: 0, wait: hook("TANDEM_WAIT").and_then(|w| w.parse().ok()).unwrap_or(40) });
         let mut app = Self {
             eng, t, style_dims: (0.,0.), last_view: None, entered: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
-            rename: None, confirm: None, new_open: false, new_q: String::new(), show_archived: false, chat: Default::default(),
+            rename: None, confirm: None, new_open: false, new_q: String::new(), show_archived: false, chat: Default::default(), gallery: Default::default(),
             files: Default::default(), project: Default::default(), changes: Default::default(), browser: Default::default(), terms: Default::default(),
             prefs: Default::default(), notices: Default::default(), closing: false, shot, chat_w: 0.0, showing_inspector: false, workflow: false,
             index: Default::default(), picker: Default::default(),
@@ -346,9 +348,11 @@ impl App {
     }
 
     fn open_file(&mut self, e: &mut Engine, si: usize, p: &str) {
-        e.set.dock = "files".into();
-        e.set.dock_open = true;
         let cwd = e.sessions[si].cwd.clone();
+        if !gallery::supported(std::path::Path::new(p)) {
+            e.set.dock = "files".into();
+            e.set.dock_open = true;
+        }
         self.files.open_path(&cwd, p);
     }
 
@@ -564,7 +568,7 @@ impl eframe::App for App {
             theme::load_fonts(&ctx, &e.set, &self.prefs.preview);
             self.chat.reset_heights();
         }
-        if !self.new_open && !self.prefs.changelog && self.confirm.is_none() {
+        if !self.gallery.active() && !self.new_open && !self.prefs.changelog && self.confirm.is_none() {
             self.shortcuts(&ctx, e);
             if self.page == Page::Chat && !self.new_open { self.drops(&ctx, e); }
         }
@@ -576,10 +580,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
         self.workspace_view(root, e);
-        if self.files.player.as_ref().is_some_and(|p| self.page != Page::Chat || !e.set.dock_open || e.set.dock!="files"
-            || self.cur.as_ref()!=Some(&p.session) || !e.sessions.iter().any(|s|s.id==p.session && s.cfg.game_development && !s.cfg.talk)) {
-            self.files.player=None;
+        if let Some(path)=self.files.media.take(){gallery::request(&ctx,Some(path));}
+        #[cfg(feature="harness")]
+        if util::design_preview() && self.shot.as_ref().is_some_and(|s|s.frames==3) && let Some(path)=hook("TANDEM_MEDIA"){
+            gallery::request(&ctx,Some(path.into()));
         }
+        let active=if self.page==Page::Chat {self.cur.as_deref().and_then(|id|e.idx(id))}else{None};
+        self.gallery.show(&ctx,&self.t,e,active);
         #[cfg(windows)]
         {
             let active = self.cur.as_deref().filter(|id| self.page == Page::Chat && e.idx(id).is_some());

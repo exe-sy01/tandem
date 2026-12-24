@@ -26,6 +26,7 @@ mod store;
 mod svg;
 mod talk;
 mod term;
+mod timelapse;
 mod work;
 mod ui;
 mod util;

@@ -30,7 +30,21 @@ Open **Studio** beside the Office eye in a conversation. The composer, approvals
 - **Design** compares published artifacts. Ask the team for two PNG, SVG or Markdown options. Choose versions, reference them in feedback and add it to the composer. Review the draft before sending. Move unsent feedback to the composer before changing chats.
 - **Terminal** shows up to 100 reported commands from the chat. Some providers only report output on completion. **Ctrl+J** toggles your own interactive shell. **Review** links to project checks and changes and shows recorded results and recent tool diffs.
 
+- **Sessions** lists local Claude Code registrations on Windows, including Claude Desktop sessions with a registered inbox. Select a row to compare launch permissions and prepare a message for Claude in the composer. Review the recipient before sending. A mismatch is advisory and the displayed tool result does not confirm that someone read the message.
+
 ### Blender scene preview
+
+Open **Studio → Blender** to replay mesh changes. New Blender processes launched with Tandem’s agent environment record in the background, including headless jobs. The chat does not have to stay open. For existing MCP windows or shells that discard the environment, Tandem instructs the model to use a scoped Python helper. Those recordings depend on the agent following the instruction. Unrelated desktop sessions and jobs already running before the update cannot be recorded retroactively.
+
+Use **Replay**, drag the timeline, change speed from 0.25× to 16× or pin a stage to compare it with another. Drag to orbit. **Live** follows the latest job. The playback shows sampled mesh updates and approximate active material colors. Direct Python edits may appear together when Blender updates the scene. Dense meshes use bounds. For lighting and textures, switch to **Watch source**.
+
+Use **Pause recording** for this chat or **Recordings folder** to manage local snapshots. Recording stops at 2,000 stages per job or a 512 MiB storage budget per chat, checked when a job starts and as it writes. Simultaneous jobs can exceed the shared budget. Move old takes out of the folder before starting a new job if the budget is full. The manual sources below poll while visible and reset when changing chats.
+
+- **Watch MCP viewport** requests screenshots from the local Blender MCP add-on (default port 9876). Start its server in a Blender window with a 3D viewport and ask the agent to work in that instance. A separate background job has no visible viewport.
+- **Watch .blend file** inspects a trusted file on each save using a separate background Blender installation under Program Files with auto-execution disabled. **Watch render folder** follows the newest PNG, JPEG or WebP directly inside the selected folder, including updates to the same file.
+- **Headless checkpoints** creates a temporary mesh exporter. Copy the instructions into the local agent’s chat before it runs its modeling script. Each call publishes the latest mesh state. Stop watching to remove the helper. For jobs already running, follow their saved files or renders.
+
+For a manual connection without MCP, use the console bridge below.
 
 Choose **Studio → Blender → Copy Blender connection**. In the intended scene, press **Shift+F4** over a Blender editor and paste the command into the Python Console. Press Enter, then **Shift+F5** to return to the 3D viewport. The command runs the bundled [bridge](src/ui/studio/bridge.py) with a private local folder for the preview. It reads visible mesh geometry, names and transforms and writes snapshots locally. It does not save the scene or send geometry to a model.
 
@@ -47,9 +61,11 @@ Choose **Game development** beside Talk and Code in the composer. On narrow layo
 - **Assets** starts with existing project content. Agents can search for free resources and check the original license, attribution, redistribution and engine compatibility. The mode grants no new file, terminal or purchasing permissions.
 - **Skills** includes game disciplines even before the project has an engine manifest. Existing skill modes, sharing and project exclusions still apply.
 
-### Audio and video previews
+### Local media gallery
 
-In **Game development** mode, open the inspector and choose **Files → Media**, or select a media file in the tree. Press **Play** to start. You can pause, scrub, loop, adjust the player volume and reload an updated export. Leaving the player stops playback. Desktop playback uses an isolated instance of Chrome or Edge.
+In any desktop chat, choose the picture icon in the toolbar or **Files → Media**. Click an attached image, a Studio image preview or a local clip to view it inside Tandem. Use **Open file** for other local media. Scroll to zoom images, drag to pan and double-click to fit. Use the arrow keys to browse and Esc to close. Video and audio playback uses an isolated instance of Chrome or Edge. Press **Play** to start, scrub, loop or adjust the volume. Leaving the viewer stops playback.
+
+Choose **This chat** or **All chats**, click **Organise images** and select a destination. Tandem copies image attachments and published image artifacts into a **Tandem Images** folder. Originals stay in place. A repeat export skips matching files and numbers conflicting names. The organiser skips missing files and does not download remote links.
 
 Ask an agent to share a sound effect, music track or gameplay recording with `send_media`. Tandem keeps a copy of a project clip up to 128 MiB and shows a preview button in the conversation. Paired phones can load those previews while Game development is enabled. A phone downloads the clip when you open the preview. Playback depends on device codecs. Try WAV or MP3 for audio and MP4 or WebM for video. Export engine-specific assets first.
 

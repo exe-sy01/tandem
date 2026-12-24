@@ -224,6 +224,7 @@ impl Acp {
     pub fn spawn(sp: Spawn, chat: &str, run: u64, tx: Sender<Msg>) -> Result<Self, String> {
         let a = sp.agent;
         let mut c = base(a, sp.exe);
+        if !matches!(sp.cfg.perm.as_str(), "talk" | "plan") { crate::timelapse::configure(&mut c, chat); }
         c.args(chat_args(a, sp.cfg)).current_dir(sp.cwd);
         if a == Agent::GeminiCli && sp.cfg.perm == "talk" {
             let p = util::data_dir().join(format!("gemini-talk-{}.md", chat.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>()));

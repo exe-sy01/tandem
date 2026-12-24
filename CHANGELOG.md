@@ -1,5 +1,14 @@
+## 24 December 2026
+
+- Open local images and videos in Tandem from chat, Studio or Files. Use Media → Organise images to copy this chat’s images or images from all chats into one folder without replacing originals.
+- Blender mesh previews now fit more tightly, zoom up to 128× around the pointer and support panning. Use Fit to model or frame a single object during timelapse playback.
+- Studio → Blender automatically records mesh changes in agent-launched Blender jobs, including headless scripts. Replay, scrub, orbit and compare stages, or pause recording for a chat.
+- Studio → Sessions shows local Claude Code sessions, inbox availability, permission warnings and reported messaging results. Prepare a message in the composer before sending it.
+- Studio → Blender can follow the local Blender MCP viewport, saved .blend files, rendered images and mesh checkpoints from headless scripts.
+
 ## 23 December 2026
 
+- Removed the 100-artifact cap for all chat artifacts, including documents, plans and diagrams. Individual file size limits still apply.
 - Added JailbrokenAI and two custom OpenAI-compatible endpoints under Settings → Accounts → Direct provider API. Each custom URL has its own saved key.
 - Screenshots and PNG, JPEG and SVG images no longer count toward the 100-artifact limit in each chat.
 - Paired phone chats now accept more than four images per message. The preview tray scrolls, and Tandem warns you if the prepared images exceed 12 MiB.

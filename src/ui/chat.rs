@@ -444,7 +444,7 @@ impl Chat {
                 Act::Plan(super::project::PlanAct::Approve(build)) => e.approve_plan(si, build),
                 Act::Plan(super::project::PlanAct::Tasks) => e.approve_plan_tasks(si),
                 Act::Link(l) => {
-                    let local = !l.contains("://") && !l.starts_with("mailto:");
+                    let local = l.starts_with("file:///") || !l.contains("://") && !l.starts_with("mailto:");
                     if local {
                         *open_file = Some(l.split('#').next().unwrap_or(&l).to_string());
                     } else if l.starts_with("http://") || l.starts_with("https://") {
@@ -648,8 +648,11 @@ impl Chat {
                                     match self.thumb(ui.ctx(), f) {
                                         Some(tex) => {
                                             if ui.add(Image::new(&tex).max_size(vec2(ui.max_rect().width(), 96.0)).corner_radius(t.r_small()).sense(Sense::click())).on_hover_text(util::rel(f, cwd)).clicked() {
-                                                let _ = open::that(f);
+                                                super::gallery::request(ui.ctx(),Some(f.into()));
                                             }
+                                        }
+                                        None if super::gallery::supported(std::path::Path::new(f)) => {
+                                            if plain(ui,t,&util::base_name(f)).clicked(){super::gallery::request(ui.ctx(),Some(f.into()));}
                                         }
                                         None => {
                                             ui.label(txt(format!("{} {}", ic::PAPERCLIP, util::rel(f, cwd)), t, -2.0, t.muted));
@@ -863,7 +866,11 @@ impl Chat {
                 if let Some(md::Click::Link(l)) = ui.push_id(&it.id, |ui| md::show(ui, t, &b, t.text)).inner {
                     acts.push(Act::Link(l));
                 }
-                for path in files.iter().filter(|f| crate::media::managed(f).is_some()) {
+                for path in files.iter().filter(|f|super::gallery::supported(std::path::Path::new(f))) {
+                    if crate::media::mime(std::path::Path::new(path)).is_none(){
+                        if plain(ui,t,&format!("View image  ·  {}",util::base_name(path))).clicked(){ acts.push(Act::OpenFile(path.clone())); }
+                        continue;
+                    }
                     let label=if crate::media::mime(std::path::Path::new(path)).unwrap().starts_with("audio") { "▶ Preview audio" } else { "▶ Preview video" };
                     if primary(ui,t,label).clicked() { acts.push(Act::OpenFile(path.clone())); }
                 }
@@ -964,7 +971,8 @@ impl Chat {
                         let _ = std::fs::copy(&path, to);
                     }
                     if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open").clicked() {
-                        let _ = open::that(&path);
+                        if super::gallery::supported(&path){super::gallery::request(ui.ctx(),Some(path.clone()));}
+                        else {let _=open::that(&path);}
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(Label::new(RichText::new(title).font(t.b(0.0)).color(t.text)).truncate()).on_hover_text(title);
@@ -982,9 +990,9 @@ impl Chat {
                     let size = tex.size_vec2();
                     let scale = (ui.available_width() / size.x).min(1.0);
                     let image = Image::new((tex.id(), size * scale)).corner_radius(t.r_small());
-                    if matches!(kind, "png" | "jpeg") {
+                    if matches!(kind, "png" | "jpeg" | "svg") {
                         if ui.add(image.sense(Sense::click())).on_hover_cursor(CursorIcon::ZoomIn).on_hover_text("Open full image").clicked() {
-                            let _ = open::that(&path);
+                            super::gallery::request(ui.ctx(),Some(path.clone()));
                         }
                     } else { ui.add(image); }
                 }
@@ -1596,8 +1604,16 @@ impl Chat {
                                 }
                                 None => ui.add(Button::new(txt(format!("{} {}  {}", ic::FILE, util::base_name(f), ic::X), t, -2.0, t.text)).fill(t.hover())),
                             };
-                            if r.on_hover_text(format!("{}\nClick to remove", util::base_name(f))).clicked() {
+                            let media=super::gallery::supported(std::path::Path::new(f));
+                            let preview=crate::engine::is_image(f) && self.thumbs.get(f).is_some_and(Option::is_some);
+                            let remove_corner=r.hover_pos().is_some_and(|p|p.x>=r.rect.right()-18. && p.y<=r.rect.top()+18.);
+                            if preview && !remove_corner {
+                                if r.on_hover_text("View image in Tandem").clicked(){super::gallery::request(ui.ctx(),Some(f.into()));}
+                            } else if r.on_hover_text(format!("{}\nClick to remove", util::base_name(f))).clicked() {
                                 rm = Some(n);
+                            }
+                            if media && !preview && icon(ui,t,ic::EYE,"Preview in Tandem").clicked(){
+                                super::gallery::request(ui.ctx(),Some(f.into()));
                             }
                         }
                     });

@@ -24,6 +24,7 @@ pub(super) fn tool() -> Value {
 
 #[derive(PartialEq, Eq, Clone)]
 struct Scope {
+    chat: String,
     root: PathBuf,
     model: String,
 }
@@ -61,7 +62,8 @@ impl Terminal {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         std::thread::spawn(move || {
-            let result = run(
+            let result = run_for_chat(
+                &pending.scope.chat,
                 &pending.scope.root,
                 &pending.command,
                 pending.timeout,
@@ -116,6 +118,7 @@ impl Engine {
             return None;
         }
         Some(Scope {
+            chat: s.id.clone(),
             root: root.clone(),
             model: run.model_live.clone(),
         })
@@ -202,7 +205,13 @@ impl Engine {
     }
 }
 
-fn run(
+#[cfg(test)]
+fn run(root: &Path, command: &str, timeout: Duration, cancel: &AtomicBool) -> std::io::Result<Value> {
+    run_for_chat("test", root, command, timeout, cancel)
+}
+
+fn run_for_chat(
+    chat: &str,
     root: &Path,
     command: &str,
     timeout: Duration,
@@ -224,6 +233,7 @@ fn run(
         cmd.args(["-c", command]);
         cmd
     };
+    crate::timelapse::configure(&mut cmd, chat);
     util::quiet(&mut cmd)
         .current_dir(root)
         .stdin(Stdio::null())

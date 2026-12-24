@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) struct Player {
-    pub session: String,
     browser: Browser,
     frame: Option<TextureHandle>,
     state: Value,
@@ -20,7 +19,7 @@ fn timestamp(t: f64) -> String {
 }
 
 impl Player {
-    pub fn new(ctx: &Context, chrome: &str, session: &str, path: &Path) -> Result<Self, String> {
+    pub fn new(ctx: &Context, chrome: &str, path: &Path) -> Result<Self, String> {
         let exe = util::find_chrome(chrome).ok_or("Install Chrome or Edge to play media.")?;
         if !path.is_file() {
             return Err("Media file unavailable.".into());
@@ -28,7 +27,6 @@ impl Player {
         let ctx = ctx.clone();
         let browser = Browser::media(exe, path.into(), move || ctx.request_repaint());
         Ok(Self {
-            session: session.into(),
             browser,
             frame: None,
             state: Value::Null,

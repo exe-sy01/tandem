@@ -3,11 +3,13 @@ use super::*;
 use engine::Session;
 use std::collections::HashMap;
 mod blender;
+mod sessions;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tab {
     #[default]
     Live,
+    Sessions,
     Workflow,
     Design,
     Plan,
@@ -15,8 +17,9 @@ enum Tab {
     Terminal,
     Review,
 }
-const TABS: [Tab; 7] = [
+const TABS: [Tab; 8] = [
     Tab::Live,
+    Tab::Sessions,
     Tab::Workflow,
     Tab::Design,
     Tab::Plan,
@@ -35,6 +38,7 @@ pub(super) struct Studio {
     panels: [project::ProjectPanel; 2],
     feedback: String,
     blender: blender::Preview,
+    sessions: sessions::Peers,
 }
 fn hint(ui: &mut Ui, t: &Theme, s: impl Into<String>) {
     ui.label(txt(s, t, -1., t.muted));
@@ -201,12 +205,13 @@ impl Studio {
                             ui.set_width(ui.available_width().min(ui.clip_rect().width()));
                             match self.tab {
                                 Tab::Live => self.live(ui, t, &e.sessions[i]),
+                                Tab::Sessions => self.sessions.show(ui, t, e, i),
                                 Tab::Workflow => self.workflow(ui, t, &e.sessions[i]),
                                 Tab::Terminal => self.terminal(ui, t, e, i),
                                 Tab::Review => self.review(ui, t, e, i),
                                 Tab::Plan => self.plan(ui, t, e, i, answers),
                                 Tab::Design => self.design(ui, t, e, i),
-                                Tab::Blender => self.blender.show(ui, t),
+                                Tab::Blender => self.blender.show(ui, t, &e.sessions[i]),
                             }
                         });
                     });

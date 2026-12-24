@@ -1933,6 +1933,9 @@ impl Engine {
             system += &unity_note(&self.sessions[i].cwd_of(a));
         }
         let in_plan = self.sessions[i].run[a.i()].planning;
+        if !talk && !in_plan && !self.set.api_text_only.contains(&a) {
+            system += &crate::timelapse::guidance(&self.sessions[i].id);
+        }
         if !self.set.api_text_only.contains(&a) {
             if !talk {
                 system += "\nIf the user asks to split off work, or a large independent task would benefit from a separate conversation, use propose_session. This is optional. Include the relevant project context, scope, files to avoid and verification in a standalone brief. The new chat has no prior transcript. Only the user can start it. Do not wait for approval, duplicate that task, split small chores or claim it is already running. Continue unrelated work in this chat.";
