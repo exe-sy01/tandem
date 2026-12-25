@@ -845,6 +845,7 @@ impl BrowserUi {
         let mods = ui.input(|i| i.modifiers);
         let bits = mods.alt as u32 | (mods.ctrl as u32) << 1 | (mods.shift as u32) << 3;
         let over = resp.contains_pointer();
+        if over { super::scroll::cancel(ui.ctx()); }
         for ev in evs {
             match ev {
                 Event::PointerMoved(p) if over || resp.dragged() => {

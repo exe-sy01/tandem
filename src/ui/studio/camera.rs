@@ -45,6 +45,7 @@ impl Camera {
     }
     pub fn interact(&mut self, ui: &Ui, r: &Response) {
         let size = r.rect.size().max(Vec2::splat(1.));
+        if r.contains_pointer() { crate::ui::scroll::cancel(ui.ctx()); }
         if r.dragged_by(PointerButton::Middle)
             || r.dragged_by(PointerButton::Secondary)
             || (r.dragged() && ui.input(|i| i.modifiers.shift))

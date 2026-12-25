@@ -303,6 +303,19 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, e: &mut Engine) -> bool {
     !close && !modal.should_close()
 }
 
+pub(super) fn chime(attention: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
+        let alias = if attention { "SystemExclamation" } else { "SystemAsterisk" };
+        let name: Vec<u16> = alias.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a null-terminated Windows alias, resolved by PlaySound before return.
+        unsafe { PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC); }
+    }
+    #[cfg(not(windows))]
+    let _ = attention;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

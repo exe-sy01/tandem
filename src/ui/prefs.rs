@@ -23,11 +23,15 @@ pub enum Tab {
     Addons,
     Phone,
     General,
+    Editor,
+    Alerts,
 }
-const TABS: [(Tab, &str, &str); 11] = [
+const TABS: [(Tab, &str, &str); 13] = [
     (Tab::Accounts, ic::USER_CIRCLE, "Accounts"),
     (Tab::General, ic::GEAR_SIX, "General"),
     (Tab::Appearance, ic::DESKTOP, "Appearance"),
+    (Tab::Editor, ic::PALETTE, "Theme editor"),
+    (Tab::Alerts, ic::BELL, "Notifications"),
     (Tab::Fonts, ic::TEXT_AA, "Fonts"),
     (Tab::Phone, ic::DEVICE_MOBILE, "Phone"),
     (Tab::Defaults, ic::SLIDERS_HORIZONTAL, "Chat defaults"),
@@ -40,6 +44,8 @@ const TABS: [(Tab, &str, &str); 11] = [
 
 #[derive(Default)]
 pub struct Prefs {
+    pub(super) editor: super::editor::Editor,
+    search: String,
     pub changelog: bool,
     pub command: Option<(String, String, Vec<String>)>,
     pub tab: Tab,
@@ -175,6 +181,26 @@ impl Default for AddMcp {
     }
 }
 
+fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
+    if query.trim().is_empty() { return true; }
+    let words = match tab {
+        Tab::Editor => "colors colours theme preview custom import export palette typography radius border agent",
+        Tab::Appearance => "layout motion animations scrolling smooth wheel middle click scale compact width office",
+        Tab::Alerts => "alert audio sound effects flash taskbar attention approval notification completion",
+        Tab::General => "update changelog enter thinking commands project terminal shell chat backup",
+        Tab::Accounts => "api keys url login providers connection models",
+        Tab::Defaults => "model effort default permissions",
+        Tab::Fonts => "typeface size code text",
+        Tab::Phone => "remote mobile",
+        Tab::Teamwork => "agents shared context",
+        Tab::Mcp => "tools server",
+        Tab::Addons => "extensions plugins",
+        Tab::Skills => "extensions",
+        Tab::Personality => "instructions persona",
+    };
+    format!("{label} {words}").to_lowercase().contains(&query.trim().to_lowercase())
+}
+
 impl Prefs {
     fn navigation(&mut self, ui: &mut Ui, t: &Theme) {
         let width = (t.size * 13.5).clamp(196.0, 248.0);
@@ -186,7 +212,9 @@ impl Prefs {
                         let (_, glyph, label) = TABS.iter().find(|x| x.0 == self.tab).unwrap();
                         ComboBox::from_id_salt("settings-menu").width((ui.available_width() - 4.0).min(width))
                             .selected_text(format!("{glyph}  {label}")).show_ui(ui, |ui| {
+                                ui.add(TextEdit::singleline(&mut self.search).hint_text("Find settings"));
                                 for (tab, g, label) in TABS {
+                                    if !matches_page(tab,label,&self.search) { continue; }
                                     ui.selectable_value(&mut self.tab, tab, format!("{g}  {label}"));
                                 }
                             });
@@ -199,14 +227,25 @@ impl Prefs {
                 ScrollArea::vertical().id_salt("settings-sections").auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(strong("  Settings", t, 6.0));
+                    ui.add_space(8.);
+                    ui.add(TextEdit::singleline(&mut self.search).hint_text("Find settings").desired_width(f32::INFINITY));
+                    if !self.search.is_empty() {
+                        if plain(ui, t, "Clear search").clicked() { self.search.clear(); }
+                        if !TABS.iter().any(|(tab,_,name)| matches_page(*tab,name,&self.search)) {
+                            ui.label(txt("No matching pages", t, -1., t.muted));
+                        }
+                    }
                     for (tab, g, label) in TABS {
+                        if !matches_page(tab,label,&self.search) { continue; }
                         let group = match tab {
                             Tab::Accounts => Some("Workspace"),
+                            Tab::Appearance => Some("Personalisation"),
+                            Tab::Phone => Some("Devices"),
                             Tab::Defaults => Some("Agents"),
                             Tab::Mcp => Some("Extensions"),
                             _ => None,
                         };
-                        if let Some(group) = group {
+                        if let Some(group) = group && self.search.is_empty() {
                             ui.add_space(16.0);
                             ui.label(RichText::new(format!("   {}", group.to_uppercase())).font(t.b(-2.5)).color(t.muted));
                             ui.add_space(4.0);
@@ -253,7 +292,7 @@ impl Prefs {
         let fonts_before = (e.set.ui_font.clone(), e.set.code_font.clone(), self.preview.clone());
         CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
             if let Some(entered) = self.entered {
-                let progress = (ui.input(|i| i.time) - entered) as f32 / 0.15;
+                let progress = (ui.input(|i| i.time) - entered) as f32 / t.duration;
                 if t.anim && progress < 1.0 {
                     ui.multiply_opacity(1.0 - 0.55 * (1.0 - progress).powi(3));
                     ui.ctx().request_repaint();
@@ -269,6 +308,8 @@ impl Prefs {
                         Tab::Accounts => self.accounts(ui, t, e),
                         Tab::Defaults => defaults(ui, t, e, &mut self.selected_agent),
                         Tab::Appearance => appearance(ui, t, e),
+                        Tab::Editor => self.editor.show(ui,t,&mut e.set),
+                        Tab::Alerts => alerts(ui,t,&mut e.set),
                         Tab::Fonts => self.fonts(ui, t, e),
                         Tab::Personality => personality(ui, t, e, &mut self.selected_agent),
                         Tab::Teamwork => teamwork(ui, t, e),
@@ -344,11 +385,8 @@ impl Prefs {
             let p = ui.painter_at(rect);
             p.rect_filled(rect, t.r_small(), mix(t.raised, t.hover(), h));
             p.text(pos + vec2(14.0, 0.0), Align2::CENTER_CENTER, if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT }, t.f(-2.0), t.muted);
-            if on {
-                p.circle_filled(pos + vec2(34.0, 0.0), 4.0, t.agent(a));
-            } else {
-                p.circle_stroke(pos + vec2(34.0, 0.0), 3.5, Stroke::new(1.0, mix(t.muted, t.raised, 0.42)));
-            }
+            super::marks::paint(ui, a, pos + vec2(34., 0.), 17.,
+                if on { t.agent(a) } else { mix(t.muted, t.raised, 0.42) });
             let offset = if stacked { 0.63 * t.size } else { 0.0 };
             p.text(pos + vec2(48.0, -offset), Align2::LEFT_CENTER, a.name(), t.b(0.0), if on { t.text } else { mix(t.text, t.muted, 0.4) });
             if stacked {
@@ -457,7 +495,11 @@ impl Prefs {
             ComboBox::from_id_salt("api-provider").width(210.0).selected_text(selected.name()).show_ui(ui, |ui| {
                 for p in crate::api::PROVIDERS {
                     let label = if e.set.enabled_connections.contains(&p.agent) { format!("{}  ·  On", p.name) } else { p.name.into() };
-                    ui.selectable_value(&mut selected, p.agent, label);
+                    ui.horizontal(|ui| {
+                        let (r,_) = ui.allocate_exact_size(Vec2::splat(18.),Sense::hover());
+                        super::marks::paint(ui,p.agent,r.center(),17.,t.agent(p.agent));
+                        if ui.selectable_value(&mut selected, p.agent, label).clicked() { ui.close(); }
+                    });
                 }
             });
             let provider = selected.api().unwrap().configured(&e.set);
@@ -1514,6 +1556,26 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>
     row(ui, t, "Rounds at most", "", |ui| ui.add(DragValue::new(&mut d.rounds).range(1..=12)));
 }
 
+fn alerts(ui: &mut Ui, t: &Theme, s: &mut crate::settings::Settings) {
+    title(ui, t, "Notifications", "Choose which events can interrupt you. Sounds follow your Windows sound scheme.");
+    card(ui, t, |ui| {
+        ui.set_width(ui.available_width());
+        section(ui,t,"Sounds");
+        for (attention, name, hint, value) in [
+            (true,"Needs attention","Approvals, planning questions and new session requests.", &mut s.attention_sound),
+            (false,"Reply complete","When the last agent in a chat finishes.", &mut s.completion_sound),
+        ] {
+            row(ui, t, name, hint, |ui| {
+                toggle(ui,t,value,name);
+                if plain(ui,t,"Preview").clicked() { super::notifications::chime(attention); }
+            });
+        }
+        ui.separator();
+        section(ui, t, "Windows");
+        row(ui,t,"Flash the taskbar","When Tandem is in the background.",|ui| toggle(ui,t,&mut s.notify,"Flash the taskbar"));
+    });
+}
+
 fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     title(ui, t, "Appearance", "Adjust the workspace for your screen and reading comfort.");
     let s = &mut e.set;
@@ -1539,7 +1601,9 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The eye button always opens the office.", |ui| {
         toggle(ui, t, &mut s.offer_office, "Offer to watch agents work")
     });
-    section(ui, t, "Motion");
+    section(ui, t, "Motion and scrolling");
+    row(ui,t,"Middle-click scrolling","Click the wheel and move up or down. Click again or press Esc to stop.",|ui| toggle(ui,t,&mut s.middle_scroll,"Middle-click scrolling"));
+    row(ui,t,"Smooth scrolling","Ease wheel movement and jumps independently of interface animations.",|ui| toggle(ui,t,&mut s.smooth_scroll,"Smooth scrolling"));
     row(ui, t, "Animations", "Smooth transitions between views and controls.", |ui| toggle(ui, t, &mut s.animations, "Animations"));
 }
 
@@ -1623,7 +1687,7 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
     row(ui, t, "Show thinking", "", |ui| toggle(ui, t, &mut s.show_thinking, "Show thinking"));
     row(ui, t, "Group tool use", "Steps in a row show as one line, such as Run ×2 · Read ×5. Click it to see each one", |ui| toggle(ui, t, &mut s.compact_tools, "Group tool use"));
     row(ui, t, "Open file edits in the chat", "", |ui| toggle(ui, t, &mut s.expand_tools, "Open file edits in the chat"));
-    row(ui, t, "Flash the taskbar when done", "When a reply finishes or needs approval while you are elsewhere", |ui| toggle(ui, t, &mut s.notify, "Flash the taskbar when done"));
+
     section(ui, t, "Project");
     row(ui, t, "Let me undo an agent's changes", "Before each turn Tandem quietly saves the project's files, leaving out what .gitignore leaves out, so a turn can be undone. Saved for 14 days. Needs Git", |ui| toggle(ui, t, &mut s.undo, "Let me undo an agent's changes"));
     row(ui, t, "Projects folder", "Its subfolders are offered for new chats", |ui| {

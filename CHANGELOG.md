@@ -1,5 +1,8 @@
 ## 25 December 2026
 
+- Agent avatars now use locally bundled provider marks tinted with your theme across chat, Studio, accounts and usage.
+- Added searchable Settings, an editable theme with local profiles and JSON sharing, attention sounds, middle-click autoscroll and an independent smooth scrolling switch.
+- Chat save states can branch from named snapshots. Tandem remembers reading positions, expanded details and collapsed projects, with extra room below the selection.
 - Download and restart opens the verified Windows update automatically once agents are idle. Background installs stay quiet and offer Restart now in Settings.
 - The desktop workspace now uses a monochrome theme, a two-level chat header, clearer sidebar and Studio navigation, and smoother transitions that respect the animation setting.
 - Chat keeps replies below mid-task follow-ups, including in saved conversations. Correction confirmations share one compact line. User messages, agent replies, thinking, commands and teammate messages now have separate visual treatments.

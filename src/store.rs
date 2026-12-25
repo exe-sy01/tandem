@@ -41,6 +41,10 @@ impl Store {
                id INTEGER PRIMARY KEY, raw INT, hits INT, writes INT, output INT, nano_usd INT, unpriced INT);
              CREATE TABLE IF NOT EXISTS spent(
                ts INT, agent TEXT, model TEXT, session TEXT, input INT, cached INT, output INT);
+             CREATE TABLE IF NOT EXISTS chat_saves(
+               id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               name TEXT NOT NULL, created INT NOT NULL, snapshot TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS saves_by_chat ON chat_saves(session,id);
              CREATE TABLE IF NOT EXISTS checkpoints(
                session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, json TEXT);
              CREATE TABLE IF NOT EXISTS members(
@@ -154,6 +158,28 @@ impl Store {
     }
     pub fn save_checkpoints(&self, session: &str, c: &[Checkpoint]) -> Result<()> {
         self.db.execute("INSERT INTO checkpoints VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET json=?2", params![session, serde_json::to_string(c)?])?;
+        Ok(())
+    }
+
+    pub fn save_chat(&self, id: &str, name: &str, snapshot: &str) -> Result<()> {
+        self.db.execute("INSERT INTO chat_saves(session,name,created,snapshot) VALUES (?1,?2,?3,?4)",
+            params![id, name, crate::util::now(), snapshot])?;
+        Ok(())
+    }
+
+    pub fn chat_saves(&self, id: &str) -> Result<Vec<(i64, String, i64)>> {
+        let mut stmt = self.db.prepare("SELECT id,name,created FROM chat_saves WHERE session=?1 ORDER BY id DESC")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn snapshot(&self, chat: &str, key: i64) -> Result<String> {
+        Ok(self.db.query_row("SELECT snapshot FROM chat_saves WHERE session=?1 AND id=?2",
+            params![chat,key], |r| r.get(0))?)
+    }
+
+    pub fn remove_save(&self, chat: &str, key: i64) -> Result<()> {
+        self.db.execute("DELETE FROM chat_saves WHERE session=?1 AND id=?2", params![chat,key])?;
         Ok(())
     }
 

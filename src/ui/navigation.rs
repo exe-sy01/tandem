@@ -209,7 +209,7 @@ fn nav_button(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, hint: &str, sele
     let hover = anim(ui, t, r.id, r.hovered() || r.has_focus());
     let pressed = anim(ui, t, r.id.with("press"), r.is_pointer_button_down_on());
     let fill = if primary {
-        theme::mix(t.accent, Color32::WHITE, hover * 0.14)
+        theme::mix(t.actions, Color32::WHITE, hover * 0.14)
     } else {
         let active = anim(ui, t, r.id.with("selected"), selected);
         theme::mix(theme::mix(t.panel, t.raised, hover), t.hover(), active)
@@ -451,12 +451,20 @@ impl App {
             }
             for group in &self.index.groups {
                 let key = ui.scope_id().with((&group.key, searching));
-                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), key, true);
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), key,
+                    searching || !e.set.collapsed_projects.contains(&group.key));
+                let selected_group = group.rows.iter().any(|&i| self.cur.as_deref() == Some(&e.sessions[i].id));
                 ui.add_space(4.);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
                 if r.clicked() {
                     state.toggle(ui);
+                    if !searching {
+                        if state.is_open() { e.set.collapsed_projects.remove(&group.key); }
+                        else { e.set.collapsed_projects.insert(group.key.clone()); }
+                        e.set.save();
+                    }
                 }
+                if selected_group && !state.is_open() { ui.add_space(6.); }
                 let open = state.openness(ui.ctx());
                 if ui.is_rect_visible(rect) {
                     let ink = theme::mix(t.muted, t.text, anim(ui, &t, key, r.hovered() || r.has_focus()));
@@ -489,7 +497,8 @@ impl App {
                         }
                         let on = self.cur.as_deref() == Some(&s.id) && self.page == Page::Chat;
                         let (rect, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), if e.set.compact { 30. } else { 36. }), Sense::hover());
+                            ui.allocate_exact_size(vec2(ui.available_width(), if t.compact { (t.row_height - 6.).max(26.) } else { t.row_height }), Sense::hover());
+                        if on { ui.add_space(t.nav_gap * if t.compact { 0.6 } else { 1. }); }
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
@@ -589,7 +598,7 @@ fn chat_row(ui: &Ui, t: &Theme, s: &Session, r: &Response, on: bool) {
     let hover = anim(ui, t, r.id, r.hovered() || r.has_focus());
     let selected = anim(ui, t, r.id.with("active"), on);
     let bg = theme::mix(t.panel, t.raised, hover * 0.85);
-    p.rect_filled(rect, t.r_small(), theme::mix(bg, t.tint(t.accent, 0.145), selected));
+    p.rect_filled(rect, t.r_small(), theme::mix(bg, t.active_nav, selected));
     let mark = rect.left_center() + vec2(17., 0.);
     p.text(mark, Align2::CENTER_CENTER, ic::CHAT_CIRCLE, t.f(0.), theme::mix(t.muted, t.text, selected));
     if selected > 0.0 {

@@ -631,6 +631,7 @@ pub struct Engine {
     /// A panel the UI should bring forward.
     pub show: Option<String>,
     pub attention: bool,
+    pub completed_reply: bool,
     hub: Option<Hub>,
     snap: Option<Sender<crate::snap::Job>>,
     watches: HashMap<String, crate::snap::index::Watch>,
@@ -667,7 +668,7 @@ impl Engine {
             api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
+            completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
         })
     }
@@ -1027,6 +1028,7 @@ impl Engine {
     pub fn delete(&mut self, id: &str) {
         if let Some(i) = self.idx(id) {
             self.stop(id);
+            self.set.reading.remove(id);
             let s = self.sessions.remove(i);
             if let Some(t) = &s.ids[1] {
                 self.threads.remove(t);
@@ -1748,21 +1750,58 @@ impl Engine {
     }
 
     /// A new chat with this one's messages up to item `n`.
+    pub fn save_point(&mut self, id: &str, name: &str) -> anyhow::Result<()> {
+        self.load(id);
+        self.flush(true);
+        let s = &self.sessions[self.idx(id).ok_or_else(|| anyhow::anyhow!("Chat is missing"))?];
+        anyhow::ensure!(!name.trim().is_empty(), "Name the save first");
+        anyhow::ensure!(!s.any_busy() && !s.items.iter().any(|i| i.live), "Wait for the current reply to finish");
+        let snapshot = serde_json::to_string(&(&s.cfg, &s.items, &s.draft, &s.attach, self.set.reading.get(id)))?;
+        self.store.save_chat(id, name.trim(), &snapshot)
+    }
+
+    pub fn open_save(&mut self, id: &str, key: i64, name: &str) -> anyhow::Result<String> {
+        let cwd = self.sessions[self.idx(id).ok_or_else(|| anyhow::anyhow!("Chat is missing"))?].cwd.clone();
+        let (cfg, items, draft, attach, view): (SessionCfg, Vec<Item>, String, Vec<String>, Option<crate::settings::ReadingState>)
+            = serde_json::from_str(&self.store.snapshot(id, key)?)?;
+        let new = self.branch(&cwd, name, cfg, &items, view).ok_or_else(|| anyhow::anyhow!("Cannot open save"))?;
+        let s = &mut self.sessions[0];
+        s.draft = draft;
+        s.attach = attach;
+        Ok(new)
+    }
+
     pub fn fork(&mut self, id: &str, n: usize) -> Option<String> {
         self.load(id);
         let i = self.idx(id)?;
         let s = &self.sessions[i];
-        let (cwd, title, mut cfg) = (s.cwd.clone(), s.title.clone(), s.cfg.clone());
+        let (cwd, title, cfg) = (s.cwd.clone(), s.title.clone(), s.cfg.clone());
+        let items = s.items[..n.saturating_add(1).min(s.items.len())].to_vec();
+        self.branch(&cwd, &title, cfg, &items, None)
+    }
+
+    fn branch(&mut self, cwd: &str, title: &str, mut cfg: SessionCfg, items: &[Item], view: Option<crate::settings::ReadingState>) -> Option<String> {
         for a in Agent::ALL { cfg.of_mut(a).active_skills.clear(); }
         // New ids, and the pins follow their messages to them.
-        let copied: Vec<(String, Item)> = s.items[..=n.min(s.items.len().saturating_sub(1))]
+        let copied: Vec<(String, Item)> = items
             .iter()
             .filter(|it| !it.live)
             .map(|it| (it.id.clone(), Item { id: uuid::Uuid::new_v4().to_string(), ..it.clone() }))
             .collect();
         cfg.pinned = copied.iter().filter(|(old, _)| cfg.pinned.contains(old)).map(|(_, it)| it.id.clone()).collect();
+        let new = self.create(cwd);
+        if let Some(mut view) = view {
+            let old_expanded = std::mem::take(&mut view.expanded);
+            for (old, item) in &copied {
+                for prefix in ["", "steps "] {
+                    if old_expanded.contains(&format!("{prefix}{old}")) {
+                        view.expanded.insert(format!("{prefix}{}", item.id));
+                    }
+                }
+            }
+            self.set.reading.insert(new.clone(), view);
+        }
         let items: Vec<Item> = copied.into_iter().map(|x| x.1).collect();
-        let new = self.create(&cwd);
         let j = self.idx(&new)?;
         cfg.forked = true;
         let f = &mut self.sessions[j];
@@ -3075,7 +3114,7 @@ impl Engine {
         }
         self.pump(i);
         if !self.sessions[i].any_busy() {
-            self.attention = true;
+            self.completed_reply = true;
         }
     }
 
@@ -4323,7 +4362,7 @@ pub(crate) mod tests {
             api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
+            completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
         };
         let mut s = Session::from_row(Row {
@@ -5720,6 +5759,35 @@ pub(crate) mod tests {
         assert!(e.store.checkpoints(&id)[0].undone);
         let _ = std::fs::remove_dir_all(crate::snap::store(&cwd));
     }
+    #[test]
+    fn named_save_restores_a_separate_conversation() {
+        let (mut e, _rx, id) = engine();
+        let s = &mut e.sessions[0];
+        let it = Item::new(Author::User, Body::Text { text: "First".into(), to: None, files: vec![], peer: false });
+        let original = it.id.clone();
+        s.push(it);
+        s.draft = "draft".into();
+        let view = e.set.reading.entry(id.clone()).or_default();
+        view.offset = Some(42.);
+        view.expanded.insert(format!("steps {original}"));
+        e.save_point(&id,"Version 1").unwrap();
+        e.sessions[0].draft.clear();
+        e.sessions[0].items.clear();
+        let saves = e.store.chat_saves(&id).unwrap();
+        let (key,name,_) = &saves[0];
+        let branch = e.open_save(&id,*key,name).unwrap();
+        let new = &e.sessions[e.idx(&branch).unwrap()];
+        assert_ne!(new.items[0].id,original);
+        assert_eq!(new.draft,"draft");
+        assert!(new.cfg.forked);
+        assert_eq!(e.set.reading[&branch].offset,Some(42.));
+        assert!(e.set.reading[&branch].expanded.contains(&format!("steps {}",new.items[0].id)));
+        assert!(e.sessions[e.idx(&id).unwrap()].items.is_empty());
+        assert!(e.store.snapshot(&branch,*key).is_err());
+        e.store.remove_save(&id,*key).unwrap();
+        assert!(e.store.chat_saves(&id).unwrap().is_empty());
+    }
+
     #[test]
     fn forks_pins_and_retries() {
         let (mut e, _rx, id) = engine();

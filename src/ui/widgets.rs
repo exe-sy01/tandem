@@ -97,7 +97,7 @@ fn action(ui: &mut Ui, t: &Theme, label: &str, fill: Option<Color32>) -> Respons
         let face = mix(mix(color, Color32::WHITE, 0.13*h), t.bg, 0.14*k);
         (t.b(-0.5), t.on(color), face, Stroke::NONE)
     } else {
-        let face = mix(t.raised, t.hover(), h);
+        let face = mix(t.button, t.hover(), h);
         (t.f(-0.5), t.text, mix(face,t.panel,k*0.32), Stroke::new(1., mix(t.line,t.muted,0.44*h)))
     };
     let line = if previous.as_ref().is_some_and(|r| r.has_focus()) {Stroke::new(1.3, t.text)} else {line};
@@ -105,7 +105,7 @@ fn action(ui: &mut Ui, t: &Theme, label: &str, fill: Option<Color32>) -> Respons
 }
 
 pub fn primary(ui: &mut Ui, t: &Theme, label: &str) -> Response {
-    action(ui, t, label, Some(t.accent))
+    action(ui, t, label, Some(t.actions))
 }
 pub fn danger(ui: &mut Ui, t: &Theme, label: &str) -> Response {
     action(ui, t, label, Some(t.bad))

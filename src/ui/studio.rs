@@ -113,6 +113,7 @@ fn activity_row(
     ui: &mut Ui,
     t: &Theme,
     selected: bool,
+    agent: Agent,
     color: Color32,
     name: &str,
     detail: &str,
@@ -125,8 +126,7 @@ fn activity_row(
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     p.rect_filled(rect, t.r(), t.tint(t.accent, 0.14).gamma_multiply(h));
     let center = rect.left_center() + vec2(25., 0.);
-    p.circle_filled(center, 13., t.tint(color, 0.14));
-    p.circle_filled(center, 5., color);
+    super::marks::paint(ui, agent, center, 20., color);
     p.text(
         rect.min + vec2(51., 8.),
         Align2::LEFT_TOP,
@@ -211,7 +211,7 @@ impl Studio {
                                 self.transition = Some((self.tab, now));
                             }
                             if let Some((_, start)) = self.transition {
-                                let progress = ((now - start) as f32 / 0.18).clamp(0., 1.);
+                                let progress = ((now - start) as f32 / t.duration).clamp(0., 1.);
                                 if progress < 1. {
                                     ui.multiply_opacity(1. - 0.55 * (1. - progress).powi(3));
                                     ui.ctx().request_repaint();
@@ -286,6 +286,7 @@ impl Studio {
                     ui,
                     t,
                     active && this.helper.is_none(),
+                    a,
                     t.agent(a),
                     a.name(),
                     &agent_label(s, a),
@@ -304,6 +305,7 @@ impl Studio {
                             ui,
                             t,
                             active && this.helper.as_ref() == Some(key),
+                            a,
                             t.agent(a),
                             &format!("{}  /  Subagent {}", a.name(), idx + 1),
                             label,

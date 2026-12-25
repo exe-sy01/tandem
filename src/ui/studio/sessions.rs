@@ -246,7 +246,7 @@ impl Peers {
             };
             ui.push_id(p.pid,|ui|{
                 let selected=self.selected==Some(p.pid);
-                if activity_row(ui,t,selected,if !inbox||warn{t.warn}else{t.claude},
+                if activity_row(ui,t,selected,crate::model::Agent::Claude,if !inbox||warn{t.warn}else{t.claude},
                     &format!("{label}    ·    {host}    ·    {}",p.status),
                     &format!("{}    ·    {}    ·    PID {}    ·    {}",mode_label(&p.mode),if !inbox{"No inbox"}else if warn{"Permission mismatch"}else{"Inbox registered"},p.pid,p.cwd)){
                     self.selected=if selected{None}else{Some(p.pid)};

@@ -221,8 +221,8 @@ fn limits(ui: &mut Ui, t: &Theme, e: &Engine, a: Agent, w: f32) {
         ui.set_min_height(if l.is_empty() { 62.0 } else { 130.0 });
         let acc = &e.account[a.i()];
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.5, t.agent(a));
+            let (r, _) = ui.allocate_exact_size(vec2(19.0, 19.0), Sense::hover());
+            super::marks::paint(ui, a, r.center(), 18., t.agent(a));
             ui.label(strong(a.name(), t, 1.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let plan = if util::design_preview() { "Preview".to_owned() } else if a.api().is_some() { "API".to_owned() } else { plan_name(&acc.plan) };

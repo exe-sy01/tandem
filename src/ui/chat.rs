@@ -26,6 +26,9 @@ pub struct Chat {
     open: HashSet<String>,
     epoch: u64,
     session: String,
+    restore_offset: Option<f32>,
+    save_name: String,
+    deleting_save: Option<i64>,
     // The talk directory check can create directories. Do it only when the path changes.
     project: (String, Option<String>),
     pub focus: bool,
@@ -189,7 +192,13 @@ impl Chat {
             self.arts.clear();
             self.thumbs.clear();
             self.focus = true;
-            self.jump = true;
+            let view = e.set.reading.get(id);
+            self.restore_offset = view.and_then(|v| v.offset);
+            self.open = view.map(|v| v.expanded.clone()).unwrap_or_default();
+            self.pins_open = view.is_some_and(|v| v.pins_open);
+            self.save_name.clear();
+            self.deleting_save = None;
+            self.jump = self.restore_offset.is_none();
             self.index(&e.sessions[si].cwd);
         }
         e.sessions[si].unread = false;
@@ -199,6 +208,7 @@ impl Chat {
         }
         self.team = e.team();
         self.masthead(ui, t, e, si);
+        if self.opened.is_some() { return; }
         let inset = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 22 };
         let room = ui.available_height();
         Panel::bottom("composer")
@@ -244,7 +254,7 @@ impl Chat {
 
     fn transcript(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, open_file: &mut Option<String>) {
         let mut acts: Vec<Act> = self.pending_edit.take().map(Act::Edit).into_iter().collect();
-        let (think, expand, compact, cw) = (e.set.show_thinking, e.set.expand_tools, e.set.compact_tools, e.set.chat_width);
+        let (think, expand, compact, cw) = (e.set.show_thinking, e.set.expand_tools, e.set.compact_tools, t.chat_width);
         for a in Agent::ALL {
             if self.names[a.i()].len() != e.models[a.i()].len() {
                 self.names[a.i()] = e.models[a.i()].clone();
@@ -270,7 +280,7 @@ impl Chat {
             if let Group::Turn(a,v)=group { latest[a.i()].get_or_insert(v[0]); }
         }
         let arrival = self.arriving.and_then(|(index, start)| {
-            let progress = ((ui.input(|i| i.time) - start) / 0.19).clamp(0., 1.) as f32;
+            let progress = ((ui.input(|i| i.time) - start) / f64::from(t.duration)).clamp(0., 1.) as f32;
             (t.anim && progress < 1.).then_some((index, 1. - 0.65 * (1. - progress).powi(3)))
         });
         if arrival.is_none() {
@@ -281,6 +291,8 @@ impl Chat {
         let mut area = ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).stick_to_bottom(jump || !self.find.open);
         if self.top {
             area = area.vertical_scroll_offset(0.0);
+        } else if let Some(y) = self.restore_offset.take().filter(|_| !jump) {
+            area = area.vertical_scroll_offset(y).stick_to_bottom(false);
         } else if jump {
             // Fresh state starts pinned to the measured end and drops any old scroll
             // momentum. An oversized offset rubber-bands and corrupts row measurements.
@@ -423,6 +435,13 @@ impl Chat {
         {
             self.test_scroll = Some((scrolled.inner_rect, scrolled.content_size.y, scrolled.state.unclamped_offset().y));
         }
+        if !self.find.open && !self.top {
+            let offset = scrolled.state.clamped_offset().y;
+            let remaining = scrolled.content_size.y - scrolled.inner_rect.height() - offset;
+            let view = e.set.reading.entry(s.id.clone()).or_default();
+            view.offset = (remaining > 3.).then_some(offset);
+            view.pins_open = self.pins_open;
+        }
         self.latest(ui, t, scrolled);
         for a in acts {
             match a {
@@ -430,6 +449,7 @@ impl Chat {
                     if !self.open.remove(&id) {
                         self.open.insert(id);
                     }
+                    e.set.reading.entry(self.session.clone()).or_default().expanded.clone_from(&self.open);
                     self.epoch += 1;
                 }
                 Act::OpenFile(p) => *open_file = Some(p),
@@ -650,7 +670,7 @@ impl Chat {
         match &it.body {
             Body::Text { text, to, files, .. } => {
                 let width=ui.available_width();
-                let limit=if width<380. {width*0.95} else {width*0.82};
+                let limit=if width<380. {width*0.95} else {width*t.bubble_width};
                 let bubble=if files.is_empty() && text.len()<650 {
                     let measured=ui.painter().layout_no_wrap(text.clone(),t.f(0.5),t.text).size().x;
                     (measured+38.).max(236.).min(limit)
@@ -662,7 +682,7 @@ impl Chat {
                         ui.set_width(bubble);
                         ui.spacing_mut().item_spacing.x=7.;
                         Frame::new()
-                    .fill(mix(t.raised, t.accent, 0.115))
+                    .fill(t.bubble)
                     .stroke(Stroke::new(1.,mix(t.line,t.accent,0.28)))
                     .corner_radius(CornerRadius{se:4,..CornerRadius::same((t.radius+5.) as u8)})
                     .inner_margin(Margin { left: 15, right: 13, top: 7, bottom: 12 })
@@ -684,7 +704,7 @@ impl Chat {
                                 more
                             }).inner
                         }).inner;
-                        ui.add(Label::new(RichText::new(text).font(t.f(0.5)).line_height(Some((t.size * 1.5).round()))).wrap().selectable(true));
+                        ui.add(Label::new(RichText::new(text).color(t.user_text).font(t.f(0.5)).line_height(Some((t.size * 1.5).round()))).wrap().selectable(true));
                         if !files.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 for f in files {
@@ -904,18 +924,18 @@ impl Chat {
             Body::Text { text, to, peer, files } => {
                 if *peer {
                     let to = to.unwrap_or_default().label();
-                    Frame::new().fill(mix(t.bg,t.grok,0.06)).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    Frame::new().fill(t.peer).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(txt(format!("{}  {}  →  {to}", ic::CHATS, a.name()), t, -1.0, t.grok));
+                        ui.label(txt(format!("{}  {}  →  {to}", ic::CHATS, a.name()), t, -1.0, t.peer_ink));
                         let b = self.blocks(it, text);
-                        if let Some(md::Click::Link(l)) = md::show(ui, t, &b, t.text) {
+                        if let Some(md::Click::Link(l)) = md::show(ui, t, &b, t.agent_text) {
                             acts.push(Act::Link(l));
                         }
                     });
                     return;
                 }
                 let b = self.blocks(it, text);
-                if let Some(md::Click::Link(l)) = ui.push_id(&it.id, |ui| md::show(ui, t, &b, t.text)).inner {
+                if let Some(md::Click::Link(l)) = ui.push_id(&it.id, |ui| md::show(ui, t, &b, t.agent_text)).inner {
                     acts.push(Act::Link(l));
                 }
                 for path in files.iter().filter(|f|super::gallery::supported(std::path::Path::new(f))) {
@@ -1087,7 +1107,7 @@ impl Chat {
 
     fn composer(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, room: f32) {
         let full = ui.available_width();
-        let w = full.min(e.set.chat_width);
+        let w = full.min(t.chat_width);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space((full - w) / 2.0);
@@ -1616,10 +1636,10 @@ impl Chat {
             });
         }
         let focus = anim(ui, t, edit_id.with("focus"), focused);
-        let border = mix(t.line, t.accent, 0.48 * focus);
+        let border = mix(t.line, t.focus, 0.48 * focus);
         Frame::new()
-            .fill(t.raised)
-            .stroke(Stroke::new(1.0, border))
+            .fill(t.composer)
+            .stroke(Stroke::new(t.border, border))
             .corner_radius((t.radius + 6.0) as u8)
             .inner_margin(Margin { left: 12, right: 10, top: 12, bottom: 10 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2459,9 +2479,9 @@ fn fold(ui: &mut Ui, t: &Theme, id: &str, g: &str, name: &str, title: &str, open
     let k = anim(ui, t, resp.id.with("open"), open);
     let thinking = g == ic::BRAIN;
     let command = g == ic::TERMINAL;
-    let tone = if thinking { t.accent } else if command { t.codex } else { t.grok };
+    let tone = if thinking { t.thinking_ink } else if command { t.command_ink } else { t.grok };
     let tone = if state == Some(ToolState::Failed) {t.bad} else {tone};
-    let base = if command { t.panel } else if thinking { t.raised } else { t.bg };
+    let base = if command { t.command } else if thinking { t.thinking } else { t.bg };
     let edge = if state == Some(ToolState::Failed) { 0.42 } else if thinking { 0. } else { 0.16 };
     ui.painter().rect(rect, t.r_small(), mix(base, tone, 0.045*h),
         Stroke::new(1., mix(base, tone, edge + 0.15*h)), StrokeKind::Inside);

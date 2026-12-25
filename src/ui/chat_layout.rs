@@ -7,7 +7,7 @@ impl Chat {
         Panel::top("conversation-heading")
             .exact_size(if t.compact { 40. } else { 56. })
             .show_separator_line(true)
-            .frame(Frame::new().fill(if t.compact { t.panel } else { t.bg }).inner_margin(Margin::symmetric(gutter, 0)))
+            .frame(Frame::new().fill(t.header).inner_margin(Margin::symmetric(gutter, 0)))
             .show(ui, |ui| {
                 // Lay out the tools first. Even an unbroken title cannot push them out of reach.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -38,10 +38,11 @@ impl Chat {
                     if icon(ui,t,ic::IMAGE,"Media · View images and videos or organise images").clicked(){
                         crate::ui::gallery::request(ui.ctx(),None);
                     }
+                    self.save_menu(ui, t, e, si);
                     if !t.compact {
                         let left = ui.available_rect_before_wrap().right();
                         let rect = Rect::from_min_max(pos2(left, tools.center().y - 18.), pos2(tools.right()+4., tools.center().y + 18.));
-                        ui.painter().set(rail, Shape::rect_filled(rect, t.r(), t.panel));
+                        ui.painter().set(rail, Shape::rect_filled(rect, t.r(), t.rail));
                     }
                     ui.add_space(if t.compact { 3. } else { 8. });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -65,6 +66,58 @@ impl Chat {
                     });
                 });
             });
+    }
+
+    fn save_menu(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
+        let button = icon(ui, t, ic::BOOKMARK_SIMPLE, "Chat save states");
+        Popup::menu(&button).width(345.).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(345.);
+            let id = e.sessions[si].id.clone();
+            ui.label(strong("Chat save states", t, 1.));
+            ui.label(txt("Open a saved conversation as a new branch. Files stay as they are. Deleting this chat also deletes its saves.", t, -1., t.muted));
+            let busy = e.sessions[si].any_busy();
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.save_name).desired_width(230.).hint_text("Name this point").char_limit(80));
+                if ui.add_enabled_ui(!busy && !self.save_name.trim().is_empty(), |ui| primary(ui, t, "Save")).inner.clicked() {
+                    match e.save_point(&id, &self.save_name) {
+                        Ok(()) => { self.save_name.clear(); e.toast("Chat saved", false); }
+                        Err(err) => e.toast(err.to_string(), true),
+                    }
+                }
+            });
+            if busy { ui.label(txt("Save when the agents finish.", t, -1., t.muted)); }
+            ui.separator();
+            let saves = match e.store.chat_saves(&id) {
+                Ok(list) => list,
+                Err(err) => { ui.label(err.to_string()); return; }
+            };
+            if saves.is_empty() { ui.label(txt("No saves yet", t, -1., t.muted)); }
+            ScrollArea::vertical().max_height(265.).show(ui, |ui| {
+                for (key, name, ts) in saves {
+                    ui.push_id(key, |ui| {
+                        ui.add(Label::new(strong(&name, t, 0.)).wrap());
+                        ui.horizontal(|ui| {
+                            ui.label(txt(util::ago(ts), t, -1., t.muted));
+                            if self.deleting_save == Some(key) {
+                                if danger(ui, t, "Delete save").clicked() {
+                                    if let Err(err) = e.store.remove_save(&id, key) { e.toast(err.to_string(), true); }
+                                    self.deleting_save = None;
+                                }
+                                if plain(ui, t, "Cancel").clicked() { self.deleting_save = None; }
+                            } else {
+                                if plain(ui, t, "Open branch").clicked() {
+                                    match e.open_save(&id, key, &name) {
+                                        Ok(new) => { self.opened = Some(new); ui.close(); }
+                                        Err(err) => e.toast(err.to_string(), true),
+                                    }
+                                }
+                                if icon(ui, t, ic::TRASH, "Delete save").clicked() { self.deleting_save = Some(key); }
+                            }
+                        });
+                    });
+                }
+            });
+        });
     }
 
     fn toolbar(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
@@ -200,16 +253,8 @@ pub(crate) fn avatar(ui: &mut Ui, t: &Theme, a: Agent, live: bool) {
         return;
     }
     let col = t.agent(a);
-    let glyph = match a {
-        Agent::Claude | Agent::Anthropic => ic::ASTERISK,
-        Agent::Codex | Agent::OpenAI => ic::HEXAGON,
-        Agent::Grok | Agent::Xai => ic::WAVE_SINE,
-        Agent::Cursor => ic::CUBE,
-        Agent::Gemini | Agent::GeminiCli => ic::SPARKLE,
-        _ => ic::ROBOT,
-    };
-    ui.painter().rect_filled(rect, 9.0, t.tint(col, 0.16));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), col);
+    ui.painter().rect_filled(rect, t.r_small(), t.tint(col, 0.13));
+    crate::ui::marks::paint(ui, a, rect.center(), 19., col);
     if live {
         let p = rect.right_bottom() - vec2(2.0, 2.0);
         ui.painter().circle_filled(p, 5.0, t.bg);

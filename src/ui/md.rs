@@ -1,5 +1,5 @@
 //! Markdown to native text. Parsed once per message revision and cached by the chat view.
-use super::theme::{Theme, bold, mix};
+use super::theme::{Theme, bold};
 use super::widgets::{ic, icon};
 use egui::text::{LayoutJob, TextFormat};
 use egui::*;
@@ -173,14 +173,14 @@ fn job(spans: &[Span], t: &Theme, d: f32, all_bold: bool, col: Color32) -> Layou
         } else {
             t.f(d)
         };
-        let mut f = TextFormat { font_id: font, color: if s.link.is_some() { t.accent } else { col }, italics: s.italic, ..Default::default() };
+        let mut f = TextFormat { font_id: font, color: if s.link.is_some() { t.link } else { col }, italics: s.italic, ..Default::default() };
         if d == 0.0 {
             f.line_height = Some((t.size * 1.5).round());
         }
         if s.code {
-            f.background = t.raised;
+            f.background = t.inline_code;
             f.expand_bg = 2.0;
-            f.color = mix(t.text, t.accent, 0.25);
+            f.color = t.code_ink;
         }
         if s.strike {
             f.strikethrough = Stroke::new(1.0, col);
@@ -363,7 +363,7 @@ fn table(ui: &mut Ui, t: &Theme, rows: &[Vec<Vec<Span>>], col: Color32, click: &
 }
 
 pub fn code(ui: &mut Ui, t: &Theme, lang: &str, c: &str) {
-    Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.r()).inner_margin(Margin { left: 12, right: 6, top: 4, bottom: 10 }).show(ui, |ui| {
+    Frame::new().fill(t.code_block).stroke(Stroke::new(t.border, t.line)).corner_radius(t.r()).inner_margin(Margin { left: 12, right: 6, top: 4, bottom: 10 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
             if icon(ui, t, ic::COPY, "Copy code").clicked() {
@@ -387,7 +387,7 @@ fn syn() -> &'static (SyntaxSet, ThemeSet) {
 struct Hl;
 impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
     fn compute(&mut self, (lang, code, key): (&str, &str, u64)) -> LayoutJob {
-        let size = key as f32 / 8.0;
+        let size = (key & 0xffff) as f32 / 8.0;
         let (ss, ts) = syn();
         // Near relatives for languages the bundled grammar set does not have.
         let lang = match lang.to_ascii_lowercase().as_str() {
@@ -402,7 +402,7 @@ impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
         };
         let font = FontId::new(size, FontFamily::Monospace);
         let sx = ss.find_syntax_by_token(&lang).unwrap_or_else(|| ss.find_syntax_plain_text());
-        let th = &ts.themes["base16-ocean.dark"];
+        let th = ts.themes.values().nth((key >> 16).saturating_sub(1) as usize).filter(|_|key>>16 != 0).unwrap_or(&ts.themes["base16-ocean.dark"]);
         let mut h = HighlightLines::new(sx, th);
         let mut j = LayoutJob::default();
         let base = Color32::from_rgb(205, 211, 220);
@@ -422,8 +422,13 @@ impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
         j
     }
 }
+pub(super) fn syntax_names() -> impl Iterator<Item=&'static String> { syn().1.themes.keys() }
+
 pub fn highlight(ui: &Ui, t: &Theme, lang: &str, code: &str) -> LayoutJob {
-    let key = (t.code_size * 8.0) as u64;
+    if t.syntax == 255 {
+        return LayoutJob::simple(code.to_owned(), t.mono(), t.code_ink, f32::INFINITY);
+    }
+    let key = (t.code_size * 8.0) as u64 | (u64::from(t.syntax) << 16);
     ui.memory_mut(|m| m.caches.cache::<egui::cache::FrameCache<LayoutJob, Hl>>().get((lang, code, key)).clone())
 }
 

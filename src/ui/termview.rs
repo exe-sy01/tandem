@@ -90,12 +90,12 @@ impl Terms {
     }
 }
 
-fn color(c: vt100::Color, t: &Theme, fg: bool) -> Color32 {
+pub(super) fn color(c: vt100::Color, t: &Theme, fg: bool) -> Color32 {
     let base: [u32; 16] = [0x3A3F4B, 0xE06C75, 0x8BC37A, 0xE0B866, 0x6FA8F0, 0xC58AE0, 0x58B8C4, 0xC8CDD6, 0x6B7382, 0xF08A92, 0xA5D894, 0xF0CC80, 0x8FBEFA, 0xD9A6F0, 0x78D0DB, 0xF2F4F8];
     let rgb = |x: u32| Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, x as u8);
     match c {
-        vt100::Color::Default => if fg { t.text } else { Color32::TRANSPARENT },
-        vt100::Color::Idx(i) if i < 16 => rgb(base[i as usize]),
+        vt100::Color::Default => if fg { t.terminal_text } else { Color32::TRANSPARENT },
+        vt100::Color::Idx(i) if i < 16 => t.ansi[i as usize].unwrap_or_else(|| rgb(base[i as usize])),
         vt100::Color::Idx(i) if i < 232 => {
             let i = i - 16;
             let s = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
@@ -157,7 +157,7 @@ fn grid(ui: &mut Ui, t: &Theme, x: &mut Term, focus: bool) {
     if has {
         keys(ui, x, app_cursor);
     }
-    ui.painter().rect_filled(rect, 0.0, t.panel);
+    ui.painter().rect_filled(rect, 0.0, t.terminal);
     let painter = ui.painter_at(rect);
     let p = x.parser.lock().unwrap();
     let scr = p.screen();
@@ -183,11 +183,11 @@ fn grid(ui: &mut Ui, t: &Theme, x: &mut Term, focus: bool) {
             let Some(cell) = scr.cell(r, c) else { continue };
             let (mut fg, mut bg) = (color(cell.fgcolor(), t, true), color(cell.bgcolor(), t, false));
             if cell.inverse() {
-                let b = if bg == Color32::TRANSPARENT { t.panel } else { bg };
+                let b = if bg == Color32::TRANSPARENT { t.terminal } else { bg };
                 (fg, bg) = (b, fg);
             }
             if cell.dim() {
-                fg = mix(fg, t.panel, 0.4);
+                fg = mix(fg, t.terminal, 0.4);
             }
             let cr = Rect::from_min_size(pos2(inner.left() + c as f32 * cw, y), vec2(cw + 0.5, ch));
             if bg != Color32::TRANSPARENT {

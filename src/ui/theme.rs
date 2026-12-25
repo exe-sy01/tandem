@@ -21,6 +21,47 @@ pub struct Theme {
     pub bad: Color32,
     pub warn: Color32,
     pub radius: f32,
+    pub bubble: Color32,
+    pub thinking: Color32,
+    pub command: Color32,
+    pub peer: Color32,
+    agents: [Option<Color32>; crate::model::N],
+    pub smooth: bool,
+    pub chat_width: f32,
+    pub row_height: f32,
+    pub bubble_width: f32,
+    pub nav_gap: f32,
+    pub border: f32,
+    pub ansi: [Option<Color32>;16],
+    pub syntax: u8,
+    pub code_block: Color32,
+    pub scroll_width: f32,
+    pub shadow: u8,
+    pub duration: f32,
+    pub header: Color32,
+    pub inspector: Color32,
+    pub composer: Color32,
+    pub field: Color32,
+    pub button: Color32,
+    pub hover_fill: Color32,
+    pub selection: Color32,
+    pub link: Color32,
+    pub focus: Color32,
+    pub caret: Color32,
+    pub popup: Color32,
+    pub terminal: Color32,
+    pub terminal_text: Color32,
+    pub agent_text: Color32,
+    pub user_text: Color32,
+    pub thinking_ink: Color32,
+    pub command_ink: Color32,
+    pub peer_ink: Color32,
+    pub rail: Color32,
+    pub active_nav: Color32,
+    pub inline_code: Color32,
+    pub code_ink: Color32,
+    pub scrollbar: Color32,
+    pub actions: Color32,
     pub size: f32,
     pub code_size: f32,
     pub anim: bool,
@@ -28,7 +69,6 @@ pub struct Theme {
     pub compact: bool,
 }
 
-pub const ACCENT: Color32 = Color32::from_gray(234);
 pub const BACKGROUND: Color32 = Color32::from_gray(21);
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -38,30 +78,74 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 impl Theme {
     pub fn new(s: &Settings) -> Self {
+        let p = &s.palette;
+        let color = |[r,g,b]: [u8;3]| Color32::from_rgb(r,g,b);
         Self {
-            bg: BACKGROUND,
-            panel: Color32::from_gray(13),
-            raised: Color32::from_gray(34),
-            line: Color32::from_gray(54),
-            text: Color32::from_gray(243),
-            muted: Color32::from_gray(171),
-            accent: ACCENT,
-            claude: Color32::from_gray(238),
-            codex: Color32::from_gray(209),
-            grok: Color32::from_gray(191),
-            cursor: Color32::from_gray(222),
-            good: Color32::from_gray(215),
-            bad: Color32::from_gray(255),
-            warn: Color32::from_gray(230),
+            bg: color(p.bg),
+            panel: color(p.panel),
+            raised: color(p.raised),
+            line: color(p.line),
+            text: color(p.text),
+            muted: color(p.muted),
+            accent: color(p.accent),
+            good: color(p.good),
+            bad: color(p.bad),
+            warn: color(p.warn),
+            bubble: color(p.bubble),
+            thinking: color(p.thinking),
+            command: color(p.command),
+            peer: color(p.peer),
+            agents: p.agents.map(|c| c.map(color)),
+            claude: color(p.agents[Agent::Claude.i()].unwrap_or([238;3])),
+            codex: color(p.agents[Agent::Codex.i()].unwrap_or([209;3])),
+            grok: color(p.agents[Agent::Grok.i()].unwrap_or([191;3])),
+            cursor: color(p.agents[Agent::Cursor.i()].unwrap_or([222;3])),
+            smooth: s.smooth_scroll,
+            chat_width: s.chat_width,
+            row_height: p.row_height.clamp(30,52) as f32,
+            bubble_width: p.bubble_width.clamp(55,100) as f32 / 100.,
+            nav_gap: p.nav_gap.min(20) as f32,
+            border: p.border.min(3) as f32,
+            ansi: p.ansi.map(|v| v.map(color)),
+            syntax: p.syntax,
+            code_block: color(p.code_block.unwrap_or(p.panel)),
+            scroll_width: p.scroll_width.clamp(4,18) as f32,
+            shadow: p.shadow.min(48),
+            duration: p.duration.clamp(60,500) as f32 / 1000.,
+            header: color(p.header.unwrap_or(p.bg)),
+            inspector: color(p.inspector.unwrap_or(p.panel)),
+            composer: color(p.composer.unwrap_or(p.raised)),
+            field: color(p.field.unwrap_or(p.raised)),
+            button: color(p.button.unwrap_or(p.raised)),
+            hover_fill: p.hover_fill.map(color).unwrap_or_else(|| mix(color(p.raised),color(p.text),0.06)),
+            selection: p.selection.map(color).unwrap_or_else(|| mix(color(p.bg),color(p.accent),0.33)),
+            link: color(p.link.unwrap_or(p.accent)),
+            focus: color(p.focus.unwrap_or(p.accent)),
+            caret: color(p.caret.unwrap_or(p.accent)),
+            popup: color(p.popup.unwrap_or(p.raised)),
+            terminal: color(p.terminal.unwrap_or(p.panel)),
+            terminal_text: color(p.terminal_text.unwrap_or(p.text)),
+            agent_text: color(p.agent_text.unwrap_or(p.text)),
+            user_text: color(p.user_text.unwrap_or(p.text)),
+            thinking_ink: color(p.thinking_ink.unwrap_or(p.accent)),
+            command_ink: color(p.command_ink.unwrap_or(p.text)),
+            peer_ink: color(p.peer_ink.unwrap_or(p.muted)),
+            rail: color(p.rail.unwrap_or(p.panel)),
+            active_nav: p.active_nav.map(color).unwrap_or_else(|| mix(color(p.bg),color(p.accent),0.145)),
+            inline_code: color(p.inline_code.unwrap_or(p.raised)),
+            code_ink: color(p.code_ink.unwrap_or(p.text)),
+            scrollbar: color(p.scrollbar.unwrap_or(p.muted)),
+            actions: color(p.actions.unwrap_or(p.accent)),
             compact: s.compact,
-            radius: if s.compact { 7. } else { 11. },
+            radius: p.radius.min(24) as f32 * if s.compact { 0.65 } else { 1. },
             size: s.font_size,
             code_size: s.code_size,
             anim: s.animations,
-            gap: if s.compact { 4.0 } else { 8.0 },
+            gap: p.spacing.clamp(2, 18) as f32 * if s.compact { 0.5 } else { 1. },
         }
     }
     pub fn agent(&self, a: Agent) -> Color32 {
+        if let Some(c) = self.agents[a.i()] { return c; }
         match a {
             Agent::Claude => self.claude,
             Agent::Codex => self.codex,
@@ -80,7 +164,7 @@ impl Theme {
         CornerRadius::same((self.radius * 0.7) as u8)
     }
     pub fn hover(&self) -> Color32 {
-        mix(self.raised, self.text, 0.06)
+        self.hover_fill
     }
     /// Text that stays readable on a filled colour.
     pub fn on(&self, fill: Color32) -> Color32 {
@@ -108,40 +192,40 @@ impl Theme {
         let t = *self;
         ctx.all_styles_mut(move |s| {
             let v = &mut s.visuals;
-            v.dark_mode = true;
+            v.dark_mode = t.on(t.bg) == Color32::WHITE;
             v.override_text_color = Some(t.text);
             v.weak_text_color = Some(t.muted);
             v.panel_fill = t.bg;
-            v.window_fill = mix(t.bg, t.raised, 0.55);
+            v.window_fill = t.popup;
             v.extreme_bg_color = t.panel;
-            v.text_edit_bg_color = Some(mix(t.raised, t.text, 0.035));
+            v.text_edit_bg_color = Some(t.field);
             v.faint_bg_color = t.raised;
             v.code_bg_color = t.raised;
-            v.hyperlink_color = t.accent;
+            v.hyperlink_color = t.link;
             v.warn_fg_color = t.warn;
             v.error_fg_color = t.bad;
-            v.window_stroke = Stroke::new(1.0, t.line);
+            v.window_stroke = Stroke::new(t.border, t.line);
             v.window_corner_radius = CornerRadius::same((t.radius + 2.0) as u8);
             v.menu_corner_radius = t.r();
-            v.popup_shadow = Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(100) };
+            v.popup_shadow = Shadow { offset: [0, 6], blur: t.shadow, spread: 0, color: Color32::from_black_alpha(if t.shadow == 0 {0} else {100}) };
             v.window_shadow = v.popup_shadow;
-            v.selection.bg_fill = mix(t.bg, t.accent, 0.33);
+            v.selection.bg_fill = t.selection;
             v.selection.stroke = Stroke::new(1.0, t.text);
             v.striped = false;
             v.slider_trailing_fill = true;
-            v.text_cursor.stroke = Stroke::new(1.6, t.accent);
+            v.text_cursor.stroke = Stroke::new(1.6, t.caret);
             v.interact_cursor = Some(egui::CursorIcon::PointingHand);
             let w = &mut v.widgets;
             for (x, fill, weak, line, text) in [
                 (&mut w.noninteractive, t.bg, t.bg, t.line, t.text),
-                (&mut w.inactive, t.raised, t.raised, Color32::TRANSPARENT, t.text),
+                (&mut w.inactive, t.button, t.button, Color32::TRANSPARENT, t.scrollbar),
                 (&mut w.hovered, t.hover(), t.hover(), t.line, t.text),
                 (&mut w.active, mix(t.raised, t.text, 0.12), mix(t.raised, t.text, 0.12), t.line, t.text),
                 (&mut w.open, t.hover(), t.hover(), t.line, t.text),
             ] {
                 x.bg_fill = fill;
                 x.weak_bg_fill = weak;
-                x.bg_stroke = Stroke::new(1.0, line);
+                x.bg_stroke = Stroke::new(t.border, line);
                 x.fg_stroke = Stroke::new(1.0, text);
                 x.corner_radius = t.r_small();
                 x.expansion = 0.0;
@@ -151,9 +235,9 @@ impl Theme {
             s.spacing.menu_margin = Margin::same(7);
             s.spacing.window_margin = Margin::same(16);
             s.spacing.interact_size.y = 26.0;
-            s.spacing.scroll = egui::style::ScrollStyle { floating: true, bar_width: 8.0, ..egui::style::ScrollStyle::thin() };
-            s.animation_time = if t.anim { 0.175 } else { 0.0 };
-            s.scroll_animation = if t.anim { egui::style::ScrollAnimation::duration(0.17) } else { egui::style::ScrollAnimation::none() };
+            s.spacing.scroll = egui::style::ScrollStyle { foreground_color: true, floating: true, bar_width: t.scroll_width, ..egui::style::ScrollStyle::thin() };
+            s.animation_time = if t.anim { t.duration } else { 0.0 };
+            s.scroll_animation = if t.smooth { egui::style::ScrollAnimation::duration(t.duration) } else { egui::style::ScrollAnimation::none() };
             s.interaction.tooltip_delay = 0.35;
             s.text_styles = BTreeMap::from([
                 (TextStyle::Small, t.f(-2.5)),
@@ -208,7 +292,7 @@ fn face(name: &str, weight: u16) -> Option<FontData> {
     })
 }
 
-pub fn load_fonts(ctx: &egui::Context, s: &Settings, preview_name: &str) {
+pub fn load_fonts(ctx: &egui::Context, ui_font: &str, code_font: &str, preview_name: &str) {
     let mut d = FontDefinitions::default();
     d.font_data.insert("phosphor".into(), Arc::new(FontData::from_static(egui_phosphor::Variant::Regular.font_bytes())));
     let icons = vec!["phosphor".to_string()];
@@ -219,9 +303,9 @@ pub fn load_fonts(ctx: &egui::Context, s: &Settings, preview_name: &str) {
         d.font_data.insert(key.into(), Arc::new(f));
         Some(key.to_string())
     };
-    let ui = put("ui", &s.ui_font, 400);
-    let uib = put("ui-b", &s.ui_font, 600);
-    let code = put("code", &s.code_font, 400);
+    let ui = put("ui", ui_font, 400);
+    let uib = put("ui-b", ui_font, 600);
+    let code = put("code", code_font, 400);
     let pv = if preview_name.is_empty() { None } else { put("pv", preview_name, 400) };
     // Symbols and scripts the chosen font lacks.
     let fall: Vec<String> = [("fb1", "Segoe UI Symbol"), ("fb2", "Microsoft YaHei"), ("fb3", "Malgun Gothic")].iter().filter_map(|(k, n)| put(k, n, 400)).collect();
@@ -264,7 +348,7 @@ pub fn title_bar(frame: &eframe::Frame, t: &Theme) {
             };
             set(20, 1);
             // Match the chat header and keep Windows snap and caption controls.
-            let header = if t.compact { t.panel } else { t.bg };
+            let header = t.header;
             set(35, rgb(header));
             set(36, rgb(t.text));
             set(34, rgb(mix(t.line, t.accent, 0.32)));
@@ -281,11 +365,11 @@ mod tests {
     fn motion_switch_controls_panels_and_scrolling() {
         let ctx=egui::Context::default();
         for animations in [true,false,true] {
-            let t=Theme::new(&Settings {animations,..Default::default()});
+            let t=Theme::new(&Settings {animations, smooth_scroll: !animations,..Default::default()});
             t.apply(&ctx,1.);
             let style=ctx.global_style();
             assert_eq!(style.animation_time>0.,animations);
-            assert_eq!(style.scroll_animation.duration.max>0.,animations);
+            assert_eq!(style.scroll_animation.duration.max>0.,!animations);
         }
     }
 }

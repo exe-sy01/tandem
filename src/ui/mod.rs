@@ -3,6 +3,9 @@ pub mod dock;
 mod design;
 mod guild;
 mod navigation;
+mod scroll;
+mod editor;
+mod marks;
 mod notifications;
 mod office;
 mod player;
@@ -49,6 +52,7 @@ fn hook(k: &str) -> Option<String> {
 pub struct App {
     eng: Arc<Mutex<Engine>>,
     t: Theme,
+    font_pair: (String, String),
     style_dims: (f32, f32),
     last_view: Option<(Page, Option<String>)>,
     entered: Option<std::time::Instant>,
@@ -98,7 +102,8 @@ impl App {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c2.request_repaint());
         let (tx, rx) = std::sync::mpsc::channel();
         let t = Theme::new(&set);
-        theme::load_fonts(&ctx, &set, "");
+        let font_pair = (set.ui_font.clone(), set.code_font.clone());
+        theme::load_fonts(&ctx, &set.ui_font, &set.code_font, "");
         t.apply(&ctx, set.scale);
         let mut e = Engine::new(set, tx, wake.clone())?;
         if util::design_preview() && e.sessions.is_empty() { design::seed(&mut e)?; }
@@ -130,7 +135,7 @@ impl App {
         engine::spawn(eng.clone(), rx, wake);
         let shot = hook("TANDEM_SHOT").map(|path| Shot { path, frames: 0, wait: hook("TANDEM_WAIT").and_then(|w| w.parse().ok()).unwrap_or(40) });
         let mut app = Self {
-            eng, t, style_dims: (0.,0.), last_view: None, entered: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
+            eng, t, font_pair, style_dims: (0.,0.), last_view: None, entered: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
             rename: None, confirm: None, new_open: false, new_q: String::new(), show_archived: false, chat: Default::default(), gallery: Default::default(),
             files: Default::default(), project: Default::default(), changes: Default::default(), browser: Default::default(), terms: Default::default(),
             prefs: Default::default(), notices: Default::default(), closing: false, shot, chat_w: 0.0, showing_inspector: false, workflow: false,
@@ -156,8 +161,8 @@ impl App {
             v if v.starts_with("prefs") => {
                 app.page = Page::Prefs;
                 use prefs::Tab::*;
-                let i = v[5..].parse::<usize>().unwrap_or(0).min(10);
-                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons][i];
+                let i = v[5..].parse::<usize>().unwrap_or(0).min(12);
+                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons, Editor, Alerts][i];
                 app.prefs.preview = "Georgia".into();
                 app.prefs.fonts_dirty = true;
             }
@@ -529,6 +534,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        if !self.t.smooth { scroll::direct(input); }
+    }
+
     fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
         self.t.bg.to_normalized_gamma_f32()
     }
@@ -566,8 +575,9 @@ impl eframe::App for App {
                 self.confirm = Some(Confirm::Close);
             }
         }
-        let next = Theme::new(&e.set);
-        let dims = (e.set.scale, e.set.chat_width);
+        let draft = self.prefs.editor.preview();
+        let next = draft.map_or_else(|| Theme::new(&e.set), |(_, theme)| theme);
+        let dims = (e.set.scale, next.chat_width);
         if self.t != next || self.style_dims != dims || !self.styled {
             self.style_dims = dims;
             self.styled = true;
@@ -576,9 +586,15 @@ impl eframe::App for App {
             theme::title_bar(frame, &self.t);
             self.chat.reset_heights();
         }
-        if std::mem::take(&mut self.prefs.fonts_dirty) {
-            theme::load_fonts(&ctx, &e.set, &self.prefs.preview);
+        let fonts = draft.map_or((&e.set.ui_font, &e.set.code_font), |(look, _)| (&look.ui_font, &look.code_font));
+        if std::mem::take(&mut self.prefs.fonts_dirty) || self.font_pair.0 != *fonts.0 || self.font_pair.1 != *fonts.1 {
+            self.font_pair = (fonts.0.clone(), fonts.1.clone());
+            theme::load_fonts(&ctx, fonts.0, fonts.1, &self.prefs.preview);
             self.chat.reset_heights();
+        }
+        if self.prefs.editor.banner(root, &mut e.set, self.page == Page::Prefs && self.prefs.tab == prefs::Tab::Editor) {
+            self.page = Page::Prefs;
+            self.prefs.tab = prefs::Tab::Editor;
         }
         if !self.gallery.active() && !self.new_open && !self.prefs.changelog && self.confirm.is_none() {
             self.shortcuts(&ctx, e);
@@ -588,10 +604,19 @@ impl eframe::App for App {
             e.set.dock = d;
             e.set.dock_open = true;
         }
-        if std::mem::take(&mut e.attention) && e.set.notify && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+        let attention = std::mem::take(&mut e.attention);
+        let finished = std::mem::take(&mut e.completed_reply);
+        if !util::design_preview() && !cfg!(test) {
+            if attention && e.set.attention_sound { notifications::chime(true); }
+            else if finished && e.set.completion_sound { notifications::chime(false); }
+        }
+        if (attention || finished) && e.set.notify && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
+        if std::mem::take(&mut self.prefs.editor.try_chat) { self.page = Page::Chat; }
+        scroll::update(&ctx, e.set.middle_scroll);
         self.workspace_view(root, e);
+        scroll::paint(&ctx, &self.t);
         if let Some(path)=self.files.media.take(){gallery::request(&ctx,Some(path));}
         #[cfg(feature="harness")]
         if util::design_preview() && self.shot.as_ref().is_some_and(|s|s.frames==3) && let Some(path)=hook("TANDEM_MEDIA"){
@@ -878,6 +903,24 @@ fn workspace_interactions() {
     for _ in 0..30 { draw(&mut app, vec![]); }
     let moved = bottom - app.chat.test_scroll.unwrap().2;
     assert!((5.0..120.0).contains(&moved), "scrolled {moved} points");
+    let middle = |pressed| Event::PointerButton {
+        pos: rect.center(), pressed, button: PointerButton::Middle, modifiers: Modifiers::NONE,
+    };
+    draw(&mut app,vec![middle(true)]);
+    draw(&mut app,vec![middle(false)]);
+    draw(&mut app,vec![Event::PointerMoved(rect.center()-vec2(0.,150.))]);
+    for _ in 0..50 {draw(&mut app,vec![]);}
+    draw(&mut app,vec![middle(true)]);
+    draw(&mut app,vec![middle(false)]);
+    let saved = app.chat.test_scroll.unwrap().2;
+    assert!(saved < bottom - 500., "middle mouse autoscroll should move the transcript");
+    let current = app.cur.clone().unwrap();
+    let other = app.eng.lock().unwrap().create_talk();
+    app.cur = Some(other);
+    draw(&mut app,vec![]);
+    app.cur = Some(current);
+    for _ in 0..5 { draw(&mut app,vec![]); }
+    assert!((app.chat.test_scroll.unwrap().2 - saved).abs() < 3., "chat scroll should resume");
     #[cfg(windows)]
     {
         app.prefs.changelog = true;
