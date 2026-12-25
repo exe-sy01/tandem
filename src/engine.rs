@@ -630,6 +630,7 @@ pub struct Engine {
     pub browser: Option<Browser>,
     /// A panel the UI should bring forward.
     pub show: Option<String>,
+    pub sounds: crate::sounds::Queue,
     pub attention: bool,
     pub completed_reply: bool,
     hub: Option<Hub>,
@@ -668,7 +669,7 @@ impl Engine {
             api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
+            sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
         })
     }
@@ -2733,7 +2734,10 @@ impl Engine {
                 }
             }
             Ev::Subagent(id, on) => {
-                if !on { s.run[a.i()].helper_labels.remove(&id); }
+                if !on {
+                    if s.run[a.i()].subs.iter().any(|x|x.0==id){self.sounds.push(crate::sounds::Cue::Helper);}
+                    s.run[a.i()].helper_labels.remove(&id);
+                }
                 let subs = &mut s.run[a.i()].subs;
                 subs.retain(|x| on || x.0 != id);
                 if on && !id.is_empty() && !subs.iter().any(|x| x.0 == id) {
@@ -2744,6 +2748,7 @@ impl Engine {
                 s.run[a.i()].steered.retain(|x| *x != t);
                 s.run[a.i()].unread.retain(|x| x.0 != t);
                 if s.run[a.i()].user_steers.remove(&t).is_some() {
+                    self.sounds.push(crate::sounds::Cue::Correction);
                     s.notice(Author::System, format!("{} accepted the correction.", a.name()), false);
                 }
             }
@@ -2853,6 +2858,7 @@ impl Engine {
                 }
             }
             Ev::ToolEnd { id, output, ok, diffs } => {
+                if !ok && !s.run[a.i()].stopping {self.sounds.push(crate::sounds::Cue::Tool);}
                 if let Some(n) = s.index_of_call(&id) {
                     if let Body::Tool { output: o, state, diffs: d, .. } = &mut s.items[n].body {
                         if !output.is_empty() {
@@ -2899,6 +2905,7 @@ impl Engine {
                 }
                 s.approvals.push(*p);
                 s.unread = true;
+                self.sounds.push(crate::sounds::Cue::Approval);
                 self.attention = true;
             }
             Ev::ApprovalGone(r) => s.approvals.retain(|p| p.agent != a || p.req != r),
@@ -2932,7 +2939,10 @@ impl Engine {
                 }
             }
             Ev::Served(m) => s.run[a.i()].model_live = m,
-            Ev::Notice(t, e) => s.notice(author, t, e),
+            Ev::Notice(t, e) => {
+                if e { self.sounds.push(crate::sounds::Cue::error(&t,a.api().is_some())); }
+                s.notice(author,t,e);
+            }
             Ev::TurnDone { error } => {
                 // A turn that already ended here has nothing left to report.
                 if s.busy(a) {
@@ -2991,7 +3001,9 @@ impl Engine {
         s.live_ids.retain(|k, _| !k.starts_with(&prefix));
         s.approvals.retain(|p| p.agent != a);
         s.todos[a.i()].retain(|t| t.1 != "completed");
+        let completed = error.is_none() && !stopped && was_busy;
         if let Some(e) = &error {
+            self.sounds.push(crate::sounds::Cue::error(e,a.api().is_some()));
             s.notice(a.author(), e.clone(), true);
         } else if stopped && was_busy {
             s.notice(a.author(), "Stopped", false);
@@ -3114,6 +3126,7 @@ impl Engine {
         }
         self.pump(i);
         if !self.sessions[i].any_busy() {
+            if completed {self.sounds.push(crate::sounds::Cue::Reply);}
             self.completed_reply = true;
         }
     }
@@ -3481,6 +3494,7 @@ impl Engine {
 
     fn finish_peer_task(&mut self, i: usize, agent: Agent, id: &str, state: TaskState, result: String) {
         let Some(task) = self.sessions[i].work.tasks.iter_mut().find(|t| t.id == id && t.to == agent && t.state == TaskState::Running) else { return };
+        if state==TaskState::Completed { self.sounds.push(crate::sounds::Cue::Task); }
         task.state = state;
         task.updated = util::now();
         if state != TaskState::Completed || task.result.is_empty() {
@@ -4362,7 +4376,7 @@ pub(crate) mod tests {
             api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
+            sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
         };
         let mut s = Session::from_row(Row {

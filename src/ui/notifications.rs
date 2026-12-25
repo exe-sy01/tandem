@@ -66,10 +66,10 @@ fn opacity(left: f32, fade: f32) -> f32 {
 
 impl Notice {
     fn card(&self, ui: &mut Ui, t: &Theme, prefs: &mut prefs::Prefs) -> InnerResponse<bool> {
-        let (color, glyph, label) = if self.command.is_some() {
+        let (color, glyph, label) = if self.error {
+            (t.critical(t.raised),ic::WARNING_CIRCLE,crate::sounds::source(&self.text).unwrap_or("Attention"))
+        } else if self.command.is_some() {
             (t.accent, ic::TERMINAL_WINDOW, "Review command")
-        } else if self.error {
-            (t.bad, ic::WARNING_CIRCLE, "Attention")
         } else {
             (t.good, ic::CHECK_CIRCLE, "Tandem")
         };
@@ -82,7 +82,7 @@ impl Notice {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(glyph).size(17.).color(color));
-                    ui.label(strong(label, t, -0.5));
+                    ui.label(strong(label, t, -0.5).color(color));
                     if self.count > 1 {
                         ui.label(txt(format!("×{}", self.count), t, -1., t.muted));
                     }
@@ -90,7 +90,7 @@ impl Notice {
                         close = icon(ui, t, ic::X, "Dismiss").clicked();
                     });
                 });
-                ui.add(Label::new(txt(&self.text, t, -0.5, t.text)).wrap());
+                ui.add(Label::new(txt(&self.text, t, -0.5, if self.error {color} else {t.text})).wrap());
                 if let Some(Command { exe, args, cwd, .. }) = &self.command {
                     if self.error {
                         ui.add(Label::new(txt(format!("Run in {cwd}"), t, -1., t.text)).wrap());
@@ -167,11 +167,16 @@ impl Notices {
     }
 
     pub fn show(&mut self, ctx: &Context, t: &Theme, e: &mut Engine, prefs: &mut prefs::Prefs) {
+        use crate::sounds::Cue;
         for toast in e.toasts.drain(..) {
+            e.sounds.push(if toast.error {Cue::error(&toast.text,false)}
+                else if toast.text.starts_with("Tandem update") || toast.text.starts_with("Update installed") {Cue::Update}
+                else {Cue::Info});
             let command = toast.git_project.and_then(Command::checkpoint);
             self.push(toast.text, toast.error, command);
         }
         if let Some(cmd) = prefs.command.take() {
+            e.sounds.push(Cue::Review);
             self.push(cmd.0.clone(), false, Some(Command::home(cmd)));
         }
         if self.0.is_empty() {
@@ -301,19 +306,6 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, e: &mut Engine) -> bool {
             }
         });
     !close && !modal.should_close()
-}
-
-pub(super) fn chime(attention: bool) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
-        let alias = if attention { "SystemExclamation" } else { "SystemAsterisk" };
-        let name: Vec<u16> = alias.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a null-terminated Windows alias, resolved by PlaySound before return.
-        unsafe { PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC); }
-    }
-    #[cfg(not(windows))]
-    let _ = attention;
 }
 
 #[cfg(test)]

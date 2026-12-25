@@ -1,5 +1,7 @@
 ## 25 December 2026
 
+- Choose ten new themes or randomise a coordinated palette, adjust background patterns and intensity and preview Chat, Studio, Usage and Settings before applying.
+- Original notification sounds have a master mute and individual switches. Major errors keep red text across themes and distinguish API, connection and local problems.
 - Agent avatars now use locally bundled provider marks tinted with your theme across chat, Studio, accounts and usage.
 - Added searchable Settings, an editable theme with local profiles and JSON sharing, attention sounds, middle-click autoscroll and an independent smooth scrolling switch.
 - Chat save states can branch from named snapshots. Tandem remembers reading positions, expanded details and collapsed projects, with extra room below the selection.

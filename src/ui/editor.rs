@@ -12,7 +12,8 @@ pub(super) struct Editor {
     name: String,
     status: String,
     fonts: Vec<(String, bool)>,
-    pub try_chat: bool,
+    pub open_view: Option<usize>,
+    view: usize,
     changes: Vec<String>,
 }
 
@@ -66,7 +67,7 @@ fn swatch(ui: &mut Ui, t: &Theme, name: &str, value: &mut [u8; 3], changed: bool
                 TextEdit::singleline(&mut text)
                     .id(id)
                     .font(t.mono())
-                    .desired_width(t.code_size * 5.)
+                    .desired_width(t.code_size * 5.5 + 20.)
                     .char_limit(7),
             );
             if r.changed()
@@ -84,13 +85,10 @@ fn swatch(ui: &mut Ui, t: &Theme, name: &str, value: &mut [u8; 3], changed: bool
             });
             ui.add_space(4.);
             let w = (ui.available_width() - 36.).max(1.);
-            ui.add_sized(
-                [w, 26.],
-                Label::new(txt(name, t, -0.5, t.text))
-                    .truncate()
-                    .halign(Align::Min),
-            )
-            .on_hover_text(name);
+            ui.allocate_ui_with_layout(vec2(w, 26.), Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(txt(name, t, -0.5, t.text)).truncate())
+                    .on_hover_text(name);
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let reset = ui
                     .add_enabled_ui(changed, |ui| {
@@ -160,9 +158,17 @@ impl Editor {
                     if !editing && ui.button("Theme editor").clicked() {
                         back = true;
                     }
-                    if editing && ui.button("Try in chat").clicked() {
-                        self.try_chat = true;
-                    }
+                    ui.menu_button("View in app", |ui| {
+                        for (i, label) in preview::VIEWS.iter().enumerate() {
+                            if i == 2 {
+                                continue;
+                            } // Never start a shell for a theme preview.
+                            if ui.button(*label).clicked() {
+                                self.open_view = Some(i);
+                                ui.close();
+                            }
+                        }
+                    });
                     if ui.button("Discard").clicked() {
                         close = true;
                     }
@@ -186,7 +192,96 @@ impl Editor {
         back
     }
 
+    pub fn selector(&mut self, ui: &mut Ui, t: &Theme, s: &Settings) {
+        let before = self
+            .preview()
+            .map(|(l, _)| l.clone())
+            .unwrap_or_else(|| Look::from_settings(s));
+        let mut look = before.clone();
+        schemes::chooser(ui, t, &mut look, s);
+        if before != look {
+            if self.undo.len() >= 64 {
+                self.undo.remove(0);
+            }
+            self.undo.push(before);
+            self.redo.clear();
+            self.stage(look, s);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    #[cfg(feature = "harness")]
+    pub fn demo(&mut self, s: &Settings, scheme: usize, view: usize) {
+        let mut look = Look::from_settings(s);
+        look.palette = schemes::palette(scheme.min(10), 0, 0);
+        self.view = view.min(preview::VIEWS.len() - 1);
+        self.stage(look, s);
+    }
+
+    // Layout and font edits made outside this page while previewing must
+    // also be reflected in the draft before Apply.
+    pub fn sync(&mut self, before: &Look, s: &Settings) {
+        let Some((draft, _)) = &self.draft else {
+            return;
+        };
+        let after = Look::from_settings(s);
+        if before == &after {
+            return;
+        }
+        let mut draft = draft.clone();
+        macro_rules! sync {($($field:ident),*)=>{$(if before.$field!=after.$field { draft.$field=after.$field; })*};}
+        sync!(
+            compact,
+            chat_width,
+            animations,
+            smooth_scroll,
+            ui_font,
+            code_font,
+            font_size,
+            code_size
+        );
+        self.stage(draft, s);
+    }
+
+    fn stage(&mut self, look: Look, s: &Settings) {
+        let theme = render_theme(&look);
+        self.changes = changes(&Look::from_settings(s), &look);
+        self.draft = Some((look, theme));
+    }
+
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, s: &mut Settings) {
+        let available = ui.available_size();
+        if available.x >= 940. {
+            Panel::right("preview-pane").exact_size(available.x*0.50).resizable(false)
+                .frame(Frame::new().fill(t.panel).inner_margin(16)).show(ui,|ui|{
+                    preview::sample(ui,t,&mut self.view);
+                    ui.add_space(12.);
+                    ui.label(txt("Switch views to check each surface. Use View in app to inspect a draft at full size.",t,-1.,t.muted));
+                    ui.separator();
+                    ui.label(strong("Error preview",t,0.));
+                    ui.label(txt("API error  ·  Rate limit reached",t,-1.,t.critical(t.panel)));
+                    ui.label(txt("Critical alerts always use red, independently of your status palette.",t,-1.,t.muted));
+                });
+        } else if available.y > 490. {
+            Panel::top("preview-top")
+                .exact_size((available.y * 0.39).min(350.))
+                .resizable(false)
+                .frame(Frame::new().fill(t.panel).inner_margin(8))
+                .show(ui, |ui| preview::sample(ui, t, &mut self.view));
+        }
+        CentralPanel::default()
+            .frame(Frame::new().inner_margin(16))
+            .show(ui, |ui| {
+                if available.y <= 490. && available.x < 940. {
+                    ui.collapsing("Workspace preview", |ui| {
+                        ui.set_max_height(180.);
+                        preview::sample(ui, t, &mut self.view);
+                    });
+                }
+                self.controls(ui, t, s);
+            });
+    }
+    fn controls(&mut self, ui: &mut Ui, t: &Theme, s: &mut Settings) {
         let mut look = self
             .preview()
             .map(|(l, _)| l.clone())
@@ -213,69 +308,24 @@ impl Editor {
                 look = self.redo.pop().unwrap();
                 history = true;
             }
-            if plain(ui, t, "Reset to monochrome").clicked() {
-                look = Look::default();
+            if plain(ui, t, "Monochrome").clicked() {
+                look.palette = Palette::default();
             }
         });
-        ui.label(txt("Changes preview across Tandem. Apply to keep them or discard to return to your current theme.",t,-1.,t.muted));
+        schemes::chooser(ui, t, &mut look, s);
         ui.add_space(5.);
-        Frame::new()
-            .fill(t.panel)
-            .stroke(Stroke::new(t.border, t.line))
-            .corner_radius(t.r())
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    for a in [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Cursor] {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
-                        super::marks::paint(ui, a, r.center(), 17., t.agent(a));
-                        ui.label(txt(a.name(), t, -1., t.agent(a)));
-                    }
-                    for (label, c) in [("Ready", t.good), ("Waiting", t.warn), ("Failed", t.bad)] {
-                        ui.label(txt(label, t, -1., c));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    Frame::new()
-                        .fill(t.bubble)
-                        .corner_radius(t.r())
-                        .inner_margin(8)
-                        .show(ui, |ui| {
-                            ui.label(txt("You   Review the changes", t, 0., t.user_text));
-                        });
-                    ui.add(
-                        Label::new(txt("I’ll check the latest build.", t, 0., t.agent_text))
-                            .truncate(),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for (name, fill, ink) in [
-                        ("Thinking", t.thinking, t.thinking_ink),
-                        ("Command", t.command, t.command_ink),
-                        ("Handoff", t.peer, t.peer_ink),
-                    ] {
-                        Frame::new()
-                            .fill(fill)
-                            .corner_radius(t.r_small())
-                            .inner_margin(7)
-                            .show(ui, |ui| {
-                                ui.label(txt(name, t, -1., ink));
-                            });
-                    }
-                    ui.label(
-                        RichText::new("cargo test")
-                            .font(t.mono())
-                            .color(t.terminal_text)
-                            .background_color(t.terminal),
-                    );
-                    let _ = primary(ui, t, "Send");
-                });
-            });
-        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().button_padding.x = 6.;
             for (i, label) in [
-                "Colors", "Agents", "Layout", "Type", "Motion", "Library", "Code",
+                "Colors",
+                "Agents",
+                "Layout",
+                "Type",
+                "Motion",
+                "Library",
+                "Code",
+                "Background",
             ]
             .iter()
             .enumerate()
@@ -284,383 +334,424 @@ impl Editor {
             }
         });
         ui.separator();
-        let p = &mut look.palette;
-        match self.tab {
-            0 => {
-                let defaults = Palette::default();
-                section(ui, t, "Workspace");
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    solid(&mut cols[0 % n], t, "Canvas", &mut p.bg, defaults.bg);
-                    solid(&mut cols[1 % n], t, "Sidebar", &mut p.panel, defaults.panel);
-                    optional(&mut cols[2 % n], t, "Header", &mut p.header, t.header);
-                    optional(
-                        &mut cols[3 % n],
-                        t,
-                        "Inspector",
-                        &mut p.inspector,
-                        t.inspector,
-                    );
-                    solid(&mut cols[4 % n], t, "Cards", &mut p.raised, defaults.raised);
-                    optional(&mut cols[5 % n], t, "Menus", &mut p.popup, t.popup);
-                    optional(&mut cols[6 % n], t, "Toolbar", &mut p.rail, t.rail);
-                    optional(
-                        &mut cols[7 % n],
-                        t,
-                        "Active chat",
-                        &mut p.active_nav,
-                        t.active_nav,
-                    );
-                });
-                section(ui, t, "Text and status");
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    solid(&mut cols[0 % n], t, "Text", &mut p.text, defaults.text);
-                    solid(
-                        &mut cols[1 % n],
-                        t,
-                        "Secondary",
-                        &mut p.muted,
-                        defaults.muted,
-                    );
-                    solid(
-                        &mut cols[2 % n],
-                        t,
-                        "Accent",
-                        &mut p.accent,
-                        defaults.accent,
-                    );
-                    optional(&mut cols[3 % n], t, "Links", &mut p.link, t.link);
-                    solid(&mut cols[4 % n], t, "Success", &mut p.good, defaults.good);
-                    solid(&mut cols[5 % n], t, "Warning", &mut p.warn, defaults.warn);
-                    solid(&mut cols[6 % n], t, "Error", &mut p.bad, defaults.bad);
-                    solid(&mut cols[7 % n], t, "Borders", &mut p.line, defaults.line);
-                });
-                section(ui, t, "Conversation");
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    solid(
-                        &mut cols[0 % n],
-                        t,
-                        "Your messages",
-                        &mut p.bubble,
-                        defaults.bubble,
-                    );
-                    optional(
-                        &mut cols[1 % n],
-                        t,
-                        "Your text",
-                        &mut p.user_text,
-                        t.user_text,
-                    );
-                    optional(
-                        &mut cols[2 % n],
-                        t,
-                        "Replies",
-                        &mut p.agent_text,
-                        t.agent_text,
-                    );
-                    optional(&mut cols[3 % n], t, "Composer", &mut p.composer, t.composer);
-                    solid(
-                        &mut cols[4 % n],
-                        t,
-                        "Thinking",
-                        &mut p.thinking,
-                        defaults.thinking,
-                    );
-                    optional(
-                        &mut cols[5 % n],
-                        t,
-                        "Thinking label",
-                        &mut p.thinking_ink,
-                        t.thinking_ink,
-                    );
-                    solid(
-                        &mut cols[6 % n],
-                        t,
-                        "Commands",
-                        &mut p.command,
-                        defaults.command,
-                    );
-                    optional(
-                        &mut cols[7 % n],
-                        t,
-                        "Command label",
-                        &mut p.command_ink,
-                        t.command_ink,
-                    );
-                    solid(&mut cols[8 % n], t, "Handoffs", &mut p.peer, defaults.peer);
-                    optional(
-                        &mut cols[9 % n],
-                        t,
-                        "Handoff label",
-                        &mut p.peer_ink,
-                        t.peer_ink,
-                    );
-                });
-                section(ui, t, "Controls");
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    optional(
-                        &mut cols[0 % n],
-                        t,
-                        "Primary actions",
-                        &mut p.actions,
-                        t.actions,
-                    );
-                    optional(&mut cols[1 % n], t, "Buttons", &mut p.button, t.button);
-                    optional(
-                        &mut cols[2 % n],
-                        t,
-                        "Hover",
-                        &mut p.hover_fill,
-                        t.hover_fill,
-                    );
-                    optional(&mut cols[3 % n], t, "Inputs", &mut p.field, t.field);
-                    optional(
-                        &mut cols[4 % n],
-                        t,
-                        "Selection",
-                        &mut p.selection,
-                        t.selection,
-                    );
-                    optional(&mut cols[5 % n], t, "Focus", &mut p.focus, t.focus);
-                    optional(&mut cols[6 % n], t, "Cursor", &mut p.caret, t.caret);
-                    optional(
-                        &mut cols[7 % n],
-                        t,
-                        "Scrollbar",
-                        &mut p.scrollbar,
-                        t.scrollbar,
-                    );
-                });
-                section(ui, t, "Code and terminal");
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    optional(
-                        &mut cols[0 % n],
-                        t,
-                        "Inline code",
-                        &mut p.inline_code,
-                        t.inline_code,
-                    );
-                    optional(
-                        &mut cols[1 % n],
-                        t,
-                        "Code text",
-                        &mut p.code_ink,
-                        t.code_ink,
-                    );
-                    optional(&mut cols[2 % n], t, "Terminal", &mut p.terminal, t.terminal);
-                    optional(
-                        &mut cols[3 % n],
-                        t,
-                        "Terminal text",
-                        &mut p.terminal_text,
-                        t.terminal_text,
-                    );
-                });
-            }
-            1 => {
-                section(ui, t, "Agent colors");
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    for a in Agent::ALL {
-                        optional(
-                            &mut cols[a.i() % n],
+        ScrollArea::vertical()
+            .id_salt(("theme-edit", self.tab))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let p = &mut look.palette;
+                match self.tab {
+                    0 => {
+                        let defaults = Palette::default();
+                        section(ui, t, "Workspace");
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            solid(&mut cols[0 % n], t, "Canvas", &mut p.bg, defaults.bg);
+                            solid(&mut cols[1 % n], t, "Sidebar", &mut p.panel, defaults.panel);
+                            optional(&mut cols[2 % n], t, "Header", &mut p.header, t.header);
+                            optional(
+                                &mut cols[3 % n],
+                                t,
+                                "Inspector",
+                                &mut p.inspector,
+                                t.inspector,
+                            );
+                            solid(&mut cols[4 % n], t, "Cards", &mut p.raised, defaults.raised);
+                            optional(&mut cols[5 % n], t, "Menus", &mut p.popup, t.popup);
+                            optional(&mut cols[6 % n], t, "Toolbar", &mut p.rail, t.rail);
+                            optional(
+                                &mut cols[7 % n],
+                                t,
+                                "Active chat",
+                                &mut p.active_nav,
+                                t.active_nav,
+                            );
+                        });
+                        section(ui, t, "Text and status");
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            solid(&mut cols[0 % n], t, "Text", &mut p.text, defaults.text);
+                            solid(
+                                &mut cols[1 % n],
+                                t,
+                                "Secondary",
+                                &mut p.muted,
+                                defaults.muted,
+                            );
+                            solid(
+                                &mut cols[2 % n],
+                                t,
+                                "Accent",
+                                &mut p.accent,
+                                defaults.accent,
+                            );
+                            optional(&mut cols[3 % n], t, "Links", &mut p.link, t.link);
+                            solid(&mut cols[4 % n], t, "Success", &mut p.good, defaults.good);
+                            solid(&mut cols[5 % n], t, "Warning", &mut p.warn, defaults.warn);
+                            solid(&mut cols[6 % n], t, "Error", &mut p.bad, defaults.bad);
+                            solid(&mut cols[7 % n], t, "Borders", &mut p.line, defaults.line);
+                        });
+                        section(ui, t, "Conversation");
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            solid(
+                                &mut cols[0 % n],
+                                t,
+                                "Your messages",
+                                &mut p.bubble,
+                                defaults.bubble,
+                            );
+                            optional(
+                                &mut cols[1 % n],
+                                t,
+                                "Your text",
+                                &mut p.user_text,
+                                t.user_text,
+                            );
+                            optional(
+                                &mut cols[2 % n],
+                                t,
+                                "Replies",
+                                &mut p.agent_text,
+                                t.agent_text,
+                            );
+                            optional(&mut cols[3 % n], t, "Composer", &mut p.composer, t.composer);
+                            solid(
+                                &mut cols[4 % n],
+                                t,
+                                "Thinking",
+                                &mut p.thinking,
+                                defaults.thinking,
+                            );
+                            optional(
+                                &mut cols[5 % n],
+                                t,
+                                "Thinking label",
+                                &mut p.thinking_ink,
+                                t.thinking_ink,
+                            );
+                            solid(
+                                &mut cols[6 % n],
+                                t,
+                                "Commands",
+                                &mut p.command,
+                                defaults.command,
+                            );
+                            optional(
+                                &mut cols[7 % n],
+                                t,
+                                "Command label",
+                                &mut p.command_ink,
+                                t.command_ink,
+                            );
+                            solid(&mut cols[8 % n], t, "Handoffs", &mut p.peer, defaults.peer);
+                            optional(
+                                &mut cols[9 % n],
+                                t,
+                                "Handoff label",
+                                &mut p.peer_ink,
+                                t.peer_ink,
+                            );
+                        });
+                        section(ui, t, "Controls");
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            optional(
+                                &mut cols[0 % n],
+                                t,
+                                "Primary actions",
+                                &mut p.actions,
+                                t.actions,
+                            );
+                            optional(&mut cols[1 % n], t, "Buttons", &mut p.button, t.button);
+                            optional(
+                                &mut cols[2 % n],
+                                t,
+                                "Hover",
+                                &mut p.hover_fill,
+                                t.hover_fill,
+                            );
+                            optional(&mut cols[3 % n], t, "Inputs", &mut p.field, t.field);
+                            optional(
+                                &mut cols[4 % n],
+                                t,
+                                "Selection",
+                                &mut p.selection,
+                                t.selection,
+                            );
+                            optional(&mut cols[5 % n], t, "Focus", &mut p.focus, t.focus);
+                            optional(&mut cols[6 % n], t, "Cursor", &mut p.caret, t.caret);
+                            optional(
+                                &mut cols[7 % n],
+                                t,
+                                "Scrollbar",
+                                &mut p.scrollbar,
+                                t.scrollbar,
+                            );
+                        });
+                        section(ui, t, "Code and terminal");
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            optional(
+                                &mut cols[0 % n],
+                                t,
+                                "Inline code",
+                                &mut p.inline_code,
+                                t.inline_code,
+                            );
+                            optional(
+                                &mut cols[1 % n],
+                                t,
+                                "Code text",
+                                &mut p.code_ink,
+                                t.code_ink,
+                            );
+                            optional(&mut cols[2 % n], t, "Terminal", &mut p.terminal, t.terminal);
+                            optional(
+                                &mut cols[3 % n],
+                                t,
+                                "Terminal text",
+                                &mut p.terminal_text,
+                                t.terminal_text,
+                            );
+                        });
+                    }
+                    1 => {
+                        section(ui, t, "Agent colors");
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            for a in Agent::ALL {
+                                optional(
+                                    &mut cols[a.i() % n],
+                                    t,
+                                    a.name(),
+                                    &mut p.agents[a.i()],
+                                    t.agent(a),
+                                );
+                            }
+                        });
+                    }
+                    2 => {
+                        section(ui, t, "Geometry");
+                        row(
+                            ui,
                             t,
-                            a.name(),
-                            &mut p.agents[a.i()],
-                            t.agent(a),
+                            "Compact layout",
+                            "Use a shorter header and tighter controls.",
+                            |ui| toggle(ui, t, &mut look.compact, "Compact layout"),
+                        );
+                        for (label, v, range) in [
+                            ("Corner radius", &mut p.radius, 0..=24),
+                            ("Scrollbar width", &mut p.scroll_width, 4..=18),
+                            ("Shadow blur", &mut p.shadow, 0..=48),
+                            ("Border width", &mut p.border, 0..=3),
+                            ("Conversation spacing", &mut p.spacing, 2..=18),
+                            ("Chat list row height", &mut p.row_height, 30..=52),
+                            ("Gap below selection", &mut p.nav_gap, 0..=20),
+                        ] {
+                            row(ui, t, label, "", |ui| {
+                                ui.add(Slider::new(v, range).suffix(" pt"))
+                            });
+                        }
+                        row(
+                            ui,
+                            t,
+                            "Message width",
+                            "Maximum share of the transcript.",
+                            |ui| ui.add(Slider::new(&mut p.bubble_width, 55..=100).suffix("%")),
+                        );
+                        row(ui, t, "Chat width", "", |ui| {
+                            ui.add(
+                                Slider::new(&mut look.chat_width, 560.0..=1400.0)
+                                    .step_by(10.)
+                                    .suffix(" pt"),
+                            )
+                        });
+                    }
+                    3 => {
+                        section(ui, t, "Typography");
+                        if self.fonts.is_empty() {
+                            self.fonts = theme::families();
+                        }
+                        for (label, font, size, min) in [
+                            ("Interface", &mut look.ui_font, &mut look.font_size, 11.),
+                            ("Code", &mut look.code_font, &mut look.code_size, 10.),
+                        ] {
+                            row(ui, t, label, "", |ui| {
+                                ComboBox::from_id_salt(label)
+                                    .selected_text(&*font)
+                                    .width(205.)
+                                    .show_ui(ui, |ui| {
+                                        for (family, _) in &self.fonts {
+                                            ui.selectable_value(font, family.clone(), family);
+                                        }
+                                    })
+                            });
+                            row(ui, t, "Size", "", |ui| {
+                                ui.add(Slider::new(size, min..=20.).step_by(0.5).suffix(" pt"))
+                            });
+                        }
+                    }
+                    4 => {
+                        section(ui, t, "Transitions");
+                        row(ui, t, "Interface animations", "", |ui| {
+                            toggle(ui, t, &mut look.animations, "Interface animations")
+                        });
+                        row(ui, t, "Smooth scrolling", "", |ui| {
+                            toggle(ui, t, &mut look.smooth_scroll, "Smooth scrolling")
+                        });
+                        row(
+                            ui,
+                            t,
+                            "Transition duration",
+                            "Controls, panels and scrolling.",
+                            |ui| ui.add(Slider::new(&mut p.duration, 60..=500).suffix(" ms")),
                         );
                     }
-                });
-            }
-            2 => {
-                section(ui, t, "Geometry");
-                row(
-                    ui,
-                    t,
-                    "Compact layout",
-                    "Use a shorter header and tighter controls.",
-                    |ui| toggle(ui, t, &mut look.compact, "Compact layout"),
-                );
-                for (label, v, range) in [
-                    ("Corner radius", &mut p.radius, 0..=24),
-                    ("Scrollbar width", &mut p.scroll_width, 4..=18),
-                    ("Shadow blur", &mut p.shadow, 0..=48),
-                    ("Border width", &mut p.border, 0..=3),
-                    ("Conversation spacing", &mut p.spacing, 2..=18),
-                    ("Chat list row height", &mut p.row_height, 30..=52),
-                    ("Gap below selection", &mut p.nav_gap, 0..=20),
-                ] {
-                    row(ui, t, label, "", |ui| {
-                        ui.add(Slider::new(v, range).suffix(" pt"))
-                    });
-                }
-                row(
-                    ui,
-                    t,
-                    "Message width",
-                    "Maximum share of the transcript.",
-                    |ui| ui.add(Slider::new(&mut p.bubble_width, 55..=100).suffix("%")),
-                );
-                row(ui, t, "Chat width", "", |ui| {
-                    ui.add(
-                        Slider::new(&mut look.chat_width, 560.0..=1400.0)
-                            .step_by(10.)
-                            .suffix(" pt"),
-                    )
-                });
-            }
-            3 => {
-                section(ui, t, "Typography");
-                if self.fonts.is_empty() {
-                    self.fonts = theme::families();
-                }
-                for (label, font, size, min) in [
-                    ("Interface", &mut look.ui_font, &mut look.font_size, 11.),
-                    ("Code", &mut look.code_font, &mut look.code_size, 10.),
-                ] {
-                    row(ui, t, label, "", |ui| {
-                        ComboBox::from_id_salt(label)
-                            .selected_text(&*font)
-                            .width(205.)
-                            .show_ui(ui, |ui| {
-                                for (family, _) in &self.fonts {
-                                    ui.selectable_value(font, family.clone(), family);
-                                }
-                            })
-                    });
-                    row(ui, t, "Size", "", |ui| {
-                        ui.add(Slider::new(size, min..=20.).step_by(0.5).suffix(" pt"))
-                    });
-                }
-            }
-            4 => {
-                section(ui, t, "Transitions");
-                row(ui, t, "Interface animations", "", |ui| {
-                    toggle(ui, t, &mut look.animations, "Interface animations")
-                });
-                row(ui, t, "Smooth scrolling", "", |ui| {
-                    toggle(ui, t, &mut look.smooth_scroll, "Smooth scrolling")
-                });
-                row(
-                    ui,
-                    t,
-                    "Transition duration",
-                    "Controls, panels and scrolling.",
-                    |ui| ui.add(Slider::new(&mut p.duration, 60..=500).suffix(" ms")),
-                );
-            }
-            6 => {
-                section(ui, t, "Syntax highlighting");
-                let names: Vec<_> = md::syntax_names().collect();
-                let title = if p.syntax == 255 {
-                    "Plain text"
-                } else if p.syntax == 0 {
-                    "Default"
-                } else {
-                    names
-                        .get(p.syntax as usize - 1)
-                        .map_or("Default", |n| n.as_str())
-                };
-                ComboBox::from_id_salt("syntax")
-                    .selected_text(title)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut p.syntax, 0, "Default");
-                        ui.selectable_value(&mut p.syntax, 255, "Plain text");
-                        for (i, name) in names.iter().enumerate() {
-                            ui.selectable_value(&mut p.syntax, (i + 1) as u8, name.as_str());
-                        }
-                    });
-                optional(ui, t, "Code background", &mut p.code_block, t.code_block);
-                md::code(ui, t, "rust", "fn main() { let count = 42; }");
-                section(ui, t, "Terminal palette");
-                let labels = [
-                    "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
-                ];
-                ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
-                    let n = cols.len();
-                    for i in 0..8 {
-                        for j in 0..2 {
-                            let index = i + 8 * j;
-                            let label =
-                                format!("{}{}", if j == 1 { "Bright " } else { "" }, labels[i]);
-                            let color = termview::color(vt100::Color::Idx(index as u8), t, true);
-                            optional(&mut cols[j % n], t, &label, &mut p.ansi[index], color);
-                        }
-                    }
-                });
-            }
-            _ => {
-                section(ui, t, "Local themes");
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.name)
-                            .hint_text("Name this theme")
-                            .char_limit(60)
-                            .desired_width(175.),
-                    );
-                    let name = self.name.trim();
-                    let save = if s.themes.contains_key(name) {
-                        "Update saved theme"
-                    } else {
-                        "Save as"
-                    };
-                    if ui
-                        .add_enabled_ui(!name.is_empty(), |ui| primary(ui, t, save))
-                        .inner
-                        .clicked()
-                    {
-                        s.themes.insert(name.to_owned(), look.clone());
-                        self.status = "Saved locally".into();
-                    }
-                    if plain(ui, t, "Import").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Theme", &["json"])
-                            .pick_file()
-                    {
-                        match imported(&path) {
-                            Ok(new) => {
-                                look = new;
-                                self.status = "Imported to preview".into();
+                    7 => {
+                        section(ui, t, "Backdrop");
+                        ui.label(txt(
+                            "Add texture behind your work. Choose None for a flat canvas.",
+                            t,
+                            -1.,
+                            t.muted,
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, label) in schemes::PATTERNS.iter().enumerate() {
+                                ui.selectable_value(&mut p.background, i as u8, *label);
                             }
-                            Err(err) => self.status = err.to_string(),
-                        }
+                        });
+                        ui.add_space(10.);
+                        optional(ui, t, "Pattern tint", &mut p.pattern_color, t.pattern_color);
+                        row(ui, t, "Intensity", "", |ui| {
+                            ui.add(Slider::new(&mut p.intensity, 0..=25).suffix("%"))
+                        });
                     }
-                    if plain(ui, t, "Export").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("Tandem-theme.json")
-                            .save_file()
-                    {
-                        self.status =
-                            match std::fs::write(path, serde_json::to_vec_pretty(&look).unwrap()) {
-                                Ok(()) => "Theme exported".into(),
-                                Err(err) => err.to_string(),
+                    6 => {
+                        section(ui, t, "Syntax highlighting");
+                        let names: Vec<_> = md::syntax_names().collect();
+                        let title = if p.syntax == 255 {
+                            "Plain text"
+                        } else if p.syntax == 0 {
+                            "Default"
+                        } else {
+                            names
+                                .get(p.syntax as usize - 1)
+                                .map_or("Default", |n| n.as_str())
+                        };
+                        ComboBox::from_id_salt("syntax")
+                            .selected_text(title)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut p.syntax, 0, "Default");
+                                ui.selectable_value(&mut p.syntax, 255, "Plain text");
+                                for (i, name) in names.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut p.syntax,
+                                        (i + 1) as u8,
+                                        name.as_str(),
+                                    );
+                                }
+                            });
+                        optional(ui, t, "Code background", &mut p.code_block, t.code_block);
+                        md::code(ui, t, "rust", "fn main() { let count = 42; }");
+                        section(ui, t, "Terminal palette");
+                        let labels = [
+                            "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
+                        ];
+                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                            let n = cols.len();
+                            for i in 0..8 {
+                                for j in 0..2 {
+                                    let index = i + 8 * j;
+                                    let label = format!(
+                                        "{}{}",
+                                        if j == 1 { "Bright " } else { "" },
+                                        labels[i]
+                                    );
+                                    let color =
+                                        termview::color(vt100::Color::Idx(index as u8), t, true);
+                                    optional(
+                                        &mut cols[j % n],
+                                        t,
+                                        &label,
+                                        &mut p.ansi[index],
+                                        color,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    _ => {
+                        section(ui, t, "Local themes");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.name)
+                                    .hint_text("Name this theme")
+                                    .char_limit(60)
+                                    .desired_width(175.),
+                            );
+                            let name = self.name.trim();
+                            let save = if s.themes.contains_key(name) {
+                                "Update saved theme"
+                            } else {
+                                "Save as"
                             };
+                            if ui
+                                .add_enabled_ui(!name.is_empty(), |ui| primary(ui, t, save))
+                                .inner
+                                .clicked()
+                            {
+                                s.themes.insert(name.to_owned(), look.clone());
+                                self.status = "Saved locally".into();
+                            }
+                            if plain(ui, t, "Import").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Theme", &["json"])
+                                    .pick_file()
+                            {
+                                match imported(&path) {
+                                    Ok(new) => {
+                                        look = new;
+                                        self.status = "Imported to preview".into();
+                                    }
+                                    Err(err) => self.status = err.to_string(),
+                                }
+                            }
+                            if plain(ui, t, "Export").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("Tandem-theme.json")
+                                    .save_file()
+                            {
+                                self.status = match std::fs::write(
+                                    path,
+                                    serde_json::to_vec_pretty(&look).unwrap(),
+                                ) {
+                                    Ok(()) => "Theme exported".into(),
+                                    Err(err) => err.to_string(),
+                                };
+                            }
+                        });
+                        if !self.status.is_empty() {
+                            ui.label(txt(&self.status, t, -1., t.muted));
+                        }
+                        let mut remove = None;
+                        for (name, profile) in &s.themes {
+                            row(ui, t, name, "", |ui| {
+                                if icon(ui, t, ic::TRASH, "Remove saved theme").clicked() {
+                                    remove = Some(name.clone());
+                                }
+                                if plain(ui, t, "Preview").clicked() {
+                                    look = profile.clone();
+                                    self.name = name.clone();
+                                }
+                            });
+                        }
+                        if let Some(name) = remove {
+                            s.themes.remove(&name);
+                        }
                     }
-                });
-                if !self.status.is_empty() {
-                    ui.label(txt(&self.status, t, -1., t.muted));
                 }
-                let mut remove = None;
-                for (name, profile) in &s.themes {
-                    row(ui, t, name, "", |ui| {
-                        if icon(ui, t, ic::TRASH, "Remove saved theme").clicked() {
-                            remove = Some(name.clone());
-                        }
-                        if plain(ui, t, "Preview").clicked() {
-                            look = profile.clone();
-                            self.name = name.clone();
-                        }
-                    });
-                }
-                if let Some(name) = remove {
-                    s.themes.remove(&name);
-                }
-            }
-        }
+            });
         let dragging = ui.input(|i| i.pointer.primary_down());
         if look != before {
             if !history {
@@ -672,9 +763,7 @@ impl Editor {
                 }
                 self.redo.clear();
             }
-            let next = render_theme(&look);
-            self.changes = changes(&Look::from_settings(s), &look);
-            self.draft = Some((look, next));
+            self.stage(look, s);
             self.dragging = dragging;
             ui.ctx().request_repaint();
         }

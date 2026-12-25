@@ -23,7 +23,7 @@ pub fn brand_pixels(n: u32) -> image::RgbaImage {
     rgba
 }
 
-pub fn brand(ui: &Ui, rect: Rect, _accent: Color32) {
+pub fn brand(ui: &Ui, rect: Rect, accent: Color32) {
     // Rasterize once per physical size. Sampling the large icon at 29 pt
     // skips antialiasing on the thin diagonal links.
     let ppp = ui.ctx().pixels_per_point();
@@ -38,7 +38,8 @@ pub fn brand(ui: &Ui, rect: Rect, _accent: Color32) {
     });
     let origin = pos2((rect.min.x*ppp).round()/ppp, (rect.min.y*ppp).round()/ppp);
     let rect = Rect::from_min_size(origin, Vec2::splat(n as f32/ppp));
-    ui.painter().image(mark.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+    let tint = if ui.visuals().dark_mode { Color32::WHITE } else { accent };
+    ui.painter().image(mark.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), tint);
 }
 
 pub fn txt(s: impl Into<String>, t: &Theme, d: f32, c: Color32) -> RichText {

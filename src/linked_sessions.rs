@@ -65,6 +65,7 @@ impl Engine {
             self.sessions[i].work.session_proposals.pop();
             return Err("Could not save the proposal.".into());
         }
+        self.sounds.push(crate::sounds::Cue::Session);
         self.attention = true;
         self.sessions[i].unread = true;
         Ok(receipt(&id))

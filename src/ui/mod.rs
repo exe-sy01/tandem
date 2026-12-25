@@ -5,6 +5,8 @@ mod guild;
 mod navigation;
 mod scroll;
 mod editor;
+mod schemes;
+mod preview;
 mod marks;
 mod notifications;
 mod office;
@@ -167,6 +169,11 @@ impl App {
                 app.prefs.fonts_dirty = true;
             }
             _ => {}
+        }
+        #[cfg(feature="harness")]
+        if util::design_preview() && let Some(index)=hook("TANDEM_SCHEME").and_then(|s|s.parse::<usize>().ok()) {
+            let view=hook("TANDEM_SAMPLE").and_then(|s|s.parse().ok()).unwrap_or(0);
+            app.prefs.editor.demo(&app.eng.lock().unwrap().set,index,view);
         }
         if let Some(q) = hook("TANDEM_FIND") {
             app.chat.test_find(&q);
@@ -606,14 +613,21 @@ impl eframe::App for App {
         }
         let attention = std::mem::take(&mut e.attention);
         let finished = std::mem::take(&mut e.completed_reply);
-        if !util::design_preview() && !cfg!(test) {
-            if attention && e.set.attention_sound { notifications::chime(true); }
-            else if finished && e.set.completion_sound { notifications::chime(false); }
-        }
         if (attention || finished) && e.set.notify && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         }
-        if std::mem::take(&mut self.prefs.editor.try_chat) { self.page = Page::Chat; }
+        if let Some(view) = self.prefs.editor.open_view.take() {
+            self.page = match view {
+                3 => Page::Usage,
+                4 => { self.prefs.tab=prefs::Tab::Appearance; Page::Prefs }
+                _ => {
+                    self.chat.office.open=false;
+                    self.chat.find.open=false;
+                    self.chat.preview_studio=Some(view==1);
+                    Page::Chat
+                }
+            };
+        }
         scroll::update(&ctx, e.set.middle_scroll);
         self.workspace_view(root, e);
         scroll::paint(&ctx, &self.t);
@@ -660,6 +674,9 @@ impl eframe::App for App {
             self.chat.office.hide();
         }
         self.dialogs(&ctx, e);
+        if let Some(cue) = e.sounds.take(&e.set) && !util::design_preview() && !cfg!(test) {
+            cue.play();
+        }
         if let Some(notifications::Command { title, exe, args, cwd }) = self.prefs.run.take() {
             e.set.term_open = true;
             let a: Vec<&str> = args.iter().map(String::as_str).collect();

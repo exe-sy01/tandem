@@ -37,6 +37,9 @@ pub struct Theme {
     pub code_block: Color32,
     pub scroll_width: f32,
     pub shadow: u8,
+    pub background: u8,
+    pub intensity: u8,
+    pub pattern_color: Color32,
     pub duration: f32,
     pub header: Color32,
     pub inspector: Color32,
@@ -111,6 +114,9 @@ impl Theme {
             code_block: color(p.code_block.unwrap_or(p.panel)),
             scroll_width: p.scroll_width.clamp(4,18) as f32,
             shadow: p.shadow.min(48),
+            background: p.background.min(10),
+            intensity: p.intensity.min(25),
+            pattern_color: color(p.pattern_color.unwrap_or(p.accent)),
             duration: p.duration.clamp(60,500) as f32 / 1000.,
             header: color(p.header.unwrap_or(p.bg)),
             inspector: color(p.inspector.unwrap_or(p.panel)),
@@ -163,6 +169,13 @@ impl Theme {
     pub fn r_small(&self) -> CornerRadius {
         CornerRadius::same((self.radius * 0.7) as u8)
     }
+    /// Critical diagnostics stay red even when the editable status color isn't.
+    pub fn critical(&self, surface: Color32) -> Color32 {
+        let [r,g,b,_]=surface.to_array();
+        if u32::from(r)*299 + u32::from(g)*587 + u32::from(b)*114 > 144000 {
+            Color32::from_rgb(168, 10, 32)
+        } else { Color32::from_rgb(255, 114, 124) }
+    }
     pub fn hover(&self) -> Color32 {
         self.hover_fill
     }
@@ -203,7 +216,7 @@ impl Theme {
             v.code_bg_color = t.raised;
             v.hyperlink_color = t.link;
             v.warn_fg_color = t.warn;
-            v.error_fg_color = t.bad;
+            v.error_fg_color = t.critical(t.bg);
             v.window_stroke = Stroke::new(t.border, t.line);
             v.window_corner_radius = CornerRadius::same((t.radius + 2.0) as u8);
             v.menu_corner_radius = t.r();

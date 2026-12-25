@@ -94,6 +94,7 @@ impl App {
                 .corner_radius(t.r()).outer_margin(Margin::same(7)).inner_margin(Margin::same(3))
         } else { Frame::new().fill(t.bg) };
         CentralPanel::default().frame(canvas).show(root, |ui| {
+            schemes::backdrop(ui, &t, ui.available_rect_before_wrap());
             if self.last_view.as_ref().is_none_or(|(page, id)| *page != self.page || id != &self.cur) {
                 self.last_view = Some((self.page, self.cur.clone()));
                 self.entered = Some(std::time::Instant::now());

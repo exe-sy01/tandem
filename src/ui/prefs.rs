@@ -184,8 +184,8 @@ impl Default for AddMcp {
 fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
     if query.trim().is_empty() { return true; }
     let words = match tab {
-        Tab::Editor => "colors colours theme preview custom import export palette typography radius border agent",
-        Tab::Appearance => "layout motion animations scrolling smooth wheel middle click scale compact width office",
+        Tab::Editor => "colors colours theme preview custom import export palette typography radius border agent background pattern randomise",
+        Tab::Appearance => "theme randomise layout motion animations scrolling smooth wheel middle click scale compact width office",
         Tab::Alerts => "alert audio sound effects flash taskbar attention approval notification completion",
         Tab::General => "update changelog enter thinking commands project terminal shell chat backup",
         Tab::Accounts => "api keys url login providers connection models",
@@ -289,6 +289,8 @@ impl Prefs {
         let editing = ui.input(|i| i.pointer.any_down() || i.pointer.any_released()
             || i.events.iter().any(|ev| !matches!(ev, Event::PointerMoved(_) | Event::MouseMoved(_))));
         let before = editing.then(|| serde_json::to_string(&e.set).unwrap_or_default());
+        let look_before = (editing && self.editor.preview().is_some() && matches!(self.tab,Tab::Appearance|Tab::Fonts))
+            .then(||crate::settings::Look::from_settings(&e.set));
         let fonts_before = (e.set.ui_font.clone(), e.set.code_font.clone(), self.preview.clone());
         CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
             if let Some(entered) = self.entered {
@@ -300,6 +302,10 @@ impl Prefs {
                     self.entered = None;
                 }
             }
+            if self.tab == Tab::Editor {
+                self.editor.show(ui,t,&mut e.set);
+                return;
+            }
             ScrollArea::vertical().id_salt(("prefs", self.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
                 let pad = if ui.available_width() < 620.0 { 16 } else { ((ui.available_width() - 820.) * 0.5).clamp(30., 127.) as i8 };
                 Frame::new().inner_margin(Margin::symmetric(pad, 26)).show(ui, |ui| {
@@ -307,8 +313,8 @@ impl Prefs {
                     match self.tab {
                         Tab::Accounts => self.accounts(ui, t, e),
                         Tab::Defaults => defaults(ui, t, e, &mut self.selected_agent),
-                        Tab::Appearance => appearance(ui, t, e),
-                        Tab::Editor => self.editor.show(ui,t,&mut e.set),
+                        Tab::Appearance => appearance(ui, t, e, &mut self.editor),
+                        Tab::Editor => unreachable!(),
                         Tab::Alerts => alerts(ui,t,&mut e.set),
                         Tab::Fonts => self.fonts(ui, t, e),
                         Tab::Personality => personality(ui, t, e, &mut self.selected_agent),
@@ -322,6 +328,7 @@ impl Prefs {
                 });
             });
         });
+        if let Some(look) = look_before { self.editor.sync(&look,&e.set); }
         if fonts_before != (e.set.ui_font.clone(), e.set.code_font.clone(), self.preview.clone()) {
             self.fonts_dirty = true;
         }
@@ -363,7 +370,7 @@ impl Prefs {
         } else if acc.error == crate::acp::SIGNED_OUT {
             ("Sign in".into(), t.warn)
         } else if !acc.error.is_empty() {
-            ("Needs attention".into(), t.bad)
+            ("Needs attention".into(), t.critical(t.raised))
         } else if a.connection() && e.exe(a).is_some() {
             ("CLI available".into(), t.accent)
         } else if acc.subscription {
@@ -420,7 +427,7 @@ impl Prefs {
                 let used = clis.iter().find(|c| Some(&c.path) == exe.as_ref());
                 let error = &e.account[a.i()].error;
                 if !error.is_empty() && error != crate::acp::SIGNED_OUT {
-                    ui.add(Label::new(txt(error, t, -1.0, t.bad)).wrap());
+                    ui.add(Label::new(txt(error, t, -1.0, t.critical(t.raised))).wrap());
                 }
                 let line = match (&used, &exe) {
                     _ if util::design_preview() => format!("{} · preview", a.program()),
@@ -1556,29 +1563,42 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>
     row(ui, t, "Rounds at most", "", |ui| ui.add(DragValue::new(&mut d.rounds).range(1..=12)));
 }
 
-fn alerts(ui: &mut Ui, t: &Theme, s: &mut crate::settings::Settings) {
-    title(ui, t, "Notifications", "Choose which events can interrupt you. Sounds follow your Windows sound scheme.");
-    card(ui, t, |ui| {
+fn alerts(ui:&mut Ui,t:&Theme,s:&mut crate::settings::Settings) {
+    use crate::sounds::Cue;
+    title(ui,t,"Notifications","Short sounds generated locally. Muting leaves your individual choices intact.");
+    card(ui,t,|ui|{
         ui.set_width(ui.available_width());
-        section(ui,t,"Sounds");
-        for (attention, name, hint, value) in [
-            (true,"Needs attention","Approvals, planning questions and new session requests.", &mut s.attention_sound),
-            (false,"Reply complete","When the last agent in a chat finishes.", &mut s.completion_sound),
-        ] {
-            row(ui, t, name, hint, |ui| {
-                toggle(ui,t,value,name);
-                if plain(ui,t,"Preview").clicked() { super::notifications::chime(attention); }
-            });
-        }
-        ui.separator();
-        section(ui, t, "Windows");
-        row(ui,t,"Flash the taskbar","When Tandem is in the background.",|ui| toggle(ui,t,&mut s.notify,"Flash the taskbar"));
+        row(ui,t,"Mute all sounds","Includes sound previews.",|ui|toggle(ui,t,&mut s.mute_sounds,"Mute all sounds"));
+        row(ui,t,"Flash the taskbar","When Tandem is in the background.",|ui|toggle(ui,t,&mut s.notify,"Flash the taskbar"));
     });
+    for cue in Cue::ALL {
+        match cue {
+            Cue::Provider=>section(ui,t,"Errors"),
+            Cue::Approval=>section(ui,t,"Requests and decisions"),
+            Cue::Update=>section(ui,t,"Activity"),
+            _=>{}
+        }
+        ui.push_id(cue as usize,|ui|{
+            ui.horizontal(|ui|{
+                ui.label(txt(cue.label(),t,0.,t.text));
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    let mut on=cue.enabled(s);
+                    if toggle(ui,t,&mut on,cue.label()).changed() {
+                        s.sound_choices.insert(format!("{cue:?}"),on);
+                    }
+                    if ui.add_enabled_ui(!s.mute_sounds,|ui|plain(ui,t,"Preview")).inner.clicked(){cue.play();}
+                });
+            });
+        });
+    }
 }
 
-fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
+fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine, editor: &mut super::editor::Editor) {
     title(ui, t, "Appearance", "Adjust the workspace for your screen and reading comfort.");
     let s = &mut e.set;
+    section(ui,t,"Theme");
+    editor.selector(ui,t,s);
+    ui.label(txt("Preview a theme here, then apply or discard it. Fine-tune the result in Theme editor.",t,-1.,t.muted));
     section(ui, t, "Workspace");
     row(ui, t, "Layout", "Compact uses a smaller sidebar, header and composer.", |ui| {
         if segmented(ui,t,"workspace-layout",&mut s.compact,&[(false,"Standard",t.accent),(true,"Compact",t.accent)]) {

@@ -286,6 +286,7 @@ impl Engine {
             let _ = std::fs::remove_file(artifact.path());
             return Err("Could not save the artifact to this chat.".into());
         }
+        self.sounds.push(crate::sounds::Cue::Artifact);
         Ok(artifact)
     }
 

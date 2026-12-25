@@ -19,6 +19,7 @@ pub struct Chat {
     #[cfg(all(test, feature = "harness"))]
     pub(super) test_scroll: Option<(Rect, f32, f32)>,
     pub(super) office: super::office::Office,
+    pub(super) preview_studio: Option<bool>,
     pub(super) studio: super::studio::Studio,
     // Offscreen rows provide scroll estimates. Visible rows always measure at the current width.
     heights: HashMap<String, (f32, u64)>,
@@ -201,6 +202,7 @@ impl Chat {
             self.jump = self.restore_offset.is_none();
             self.index(&e.sessions[si].cwd);
         }
+        if let Some(open)=self.preview_studio.take(){self.studio.open=open;}
         e.sessions[si].unread = false;
         let cwd = &e.sessions[si].cwd;
         if self.project.0 != *cwd {
@@ -746,16 +748,18 @@ impl Chat {
                 Popup::menu(&card.inner).show(&mut commands);
                 card.response.container_context_menu(commands);
             }
-            Body::Notice { text, error } => self.notice(ui, t, text, *error),
+            Body::Notice { text, error } => self.notice(ui, t, text, *error, false),
             _ => {}
         }
     }
 
-    fn notice(&self, ui: &mut Ui, t: &Theme, text: &str, error: bool) {
-        let col = if error { t.bad } else { t.muted };
+    fn notice(&self, ui: &mut Ui, t: &Theme, text: &str, error: bool, api: bool) {
+        let col = if error { t.critical(t.bg) } else { t.muted };
+        let source = crate::sounds::source(text).or(api.then_some("API request"));
+        let message = if error && let Some(source)=source {format!("{source}  ·  {text}")}else{text.to_owned()};
         ui.horizontal_top(|ui| {
             ui.label(RichText::new(if error { ic::WARNING_CIRCLE } else { ic::INFO }).size(15.0).color(col));
-            ui.add(Label::new(txt(text, t, -1.0, col)).wrap().selectable(true));
+            ui.add(Label::new(txt(message, t, -1.0, col)).wrap().selectable(true));
         });
     }
 
@@ -1000,7 +1004,7 @@ impl Chat {
                     });
                 }
             }
-            Body::Notice { text, error } => self.notice(ui, t, text, *error),
+            Body::Notice { text, error } => self.notice(ui, t, text, *error, a.api().is_some()),
             Body::Artifact { id, title, kind } => self.artifact(ui, t, id, title, kind),
         }
     }

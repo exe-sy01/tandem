@@ -21,6 +21,7 @@ mod project;
 mod remote;
 mod services;
 mod settings;
+mod sounds;
 mod snap;
 mod store;
 mod svg;
