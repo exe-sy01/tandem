@@ -1,3 +1,9 @@
+## 25 December 2026
+
+- Download and restart opens the verified Windows update automatically once agents are idle. Background installs stay quiet and offer Restart now in Settings.
+- The desktop workspace now uses a monochrome theme, a two-level chat header, clearer sidebar and Studio navigation, and smoother transitions that respect the animation setting.
+- Chat keeps replies below mid-task follow-ups, including in saved conversations. Correction confirmations share one compact line. User messages, agent replies, thinking, commands and teammate messages now have separate visual treatments.
+
 ## 24 December 2026
 
 - Open local images and videos in Tandem from chat, Studio or Files. Use Media → Organise images to copy this chat’s images or images from all chats into one folder without replacing originals.

@@ -28,11 +28,8 @@ pub struct Theme {
     pub compact: bool,
 }
 
-const fn rgb(hex: u32) -> Color32 {
-    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
-}
-pub const ACCENT: Color32 = rgb(0xB4A6FF);
-pub const BACKGROUND: Color32 = rgb(0x14151B);
+pub const ACCENT: Color32 = Color32::from_gray(234);
+pub const BACKGROUND: Color32 = Color32::from_gray(21);
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -43,19 +40,19 @@ impl Theme {
     pub fn new(s: &Settings) -> Self {
         Self {
             bg: BACKGROUND,
-            panel: rgb(0x101116),
-            raised: rgb(0x202129),
-            line: rgb(0x33353F),
-            text: rgb(0xF1F1F6),
-            muted: rgb(0xA1A4B5),
+            panel: Color32::from_gray(13),
+            raised: Color32::from_gray(34),
+            line: Color32::from_gray(54),
+            text: Color32::from_gray(243),
+            muted: Color32::from_gray(171),
             accent: ACCENT,
-            claude: rgb(0xF4AE8A),
-            codex: rgb(0x80DCC6),
-            grok: rgb(0xA4BFFF),
-            cursor: rgb(0xEBA5CF),
-            good: rgb(0x77D6AA),
-            bad: rgb(0xFF8F98),
-            warn: rgb(0xF1C478),
+            claude: Color32::from_gray(238),
+            codex: Color32::from_gray(209),
+            grok: Color32::from_gray(191),
+            cursor: Color32::from_gray(222),
+            good: Color32::from_gray(215),
+            bad: Color32::from_gray(255),
+            warn: Color32::from_gray(230),
             compact: s.compact,
             radius: if s.compact { 7. } else { 11. },
             size: s.font_size,
@@ -70,7 +67,7 @@ impl Theme {
             Agent::Codex => self.codex,
             Agent::Grok => self.grok,
             Agent::Cursor => self.cursor,
-            Agent::GeminiCli => rgb(0x86B4FF),
+            Agent::GeminiCli => Color32::from_gray(203),
             a if a.api().is_some() => self.accent,
             // An agent added later than this list falls back to the accent, rather than crashing.
             other => [self.accent, self.good, self.warn, self.grok, self.claude, self.codex, self.muted, self.codex].get(other.i() - 4).copied().unwrap_or(self.accent),
@@ -88,7 +85,7 @@ impl Theme {
     /// Text that stays readable on a filled colour.
     pub fn on(&self, fill: Color32) -> Color32 {
         let l = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
-        if l > 140.0 { Color32::from_rgb(16, 18, 22) } else { Color32::WHITE }
+        if l > 140.0 { Color32::from_gray(16) } else { Color32::WHITE }
     }
     pub fn tint(&self, col: Color32, t: f32) -> Color32 {
         mix(self.bg, col, t)

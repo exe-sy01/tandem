@@ -86,7 +86,14 @@ impl App {
         } else {
             self.browser.hide(e);
         }
-        CentralPanel::default().frame(Frame::new().fill(t.bg)).show(root, |ui| {
+        // Keep the narrow layout edge-to-edge and reserve the same inset across pages.
+        let inset = !narrow && !t.compact && self.page != Page::Prefs;
+        let canvas = if inset {
+            root.painter().rect_filled(root.available_rect_before_wrap(), 0., t.panel);
+            Frame::new().fill(t.bg).stroke(Stroke::new(1., t.line))
+                .corner_radius(t.r()).outer_margin(Margin::same(7)).inner_margin(Margin::same(3))
+        } else { Frame::new().fill(t.bg) };
+        CentralPanel::default().frame(canvas).show(root, |ui| {
             if self.last_view.as_ref().is_none_or(|(page, id)| *page != self.page || id != &self.cur) {
                 self.last_view = Some((self.page, self.cur.clone()));
                 self.entered = Some(std::time::Instant::now());

@@ -290,7 +290,7 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, e: &mut Engine) -> bool {
             if e.updater.available() {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, t, "Download and install").clicked() {
+                    if primary(ui, t, "Download and restart").clicked() {
                         e.updater.start(ctx, true);
                         close = true;
                     }

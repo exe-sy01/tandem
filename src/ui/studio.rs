@@ -32,6 +32,7 @@ const TABS: [Tab; 8] = [
 pub(super) struct Studio {
     pub open: bool,
     tab: Tab,
+    transition: Option<(Tab, f64)>,
     lead: Option<Agent>,
     helper: Option<String>,
     compare: [Option<String>; 2],
@@ -169,19 +170,23 @@ impl Studio {
             .inner_margin(Margin::symmetric(pad, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.;
+                    ui.spacing_mut().item_spacing.x = 4.;
                     for tab in TABS {
-                        let c = if tab == self.tab { t.accent } else { t.muted };
-                        if ui
-                            .add(
-                                Button::new(txt(format!("{tab:?}"), t, -0.5, c))
-                                    .frame(tab == self.tab)
-                                    .selected(tab == self.tab)
-                                    .min_size(vec2(0., 32.))
-                                    .corner_radius(t.r_small()),
-                            )
-                            .clicked()
-                        {
+                        let active = tab == self.tab;
+                        let label = format!("{tab:?}");
+                        let font = t.b(-1.);
+                        let width = ui.painter().layout_no_wrap(label.clone(), font.clone(), t.text).size().x + 20.;
+                        let (rect, r) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
+                        let k = anim(ui, t, r.id.with("tab"), active);
+                        let h = anim(ui, t, r.id, r.hovered() || r.has_focus());
+                        ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, &label, font, theme::mix(t.muted,t.text,k.max(h)));
+                        if k > 0. {
+                            let line = Rect::from_center_size(rect.center_bottom(), vec2((width - 16.) * k, 2.));
+                            ui.painter().rect_filled(line, 1., t.accent);
+                        }
+                        r.widget_info(|| WidgetInfo::selected(Role::Button, true, active, &label));
+                        if r.clicked() {
                             self.tab = tab;
                         }
                     }
@@ -200,6 +205,19 @@ impl Studio {
                     .id_salt(key)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if t.anim {
+                            let now = ui.input(|i| i.time);
+                            if self.transition.is_none_or(|(tab, _)| tab != self.tab) {
+                                self.transition = Some((self.tab, now));
+                            }
+                            if let Some((_, start)) = self.transition {
+                                let progress = ((now - start) as f32 / 0.18).clamp(0., 1.);
+                                if progress < 1. {
+                                    ui.multiply_opacity(1. - 0.55 * (1. - progress).powi(3));
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
                         ui.add_space(12.);
                         ui.push_id(key, |ui| {
                             ui.set_width(ui.available_width().min(ui.clip_rect().width()));

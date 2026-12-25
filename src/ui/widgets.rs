@@ -7,8 +7,8 @@ pub fn brand_pixels(n: u32) -> image::RgbaImage {
     use resvg::{tiny_skia, usvg};
     const MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
         <g fill="none" stroke-width="10" stroke-linecap="round" transform="rotate(-32 40 40)">
-            <path stroke="#9584f6" d="M46 56 H61 A16 16 0 0 0 61 24 H43 A16 16 0 0 0 27 40"/>
-            <path stroke="#c6bbff" d="M34 24 H19 A16 16 0 0 0 19 56 H37 A16 16 0 0 0 53 40"/>
+            <path stroke="#929292" d="M46 56 H61 A16 16 0 0 0 61 24 H43 A16 16 0 0 0 27 40"/>
+            <path stroke="#f5f5f5" d="M34 24 H19 A16 16 0 0 0 19 56 H37 A16 16 0 0 0 53 40"/>
         </g>
     </svg>"##;
     let tree = usvg::Tree::from_data(MARK, &usvg::Options::default()).expect("built-in mark");
@@ -57,12 +57,13 @@ pub fn icon_on(ui: &mut Ui, t: &Theme, glyph: &str, tip: &str, on: bool) -> Resp
     if ui.is_rect_visible(rect) {
         let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
         let down = anim(ui, t, resp.id.with("pressed"), resp.is_pointer_button_down_on());
-        let fill = if on { t.tint(t.accent, 0.17 + h * 0.08) } else { t.hover().gamma_multiply(h) };
+        let active = anim(ui, t, resp.id.with("active"), on);
+        let fill = mix(t.hover(), t.accent, active).gamma_multiply(h.max(active));
         ui.painter().rect_filled(rect.shrink(1.4 * down), t.r_small(), fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
-        let col = if !ui.is_enabled() { t.muted.gamma_multiply(0.5) } else if on { t.accent } else { mix(t.muted, t.text, h) };
+        let col = if !ui.is_enabled() { t.muted.gamma_multiply(0.5) } else { mix(mix(t.muted, t.text, h), t.on(t.accent), active) };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0 - down), col);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));

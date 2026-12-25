@@ -262,7 +262,7 @@ impl Prefs {
                 }
             }
             ScrollArea::vertical().id_salt(("prefs", self.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-                let pad = if ui.available_width() < 620.0 { 16 } else { 30 };
+                let pad = if ui.available_width() < 620.0 { 16 } else { ((ui.available_width() - 820.) * 0.5).clamp(30., 127.) as i8 };
                 Frame::new().inner_margin(Margin::symmetric(pad, 26)).show(ui, |ui| {
                     ui.set_width(ui.available_width().min(820.0));
                     match self.tab {
@@ -1605,7 +1605,10 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
             action.is_some_and(|label| plain(ui, t, label).clicked())
         });
         if clicked {
-            if e.updater.available() {
+            if e.updater.installed() {
+                e.updater.toggle_restart();
+                ui.ctx().request_repaint();
+            } else if e.updater.available() {
                 *changelog = true;
             } else {
                 e.updater.start(ui.ctx(), false);

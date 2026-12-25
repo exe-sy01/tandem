@@ -210,10 +210,9 @@ fn nav_button(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, hint: &str, sele
     let pressed = anim(ui, t, r.id.with("press"), r.is_pointer_button_down_on());
     let fill = if primary {
         theme::mix(t.accent, Color32::WHITE, hover * 0.14)
-    } else if selected {
-        t.tint(t.accent, 0.16)
     } else {
-        theme::mix(t.panel, t.raised, hover)
+        let active = anim(ui, t, r.id.with("selected"), selected);
+        theme::mix(theme::mix(t.panel, t.raised, hover), t.hover(), active)
     };
     let ink = if primary {
         t.on(fill)
@@ -292,10 +291,15 @@ impl App {
                 self.reveal_chats(e, true);
             }
         }
+        let tools_heading = expanded && !t.compact && ui.available_height() > 460.;
         Panel::bottom("nav-actions").show_separator_line(false).frame(Frame::new().inner_margin(Margin { top: 8, ..Margin::ZERO })).show(
             ui,
             |ui| {
                 ui.separator();
+                if tools_heading {
+                    ui.add_space(5.);
+                    ui.label(RichText::new("   TOOLS").font(t.b(-3.)).color(t.muted));
+                }
                 ui.add_space(3.);
                 if nav_button(ui, &t, ic::STACK, "Workflow", "", self.workflow && expanded, false).clicked() {
                     self.workflow = !(self.workflow && expanded);
@@ -586,8 +590,10 @@ fn chat_row(ui: &Ui, t: &Theme, s: &Session, r: &Response, on: bool) {
     let selected = anim(ui, t, r.id.with("active"), on);
     let bg = theme::mix(t.panel, t.raised, hover * 0.85);
     p.rect_filled(rect, t.r_small(), theme::mix(bg, t.tint(t.accent, 0.145), selected));
+    let mark = rect.left_center() + vec2(17., 0.);
+    p.text(mark, Align2::CENTER_CENTER, ic::CHAT_CIRCLE, t.f(0.), theme::mix(t.muted, t.text, selected));
     if selected > 0.0 {
-        p.rect_filled(Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(3., 16. * selected)), 2., t.accent);
+        p.circle_filled(mark, 2.0 * selected, t.accent);
     }
     let c = rect.right_center() - vec2(11., 0.);
     let mut right = c.x;
@@ -608,7 +614,7 @@ fn chat_row(ui: &Ui, t: &Theme, s: &Session, r: &Response, on: bool) {
     } else {
         right = p.text(c, Align2::RIGHT_CENTER, util::ago(s.updated), t.f(-3.), t.muted).left();
     }
-    let x = rect.left() + 17.;
+    let x = rect.left() + 33.;
     let ink = if on || s.unread { t.text } else { theme::mix(t.muted, t.text, 0.56 + hover * 0.44) };
     clipped(ui, &s.title, pos2(x, c.y), right - x - 7., if on || s.unread { t.b(-0.5) } else { t.f(-0.5) }, ink);
 }

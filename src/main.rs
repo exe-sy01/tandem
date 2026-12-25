@@ -41,6 +41,8 @@ fn main() -> eframe::Result {
         hub::bridge_main();
         return Ok(());
     }
+    #[cfg(windows)]
+    updater::wait_for_previous_instance();
     let set = settings::Settings::load();
     // Scanning installed fonts takes a moment, and startup needs it.
     let warm = std::thread::spawn(|| {

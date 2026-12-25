@@ -539,8 +539,20 @@ impl eframe::App for App {
         let mut g = arc.lock().unwrap();
         let e: &mut Engine = &mut g;
         #[cfg(windows)]
-        if let Some((message, error)) = e.updater.poll() {
-            e.toast(message, error);
+        {
+            if let Some((message, error)) = e.updater.poll() {
+                e.toast(message, error);
+            }
+            if !self.closing && e.updater.restart_pending() && !e.sessions.iter().any(|s| s.any_busy()) {
+                match e.updater.launch_update() {
+                    Ok(()) => {
+                        self.closing = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
+                    Err(err) => e.toast(format!("Could not restart Tandem · {err}"), true),
+                }
+            }
         }
         crate::remote::sync(&arc, e.set.remote_on && !util::design_preview(), e.set.remote_port);
         #[cfg(windows)]

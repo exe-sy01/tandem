@@ -3,7 +3,7 @@ use super::*;
 
 impl Chat {
     pub(super) fn masthead(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
-        let gutter = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 20 };
+        let gutter = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 10 };
         Panel::top("conversation-heading")
             .exact_size(if t.compact { 40. } else { 56. })
             .show_separator_line(true)
@@ -12,6 +12,8 @@ impl Chat {
                 // Lay out the tools first. Even an unbroken title cannot push them out of reach.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = if t.compact || ui.available_width() < 325. { 1. } else { 4. };
+                    let tools = ui.available_rect_before_wrap();
+                    let rail = ui.painter().add(Shape::Noop);
                     let expanded = !e.set.tools_collapsed;
                     let amount = anim(ui,t,ui.scope_id().with("chat-tools"),expanded);
                     let overflow = ui.available_width() < 260.;
@@ -36,24 +38,30 @@ impl Chat {
                     if icon(ui,t,ic::IMAGE,"Media · View images and videos or organise images").clicked(){
                         crate::ui::gallery::request(ui.ctx(),None);
                     }
+                    if !t.compact {
+                        let left = ui.available_rect_before_wrap().right();
+                        let rect = Rect::from_min_max(pos2(left, tools.center().y - 18.), pos2(tools.right()+4., tools.center().y + 18.));
+                        ui.painter().set(rail, Shape::rect_filled(rect, t.r(), t.panel));
+                    }
                     ui.add_space(if t.compact { 3. } else { 8. });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;
                         let s = &e.sessions[si];
                         let width = ui.available_width();
-                        if width > 360.0 && let Some(name) = &self.project.1 {
-                            ui.scope(|ui| {
-                                ui.set_max_width((width * 0.36).min(230.0));
+                        let tip = if self.project.1.is_some() { format!("{}\n{}", s.title, s.cwd) } else { s.title.clone() };
+                        if !t.compact && width > 160. && t.size <= 18. && let Some(name) = &self.project.1 {
+                            ui.allocate_ui_with_layout(vec2(width, 2.*t.size + 9.), Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.;
                                 let place = format!("{}  {name}", ic::FOLDER_SIMPLE);
-                                let r = ui.add(Label::new(txt(place, t, -1.0, t.muted)).truncate().sense(Sense::click()));
+                                let r = ui.add(Label::new(txt(place, t, -2.5, t.muted)).truncate().sense(Sense::click()));
                                 if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&s.cwd).clicked() {
                                     let _ = open::that(&s.cwd);
                                 }
+                                ui.add(Label::new(strong(&s.title, t, 1.)).truncate()).on_hover_text(tip);
                             });
-                            ui.label(RichText::new(ic::CARET_RIGHT).size(12.0).color(t.muted));
+                        } else if width > 12. {
+                            ui.add(Label::new(strong(&s.title, t, 0.)).truncate()).on_hover_text(tip);
                         }
-                        let tip = if self.project.1.is_some() { format!("{}\n{}", s.title, s.cwd) } else { s.title.clone() };
-                        ui.add(Label::new(strong(&s.title, t, if t.compact { 0. } else { 1. })).truncate()).on_hover_text(tip);
                     });
                 });
             });
