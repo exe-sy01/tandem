@@ -37,6 +37,159 @@ impl Personality {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Palette {
+    pub bg: [u8; 3],
+    pub panel: [u8; 3],
+    pub raised: [u8; 3],
+    pub line: [u8; 3],
+    pub text: [u8; 3],
+    pub muted: [u8; 3],
+    pub accent: [u8; 3],
+    pub good: [u8; 3],
+    pub bad: [u8; 3],
+    pub warn: [u8; 3],
+    pub bubble: [u8; 3],
+    pub thinking: [u8; 3],
+    pub command: [u8; 3],
+    pub peer: [u8; 3],
+    pub header: Option<[u8;3]>,
+    pub inspector: Option<[u8;3]>,
+    pub composer: Option<[u8;3]>,
+    pub field: Option<[u8;3]>,
+    pub button: Option<[u8;3]>,
+    pub hover_fill: Option<[u8;3]>,
+    pub selection: Option<[u8;3]>,
+    pub link: Option<[u8;3]>,
+    pub focus: Option<[u8;3]>,
+    pub caret: Option<[u8;3]>,
+    pub popup: Option<[u8;3]>,
+    pub terminal: Option<[u8;3]>,
+    pub terminal_text: Option<[u8;3]>,
+    pub agent_text: Option<[u8;3]>,
+    pub user_text: Option<[u8;3]>,
+    pub thinking_ink: Option<[u8;3]>,
+    pub command_ink: Option<[u8;3]>,
+    pub peer_ink: Option<[u8;3]>,
+    pub rail: Option<[u8;3]>,
+    pub active_nav: Option<[u8;3]>,
+    pub inline_code: Option<[u8;3]>,
+    pub code_ink: Option<[u8;3]>,
+    pub scrollbar: Option<[u8;3]>,
+    pub actions: Option<[u8;3]>,
+    pub ansi: [Option<[u8;3]>;16],
+    pub syntax: u8,
+    pub code_block: Option<[u8;3]>,
+    pub scroll_width: u8,
+    pub shadow: u8,
+    pub background: u8,
+    pub intensity: u8,
+    pub pattern_color: Option<[u8;3]>,
+    pub duration: u16,
+    pub row_height: u8,
+    pub bubble_width: u8,
+    pub nav_gap: u8,
+    pub border: u8,
+    pub agents: [Option<[u8; 3]>; N],
+    pub radius: u8,
+    pub spacing: u8,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            bg: [21; 3],
+            panel: [13; 3],
+            raised: [34; 3],
+            line: [54; 3],
+            text: [243; 3],
+            muted: [171; 3],
+            accent: [234; 3],
+            good: [215; 3],
+            bad: [255; 3],
+            warn: [230; 3],
+            bubble: [57; 3],
+            thinking: [34; 3],
+            command: [13; 3],
+            peer: [31; 3],
+            header: None,
+            inspector: None,
+            composer: None,
+            field: None,
+            button: None,
+            hover_fill: None,
+            selection: None,
+            link: None,
+            focus: None,
+            caret: None,
+            popup: None,
+            terminal: None,
+            terminal_text: None,
+            agent_text: None,
+            user_text: None,
+            thinking_ink: None,
+            command_ink: None,
+            peer_ink: None,
+            rail: None,
+            active_nav: None,
+            inline_code: None,
+            code_ink: None,
+            scrollbar: None,
+            actions: None,
+            ansi: [None;16], syntax: 0, code_block: None, scroll_width: 8, shadow: 20,
+            background: 0, intensity: 8, pattern_color: None,
+            duration: 175, row_height: 36, bubble_width: 82, nav_gap: 7, border: 1,
+            agents: [None; N],
+            radius: 11,
+            spacing: 8,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub palette: Palette,
+    pub ui_font: String,
+    pub code_font: String,
+    pub font_size: f32,
+    pub code_size: f32,
+    pub chat_width: f32,
+    pub compact: bool,
+    pub animations: bool,
+    pub smooth_scroll: bool,
+}
+impl Default for Look {
+    fn default() -> Self { Self::from_settings(&Settings::default()) }
+}
+impl Look {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self { palette: s.palette.clone(), ui_font: s.ui_font.clone(), code_font: s.code_font.clone(),
+            font_size: s.font_size, code_size: s.code_size, chat_width: s.chat_width,
+            compact: s.compact, animations: s.animations, smooth_scroll: s.smooth_scroll }
+    }
+    pub fn apply(&self, s: &mut Settings) {
+        s.palette.clone_from(&self.palette);
+        s.ui_font.clone_from(&self.ui_font);
+        s.code_font.clone_from(&self.code_font);
+        s.font_size = self.font_size.clamp(11.,20.);
+        s.code_size = self.code_size.clamp(10.,20.);
+        s.chat_width = self.chat_width.clamp(560.,1400.);
+        s.compact = self.compact;
+        s.animations = self.animations;
+        s.smooth_scroll = self.smooth_scroll;
+    }
+}
+
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ReadingState {
+    pub offset: Option<f32>,
+    pub expanded: std::collections::HashSet<String>,
+    pub pins_open: bool,
+}
+
 /// One entry per agent, however many there were when it was saved.
 pub(crate) fn each<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<[T; N], D::Error> {
     let mut v = Vec::<T>::deserialize(d)?.into_iter();
@@ -61,6 +214,18 @@ pub struct Settings {
     pub compact: bool,
     pub tools_collapsed: bool,
     pub animations: bool,
+    pub smooth_scroll: bool,
+    pub middle_scroll: bool,
+    pub bot_tunnel: bool,
+    pub bot_policy: crate::grok_bots::Policy,
+    pub mute_sounds: bool,
+    pub sound_choices: std::collections::BTreeMap<String,bool>,
+    pub attention_sound: bool,
+    pub completion_sound: bool,
+    pub palette: Palette,
+    pub themes: std::collections::BTreeMap<String, Look>,
+    pub reading: std::collections::HashMap<String, ReadingState>,
+    pub collapsed_projects: std::collections::HashSet<String>,
     pub offer_office: bool,
 
     pub defaults: SessionCfg,
@@ -79,7 +244,10 @@ pub struct Settings {
     pub connection_personas: [Personality; N - 4],
     pub enabled_connections: Vec<Agent>,
     pub api_text_only: Vec<Agent>,
+    pub custom_api_urls: [String; 2],
     /// Direct API providers for which terminal commands are disabled.
+    pub anthropic_cache_off: bool,
+    pub anthropic_credits: Option<crate::billing::Credits>,
     pub api_terminal_off: Vec<Agent>,
     /// One argument per line, for an additional stdio ACP provider.
     pub custom_acp_args: String,
@@ -148,6 +316,17 @@ impl Default for Settings {
             compact: false,
             tools_collapsed: false,
             animations: true,
+            smooth_scroll: true,
+            middle_scroll: true,
+            bot_tunnel: true,
+            bot_policy: Default::default(),
+            mute_sounds: false, sound_choices: Default::default(),
+            attention_sound: true,
+            completion_sound: false,
+            palette: Palette::default(),
+            themes: Default::default(),
+            reading: Default::default(),
+            collapsed_projects: Default::default(),
             offer_office: true,
             defaults: SessionCfg::default(),
             persona_claude: Personality::default(),
@@ -163,6 +342,9 @@ impl Default for Settings {
             connection_personas: Default::default(),
             enabled_connections: vec![],
             api_text_only: vec![],
+            custom_api_urls: Default::default(),
+            anthropic_cache_off: false,
+            anthropic_credits: None,
             api_terminal_off: vec![],
             custom_acp_args: String::new(),
             off: vec![],

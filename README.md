@@ -30,7 +30,21 @@ Open **Studio** beside the Office eye in a conversation. The composer, approvals
 - **Design** compares published artifacts. Ask the team for two PNG, SVG or Markdown options. Choose versions, reference them in feedback and add it to the composer. Review the draft before sending. Move unsent feedback to the composer before changing chats.
 - **Terminal** shows up to 100 reported commands from the chat. Some providers only report output on completion. **Ctrl+J** toggles your own interactive shell. **Review** links to project checks and changes and shows recorded results and recent tool diffs.
 
+- **Sessions** lists local Claude Code registrations on Windows, including Claude Desktop sessions with a registered inbox. Select a row to compare launch permissions and prepare a message for Claude in the composer. Review the recipient before sending. A mismatch is advisory and the displayed tool result does not confirm that someone read the message.
+
 ### Blender scene preview
+
+Open **Studio → Blender** to replay mesh changes. New Blender processes launched with Tandem’s agent environment record in the background, including headless jobs. The chat does not have to stay open. For existing MCP windows or shells that discard the environment, Tandem instructs the model to use a scoped Python helper. Those recordings depend on the agent following the instruction. Unrelated desktop sessions and jobs already running before the update cannot be recorded retroactively.
+
+Use **Replay**, drag the timeline, change speed from 0.25× to 16× or pin a stage to compare it with another. Drag to orbit. **Live** follows the latest job. The playback shows sampled mesh updates and approximate active material colors. Direct Python edits may appear together when Blender updates the scene. Dense meshes use bounds. For lighting and textures, switch to **Watch source**.
+
+Use **Pause recording** for this chat or **Recordings folder** to manage local snapshots. Recording stops at 2,000 stages per job or a 512 MiB storage budget per chat, checked when a job starts and as it writes. Simultaneous jobs can exceed the shared budget. Move old takes out of the folder before starting a new job if the budget is full. The manual sources below poll while visible and reset when changing chats.
+
+- **Watch MCP viewport** requests screenshots from the local Blender MCP add-on (default port 9876). Start its server in a Blender window with a 3D viewport and ask the agent to work in that instance. A separate background job has no visible viewport.
+- **Watch .blend file** inspects a trusted file on each save using a separate background Blender installation under Program Files with auto-execution disabled. **Watch render folder** follows the newest PNG, JPEG or WebP directly inside the selected folder, including updates to the same file.
+- **Headless checkpoints** creates a temporary mesh exporter. Copy the instructions into the local agent’s chat before it runs its modeling script. Each call publishes the latest mesh state. Stop watching to remove the helper. For jobs already running, follow their saved files or renders.
+
+For a manual connection without MCP, use the console bridge below.
 
 Choose **Studio → Blender → Copy Blender connection**. In the intended scene, press **Shift+F4** over a Blender editor and paste the command into the Python Console. Press Enter, then **Shift+F5** to return to the 3D viewport. The command runs the bundled [bridge](src/ui/studio/bridge.py) with a private local folder for the preview. It reads visible mesh geometry, names and transforms and writes snapshots locally. It does not save the scene or send geometry to a model.
 
@@ -47,9 +61,11 @@ Choose **Game development** beside Talk and Code in the composer. On narrow layo
 - **Assets** starts with existing project content. Agents can search for free resources and check the original license, attribution, redistribution and engine compatibility. The mode grants no new file, terminal or purchasing permissions.
 - **Skills** includes game disciplines even before the project has an engine manifest. Existing skill modes, sharing and project exclusions still apply.
 
-### Audio and video previews
+### Local media gallery
 
-In **Game development** mode, open the inspector and choose **Files → Media**, or select a media file in the tree. Press **Play** to start. You can pause, scrub, loop, adjust the player volume and reload an updated export. Leaving the player stops playback. Desktop playback uses an isolated instance of Chrome or Edge.
+In any desktop chat, choose the picture icon in the toolbar or **Files → Media**. Click an attached image, a Studio image preview or a local clip to view it inside Tandem. Use **Open file** for other local media. Scroll to zoom images, drag to pan and double-click to fit. Use the arrow keys to browse and Esc to close. Video and audio playback uses an isolated instance of Chrome or Edge. Press **Play** to start, scrub, loop or adjust the volume. Leaving the viewer stops playback.
+
+Choose **This chat** or **All chats**, click **Organise images** and select a destination. Tandem copies image attachments and published image artifacts into a **Tandem Images** folder. Originals stay in place. A repeat export skips matching files and numbers conflicting names. The organiser skips missing files and does not download remote links.
 
 Ask an agent to share a sound effect, music track or gameplay recording with `send_media`. Tandem keeps a copy of a project clip up to 128 MiB and shows a preview button in the conversation. Paired phones can load those previews while Game development is enabled. A phone downloads the clip when you open the preview. Playback depends on device codecs. Try WAV or MP3 for audio and MP4 or WebM for video. Export engine-specific assets first.
 
@@ -81,7 +97,9 @@ quota before integrating it.
 
 ## Model connections
 
-In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI or Fireworks AI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager (or Secret Service via `secret-tool` on Linux) or set the environment variable shown in the form. A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
+In **Settings → Accounts → Direct provider API**, select OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Together AI, Fireworks AI or JailbrokenAI. Tandem fills in the endpoint and authentication format. Save a key in Windows Credential Manager or set the environment variable shown in the form (Secret Service via `secret-tool` on Linux). A saved key takes precedence. **Forget saved key** clears that provider’s vault entry. **Refresh models** loads the provider’s catalog. Choose a chat-capable model for your account or enter its exact ID.
+
+**JailbrokenAI** uses `https://jailbrokenai.net/v1` and its own key (`JAILBROKENAI_API_KEY`). For other OpenAI-compatible servers, select **Custom API** or **Custom API 2**, enter the HTTPS base URL including its API prefix and click **Save URL**. HTTP is accepted on loopback. Tandem appends `/models` and `/chat/completions`. Save the key for that URL, choose the model and enable **Available in chat**. Custom credentials are stored separately by slot and URL. Changing a slot changes where future requests from existing chats go. Only use a server you trust with the conversation and any shared files.
 
 In a chat, use the sliders button in the composer to open model controls. **API provider** selects the provider and its adjacent model control. Each provider retains its model selection. Use the team picker to target multiple providers. Requests go directly to the selected provider. Direct connections support conversation history, images for supported models, planning questions, artifacts, and Tandem tools. Turn off **Send Tandem tools with requests** for models that only accept text or images. Replies appear after each provider response. In **Code** mode, tool-enabled direct API models can list project folders and read, create and edit UTF-8 text files up to 512 KiB. File contents read by the model are sent to its provider. The file tools cannot delete files.
 
@@ -111,7 +129,7 @@ New sessions start in Chat mode with fresh conversation history. They retain the
 
 ### Phone chat and screenshots
 
-Open **Settings → Phone**, enable phone control and pair on a trusted network. Use the image button in the phone composer to preview, remove or send up to four photos per message. Captions are optional. Tandem prepares a PNG or JPEG copy on the phone before uploading. Choose an image-capable model to discuss it. The recipient button opens the team list with model, permissions, activity and skills.
+Open **Settings → Phone**, enable phone control and pair on a trusted network. Use the image button in the phone composer to preview, remove or send photos. Captions are optional. Tandem prepares PNG or JPEG copies on the phone before uploading. There is no fixed photo count. The prepared images must fit within 12 MiB per message. Choose an image-capable model to discuss them. The recipient button opens the team list with model, permissions, activity and skills.
 
 Ask a tool-enabled agent to show you a screenshot. It can use `send_screenshot` with a project-relative PNG or JPEG, or `browser_send_screenshot` for a verified tab in Tandem’s browser when browser tools are enabled. The project tool accepts images up to 24 MiB, 16 megapixels and 8192 pixels per side. Capturing a game or a desktop app requires the agent to have a way to save a screenshot in the project.
 
@@ -293,7 +311,15 @@ On Windows, chats and settings live in `%APPDATA%\Tandem`. On Linux, Tandem foll
 
 Choose **Standard** or **Compact** in **Settings → Appearance**. Use the chat header chevron to show or hide the toolbar. Very narrow chats put the tools in the three-dot menu.
 
-Hover over a notification to keep it visible. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
+Notifications fade out automatically after five seconds. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
+
+### Direct API spending and prompt caching
+
+Replies and Usage show costs in USD for direct API calls, including tool rounds and subagents. Usage combines all recorded providers on this installation. A tilde marks estimates. Net cache savings compare the same token counts at standard uncached rates with the price after read discounts and write premiums. A negative difference appears as extra cache cost. The comparison count excludes older entries without enough data. Unknown prices remain unavailable and do not count as free requests.
+
+Tandem uses [OpenRouter charges](https://openrouter.ai/docs/guides/guides/usage-accounting) and [xAI billed ticks](https://docs.grok.com/developers/cost-tracking) when returned. Otherwise supported models use paid standard token rates. Free tiers, provider discounts, nonstandard service tiers, DeepSeek holiday exceptions, routing, tool fees, disconnected calls and price changes can make invoices differ. Model coverage varies by provider. Rates reviewed 23 December 2026 from [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI](https://developers.openai.com/api/docs/pricing), [Google](https://ai.google.dev/gemini-api/docs/pricing), [xAI](https://docs.x.ai/developers/models/grok-4.7), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), [Mistral](https://docs.mistral.ai/inference/pricing), [Groq](https://console.groq.com/docs/models), [Together](https://docs.together.ai/docs/serverless/models) and [Fireworks](https://fireworks.ai/pricing).
+
+Settings → Accounts → Anthropic API has a prompt caching switch, enabled by default. Eligible repeated prompts use the [five-minute cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). In Usage, enter the current balance from [Claude Billing](https://platform.claude.com/spending/billing). The estimate subtracts subsequent Anthropic costs only. Reset it after other activity or account changes.
 
 ### Windows updates
 

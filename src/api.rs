@@ -4,16 +4,17 @@ use serde_json::{Value, json};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
+#[derive(Clone)]
 pub struct Provider {
     pub agent: Agent,
     pub name: &'static str,
-    pub base: &'static str,
+    pub base: std::borrow::Cow<'static, str>,
     pub env: &'static str,
 }
 
 macro_rules! provider {
     ($id:ident, $name:literal, $url:literal, $env:literal) => {
-        Provider { agent: Agent::$id, name: $name, base: $url, env: $env }
+        Provider { agent: Agent::$id, name: $name, base: std::borrow::Cow::Borrowed($url), env: $env }
     };
 }
 
@@ -28,10 +29,13 @@ pub const PROVIDERS: &[Provider] = &[
     provider!(OpenRouter, "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     provider!(Together, "Together AI", "https://api.together.ai/v1", "TOGETHER_API_KEY"),
     provider!(Fireworks, "Fireworks AI", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY"),
+    provider!(JailbrokenAI, "JailbrokenAI", "https://jailbrokenai.net/v1", "JAILBROKENAI_API_KEY"),
+    provider!(CustomApi, "Custom API", "", "CUSTOM_API"),
+    provider!(CustomApi2, "Custom API 2", "", "CUSTOM_API_2"),
 ];
 
 #[cfg(windows)]
-mod vault {
+pub(crate) mod vault {
     use windows_sys::Win32::Security::Credentials::*;
     fn target(name: &str) -> Vec<u16> {
         format!("Tandem/API/{name}").encode_utf16().chain(Some(0)).collect()
@@ -184,7 +188,7 @@ pub fn save_key(p: &Provider, key: &str) -> Result<(), String> {
     }
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     {
-        vault::write(p.env, key)
+        vault::write(&p.credential()?, key)
     }
     #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
@@ -194,7 +198,7 @@ pub fn save_key(p: &Provider, key: &str) -> Result<(), String> {
 pub fn remove_key(p: &Provider) -> Result<(), String> {
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     {
-        vault::remove(p.env)
+        vault::remove(&p.credential()?)
     }
     #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
@@ -206,8 +210,11 @@ pub fn has_key(p: &Provider) -> bool {
 }
 fn key(p: &Provider) -> Result<String, String> {
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-    if let Some(v) = vault::read(p.env) {
+    if let Some(v) = vault::read(&p.credential()?) {
         return Ok(v);
+    }
+    if p.slot().is_some() {
+        return Err(format!("Save the URL and key for {} in Settings › Accounts.", p.name));
     }
     std::env::var(p.env)
         .ok()
@@ -215,7 +222,7 @@ fn key(p: &Provider) -> Result<String, String> {
         .ok_or_else(|| format!("Add a key for {} in Settings › Accounts, or set {}.", p.name, p.env))
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("HTTP runtime"))
 }
@@ -229,7 +236,54 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|err| err.to_string())
 }
 
+pub fn normalize_base(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let invalid = "Enter an HTTPS base URL without credentials, a query or a fragment. HTTP is allowed on localhost.";
+    let url = reqwest::Url::parse(input).map_err(|_| invalid)?;
+    let local = match url.host_str() {
+        Some("localhost" | "[::1]") => true,
+        Some(host) => host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+        None => return Err(invalid.into()),
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+        || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || input.contains(char::is_whitespace) || input.contains('\\') || !input.contains("://") {
+        return Err(invalid.into());
+    }
+    let base = url.as_str().trim_end_matches('/');
+    if base.ends_with("/chat/completions") || base.ends_with("/models") {
+        return Err("Use the base URL only. Tandem adds /models and /chat/completions.".into());
+    }
+    Ok(base.to_owned())
+}
+
 impl Provider {
+    pub fn slot(&self) -> Option<usize> {
+        match self.agent {
+            Agent::CustomApi => Some(0),
+            Agent::CustomApi2 => Some(1),
+            _ => None,
+        }
+    }
+
+    // Snapshot the destination once for model discovery or an entire turn, including helpers.
+    pub fn configured(&self, settings: &crate::settings::Settings) -> Self {
+        let mut p = self.clone();
+        if let Some(i) = self.slot() {
+            p.base = normalize_base(&settings.custom_api_urls[i]).unwrap_or_default().into();
+        }
+        p
+    }
+
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    fn credential(&self) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        if self.slot().is_none() { return Ok(self.env.into()); }
+        let base = normalize_base(&self.base)?;
+        Ok(format!("{}/{:x}", self.env, Sha256::digest(base.as_bytes())))
+    }
+
     fn anthropic(&self) -> bool {
         self.agent == Agent::Anthropic
     }
@@ -260,10 +314,10 @@ impl Provider {
     }
 }
 
-pub fn list(p: &'static Provider, tx: mpsc::Sender<Msg>) {
+pub fn list(p: Provider, tx: mpsc::Sender<Msg>) {
     runtime().spawn(async move {
         let result = async {
-            let response = p.request(&client()?, &key(p)?, "models", None).await?;
+            let response = p.request(&client()?, &key(&p)?, "models", None).await?;
             let mut rows: Vec<_> = response["data"]
                 .as_array()
                 .into_iter()
@@ -280,14 +334,7 @@ pub fn list(p: &'static Provider, tx: mpsc::Sender<Msg>) {
             Ok(rows)
         }
         .await;
-        match result {
-            Ok(rows) => {
-                let _ = tx.send(Msg::Global(Global::Models(p.agent, rows)));
-            }
-            Err(error) => {
-                let _ = tx.send(Msg::Global(Global::Toast(error, true)));
-            }
-        }
+        let _ = tx.send(Msg::Global(Global::ApiModels(p.agent, p.base.into_owned(), result)));
     });
 }
 
@@ -336,7 +383,8 @@ pub fn analysis_tool() -> Value {
 }
 
 pub struct Turn {
-    pub provider: &'static Provider,
+    pub cache: bool,
+    pub provider: Provider,
     pub model: String,
     pub system: String,
     pub history: Vec<Value>,
@@ -353,7 +401,7 @@ impl Turn {
         if self.model.trim().is_empty() {
             return Err(format!("Select a model for {} in Settings › Accounts or in the composer.", self.provider.name));
         }
-        let key = key(self.provider)?;
+        let key = key(&self.provider)?;
         Ok(Task(runtime().spawn(async move {
             self.event(Ev::TurnStarted(String::new()));
             let error = self.run_http(&key).await.err();
@@ -363,13 +411,10 @@ impl Turn {
     fn event(&self, ev: Ev) {
         let _ = self.tx.send(Msg::Agent { session: self.session.clone(), agent: self.provider.agent, run: self.run, ev });
     }
-    fn usage(&self, u: &Value) {
-        self.event(Ev::Spent {
-            model: self.model.clone(),
-            input: u["input_tokens"].as_u64().or(u["prompt_tokens"].as_u64()).unwrap_or(0),
-            output: u["output_tokens"].as_u64().or(u["completion_tokens"].as_u64()).unwrap_or(0),
-            cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()).unwrap_or(0),
-        });
+    fn usage(&self, response: &Value) {
+        let model = response["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(&self.model);
+        let usage = crate::billing::Usage::from_api(self.provider.agent,model,response);
+        self.event(Ev::ApiSpend(model.into(),usage));
     }
 
     async fn analyze(&self, client: &reqwest::Client, key: &str, args: &Value, remaining: &mut usize) -> Value {
@@ -390,12 +435,14 @@ impl Turn {
             let anthropic = self.provider.anthropic();
             let user = json!({"role":"user","content":brief});
             let (path, body) = if anthropic {
-                ("messages", json!({"model":self.model,"system":system,"messages":[user],"max_tokens":2048}))
+                let mut body = json!({"model":self.model,"system":system,"messages":[user],"max_tokens":2048});
+                if self.cache { body["cache_control"] = json!({"type":"ephemeral"}); }
+                ("messages",body)
             } else {
                 ("chat/completions", json!({"model":self.model,"messages":[{"role":"system","content":system},user]}))
             };
             let result = self.provider.request(client, key, path, Some(body)).await.and_then(|v| {
-                self.usage(&v["usage"]);
+                self.usage(&v);
                 let (text, calls, _) = parse_reply(&v, anthropic)?;
                 if !calls.is_empty() { return Err("Subagents cannot call tools".into()); }
                 Ok(crate::util::clip(&text, 6000))
@@ -446,10 +493,18 @@ impl Turn {
             if anthropic {
                 body["system"] = json!(self.system);
                 body["max_tokens"] = json!(4096);
+                if self.cache {
+                    // Automatic breakpoint follows the conversation across tool rounds.
+                    body["cache_control"] = json!({"type":"ephemeral"});
+                    if !self.system.is_empty() {
+                        // Preserve a reusable prefix even if the user message changes.
+                        body["system"] = json!([{"type":"text","text":self.system,"cache_control":{"type":"ephemeral"}}]);
+                    }
+                }
             }
             let v = self.provider.request(&client, key, if anthropic { "messages" } else { "chat/completions" }, Some(body)).await?;
+            self.usage(&v);
             let (text, calls, assistant) = parse_reply(&v, anthropic)?;
-            self.usage(&v["usage"]);
             if !text.is_empty() {
                 self.event(Ev::TextDone { id: uuid::Uuid::new_v4().to_string(), text });
             }

@@ -1,4 +1,11 @@
+#[path = "camera.rs"]
+mod camera;
 use super::*;
+use camera::Camera;
+#[path = "playback.rs"]
+mod playback;
+#[path = "watch.rs"]
+mod watch;
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
@@ -9,6 +16,7 @@ use std::{
 
 #[derive(Deserialize)]
 struct Object {
+    color: Option<[u8; 3]>,
     name: String,
     points: Vec<[f32; 3]>,
     faces: Vec<Vec<usize>>,
@@ -48,7 +56,9 @@ impl Link {
     }
     fn command(&self) -> String {
         let path = serde_json::to_string(&self.folder.to_string_lossy()).unwrap();
-        let src = include_str!("bridge.py").replace("__TANDEM_FOLDER__", &path);
+        let src = include_str!("bridge.py")
+            .replace("__TANDEM_ONESHOT__", "False")
+            .replace("__TANDEM_FOLDER__", &path);
         format!("exec({}, {{}})", serde_json::to_string(&src).unwrap())
     }
     fn poll(&mut self) -> std::io::Result<Option<Scene>> {
@@ -88,18 +98,45 @@ impl Link {
 }
 #[derive(Default)]
 pub(super) struct Preview {
+    player: playback::Player,
+    watch: watch::Watch,
     link: Option<Link>,
     history: VecDeque<(usize, Scene)>,
     seq: usize,
     pinned: Option<usize>,
-    orbit: Vec2,
-    zoom: f32,
+    camera: Camera,
     selected: Option<String>,
     error: String,
 }
 impl Preview {
-    pub(super) fn show(&mut self, ui: &mut Ui, t: &Theme) {
+    pub(super) fn show(&mut self, ui: &mut Ui, t: &Theme, session: &Session) {
+        if self.player.show(ui, t, &session.id) {
+            return;
+        }
         heading(ui, t, "Blender preview");
+        if let Some(item) = session.items.iter().rev().take(200).find(|it| {
+            matches!(&it.body,Body::Tool{name,title,..} if name.to_ascii_lowercase().contains("blender") || title.to_ascii_lowercase().contains("blender"))
+        }) {
+            hint(ui,t,format!("Recent tool  ·  {}  ·  {}",stamp(item.ts),event(item).unwrap_or_default()));
+        }
+        let watching = self.watch.active();
+        if self.watch.controls(ui, t, &session.cwd).is_some() || (watching && !self.watch.active())
+        {
+            self.link = None;
+            self.history.clear();
+            self.seq = 0;
+            self.pinned = None;
+            self.selected = None;
+            self.error.clear();
+        }
+        if !self.watch.active() && self.link.is_none() {
+            hint(
+                ui,
+                t,
+                "MCP shows the add-on’s 3D view. For background jobs, follow a trusted .blend file on save or the newest PNG, JPEG or WebP in a render folder.",
+            );
+        }
+        ui.add_space(8.);
         #[cfg(feature = "harness")]
         if self.seq == 0
             && util::design_preview()
@@ -110,7 +147,18 @@ impl Preview {
             self.seq = 1;
             self.history.push_back((1, scene));
         }
-        if let Some(link) = &mut self.link {
+        if self.watch.active() {
+            if let Some(scene) = self.watch.show(ui, t) {
+                self.seq += 1;
+                self.history.push_back((self.seq, scene));
+                if self.history.len() > 6 {
+                    self.history.pop_front();
+                }
+            }
+            if self.history.is_empty() {
+                return;
+            }
+        } else if let Some(link) = &mut self.link {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             match link.poll() {
                 Ok(Some(scene)) => {
@@ -203,34 +251,15 @@ impl Preview {
             for (n, _) in &self.history {
                 ui.selectable_value(&mut self.pinned, Some(*n), format!("#{n}"));
             }
-            if plain(ui, t, "Reset view").clicked() {
-                self.orbit = Vec2::ZERO;
-                self.zoom = 0.;
-            }
-            if plain(ui, t, "−").clicked() {
-                self.zoom = (self.zoom - 0.2).max(-2.);
-            }
-            if plain(ui, t, "+").clicked() {
-                self.zoom = (self.zoom + 0.2).min(2.);
-            }
+            self.camera.controls(ui, t);
         });
         let wide = ui.available_width() > 700.;
+        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.).clamp(210., 850.);
         ui.horizontal_top(|ui| {
             let w = (ui.available_width() - if wide { 235. } else { 0. }).max(80.);
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(w, (w * 0.55).clamp(230., 480.)), Sense::drag());
-            if resp.dragged() {
-                self.orbit += resp.drag_delta() * 0.01;
-            }
-            draw(
-                ui,
-                t,
-                rect,
-                scene,
-                self.orbit,
-                self.zoom,
-                self.selected.as_deref(),
-            );
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::drag());
+            self.camera.interact(ui, &resp);
+            draw(ui, t, rect, scene, self.camera, self.selected.as_deref());
             if wide {
                 ui.vertical(|ui| {
                     ui.label(strong("Scene objects", t, 1.));
@@ -256,22 +285,15 @@ impl Preview {
         hint(
             ui,
             t,
-            "Drag to orbit  ·  Solid mesh preview  ·  Dense meshes use bounding boxes",
+            "Scroll to zoom  ·  Drag to orbit  ·  Shift-drag to pan  ·  Dense meshes use bounding boxes",
         );
     }
 }
 // A lightweight orthographic preview. Paint far faces first and shade by their normal.
-fn draw(
-    ui: &Ui,
-    t: &Theme,
-    rect: Rect,
-    scene: &Scene,
-    orbit: Vec2,
-    zoom: f32,
-    selected: Option<&str>,
-) {
+fn draw(ui: &Ui, t: &Theme, rect: Rect, scene: &Scene, camera: Camera, selected: Option<&str>) {
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
     p.rect_filled(rect, t.r(), t.raised);
+    let orbit = camera.orbit;
     let (sa, ca) = (orbit.x + 0.65).sin_cos();
     let (sb, cb) = (orbit.y + 0.55).sin_cos();
     let mut bounds = Rect::NOTHING;
@@ -300,6 +322,8 @@ fn draw(
                 .length();
             let c = if selected == Some(obj.name.as_str()) {
                 t.accent
+            } else if let Some([r, g, b]) = obj.color {
+                Color32::from_rgb(r, g, b)
             } else {
                 t.muted
             };
@@ -324,14 +348,11 @@ fn draw(
         );
         return;
     }
-    let scale = (rect.width() / bounds.width().max(0.00001))
-        .min(rect.height() / bounds.height().max(0.00001))
-        * 0.78
-        * zoom.exp();
+    let scale = camera.scale(rect.size(), bounds);
     faces.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     for (_, mut pts, color) in faces {
         for pt in &mut pts {
-            *pt = rect.center() + (*pt - bounds.center()) * scale;
+            *pt = rect.center() + camera.pan * rect.size() + (*pt - bounds.center()) * scale;
         }
         p.add(Shape::convex_polygon(pts, color, Stroke::new(0.4, t.line)));
     }

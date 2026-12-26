@@ -62,7 +62,7 @@ impl App {
                 .drag_to_open(false)
                 .default_size(348.)
                 .size_range(270.0..=widest)
-                .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(15, 13)))
+                .frame(Frame::new().fill(t.inspector).inner_margin(Margin::symmetric(15, 13)))
                 .show_collapsible(root, &mut open, |ui| {
                     contain(ui, |ui| {
                         if !before && self.showing_inspector && e.set.dock == "browser" {
@@ -86,15 +86,23 @@ impl App {
         } else {
             self.browser.hide(e);
         }
-        CentralPanel::default().frame(Frame::new().fill(t.bg)).show(root, |ui| {
+        // Keep the narrow layout edge-to-edge and reserve the same inset across pages.
+        let inset = !narrow && !t.compact && self.page != Page::Prefs;
+        let canvas = if inset {
+            root.painter().rect_filled(root.available_rect_before_wrap(), 0., t.panel);
+            Frame::new().fill(t.bg).stroke(Stroke::new(t.border, t.line))
+                .corner_radius(t.r()).outer_margin(Margin::same(7)).inner_margin(Margin::same(3))
+        } else { Frame::new().fill(t.bg) };
+        CentralPanel::default().frame(canvas).show(root, |ui| {
+            schemes::backdrop(ui, &t, ui.available_rect_before_wrap());
             if self.last_view.as_ref().is_none_or(|(page, id)| *page != self.page || id != &self.cur) {
                 self.last_view = Some((self.page, self.cur.clone()));
                 self.entered = Some(std::time::Instant::now());
             }
             if let Some(start) = self.entered {
                 let elapsed = start.elapsed().as_secs_f32();
-                if t.anim && elapsed < 0.18 {
-                    ui.multiply_opacity(1. - 0.62 * (1. - elapsed / 0.18).powi(3));
+                if t.anim && elapsed < t.duration {
+                    ui.multiply_opacity(1. - 0.62 * (1. - elapsed / t.duration).powi(3));
                     ctx.request_repaint();
                 } else {
                     self.entered = None;

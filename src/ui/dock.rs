@@ -129,7 +129,7 @@ pub struct Files {
     cache: HashMap<PathBuf, Directory>,
     open: HashSet<PathBuf>,
     pub file: Option<OpenFile>,
-    pub(super) player: Option<super::player::Player>,
+    pub(super) media: Option<PathBuf>,
     filter: String,
     found: Arc<[PathBuf]>,
     search_after: Option<Instant>,
@@ -148,7 +148,7 @@ impl Files {
     fn set_root(&mut self, cwd: &str) {
         if self.root != cwd {
             self.root = cwd.into();
-            self.player=None;
+
             self.cache.clear();
             self.open.clear();
             self.filter.clear();
@@ -208,15 +208,15 @@ impl Files {
             _ => p,
         };
         let path = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(cwd).join(p) };
+        if super::gallery::supported(&path){ self.media=Some(path);return; }
         if let Some(f) = self.file.as_mut().filter(|f| f.text != f.saved) {
             if f.path != path { f.note = "Save or discard your edits first".into(); }
             return;
         }
-        self.player=None;
+
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let (text, note) = match std::fs::metadata(&path) {
             Err(e) => (String::new(), format!("Could not open this file: {e}")),
-            Ok(_) if crate::media::mime(&path).is_some() => (String::new(),String::new()),
             Ok(m) if m.len() > 1_500_000 => (String::new(), format!("Too large to show here ({} KB)", m.len() / 1024)),
             Ok(_) => match std::fs::read(&path).map(String::from_utf8) {
                 Ok(Ok(t)) => (t, String::new()),
@@ -237,10 +237,8 @@ impl Files {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if e.sessions[si].cfg.game_development && !e.sessions[si].cfg.talk &&
-                    plain(ui,t,"▶ Media").on_hover_text("Open audio or video in Tandem").clicked()
-                    && let Some(path)=rfd::FileDialog::new().set_directory(&cwd).add_filter("Audio and video",crate::media::EXTS).pick_file() {
-                    self.open_path(&cwd,&path.to_string_lossy());
+                if plain(ui,t,"Media").on_hover_text("View images and play local clips").clicked(){
+                    super::gallery::request(ui.ctx(),None);
                 }
                 if icon(ui, t, ic::FOLDER_OPEN, if cfg!(windows) { "Open in Explorer" } else { "Open in file manager" }).clicked() {
                     let _ = open::that(&cwd);
@@ -393,28 +391,6 @@ impl Files {
     fn viewer(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
         let cwd = e.sessions[si].cwd.clone();
         let f = self.file.as_mut().unwrap();
-        if crate::media::mime(&f.path).is_some() {
-            let mut back=false;
-            ui.horizontal(|ui| {
-                back=icon(ui,t,ic::ARROW_LEFT,"Back to files").clicked();
-                if icon(ui,t,ic::ARROW_CLOCKWISE,"Reload media").clicked() {self.player=None;}
-                ui.add(Label::new(strong(util::base_name(&f.path.to_string_lossy()),t,0.)).truncate()).on_hover_text(f.path.display().to_string());
-            });
-            if back {self.file=None;self.player=None;return;}
-            let s=&e.sessions[si];
-            if !s.cfg.game_development || s.cfg.talk {
-                ui.label("Switch to Game development to preview audio or video.");return;
-            }
-            if self.player.is_none() {
-                match super::player::Player::new(ui.ctx(),&e.set.chrome_path,&s.id,&f.path) {
-                    Ok(p)=>self.player=Some(p),
-                    Err(error)=>{ui.label(txt(error,t,0.,t.warn));return;}
-                }
-            }
-            ui.add_space(8.);
-            self.player.as_mut().unwrap().show(ui,t);
-            return;
-        }
         // Follow edits the agents make, unless the user has unsaved changes.
         if f.checked.elapsed().as_millis() > 1200 {
             f.checked = Instant::now();
@@ -874,6 +850,7 @@ impl BrowserUi {
         let mods = ui.input(|i| i.modifiers);
         let bits = mods.alt as u32 | (mods.ctrl as u32) << 1 | (mods.shift as u32) << 3;
         let over = resp.contains_pointer();
+        if over { super::scroll::cancel(ui.ctx()); }
         for ev in evs {
             match ev {
                 Event::PointerMoved(p) if over || resp.dragged() => {

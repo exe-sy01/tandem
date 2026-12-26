@@ -3,7 +3,48 @@
 use super::*;
 use std::time::Instant;
 
-type Command = (String, String, Vec<String>);
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub(super) struct Command {
+    pub title: String,
+    pub exe: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+}
+
+impl Command {
+    pub fn home((title, exe, args): (String, String, Vec<String>)) -> Self {
+        let cwd = dirs::home_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            title,
+            exe,
+            args,
+            cwd,
+        }
+    }
+
+    fn checkpoint(cwd: String) -> Option<Self> {
+        let exe = crate::snap::git()?.to_string_lossy().into_owned();
+        let store = crate::snap::store(&cwd);
+        // Undo uses an isolated repository even when the project has no .git.
+        // The traditional config syntax also works on Git versions before 2.45.
+        let args = vec![
+            format!("--git-dir={}", store.display()),
+            "config".into(),
+            "--local".into(),
+            "advice.addIgnoredFile".into(),
+            "false".into(),
+        ];
+        Some(Self {
+            title: "Git checkpoint settings".into(),
+            exe,
+            args,
+            cwd,
+        })
+    }
+}
 
 struct Notice {
     text: String,
@@ -17,12 +58,18 @@ struct Notice {
 #[derive(Default)]
 pub(super) struct Notices(Vec<Notice>);
 
+fn opacity(left: f32, fade: f32) -> f32 {
+    if fade == 0. { return 1.; }
+    let f = (left / fade).clamp(0., 1.);
+    f * f * (3. - 2. * f)
+}
+
 impl Notice {
     fn card(&self, ui: &mut Ui, t: &Theme, prefs: &mut prefs::Prefs) -> InnerResponse<bool> {
-        let (color, glyph, label) = if self.command.is_some() {
+        let (color, glyph, label) = if self.error {
+            (t.critical(t.raised),ic::WARNING_CIRCLE,crate::sounds::source(&self.text).unwrap_or("Attention"))
+        } else if self.command.is_some() {
             (t.accent, ic::TERMINAL_WINDOW, "Review command")
-        } else if self.error {
-            (t.bad, ic::WARNING_CIRCLE, "Attention")
         } else {
             (t.good, ic::CHECK_CIRCLE, "Tandem")
         };
@@ -35,7 +82,7 @@ impl Notice {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(glyph).size(17.).color(color));
-                    ui.label(strong(label, t, -0.5));
+                    ui.label(strong(label, t, -0.5).color(color));
                     if self.count > 1 {
                         ui.label(txt(format!("×{}", self.count), t, -1., t.muted));
                     }
@@ -43,8 +90,20 @@ impl Notice {
                         close = icon(ui, t, ic::X, "Dismiss").clicked();
                     });
                 });
-                ui.add(Label::new(txt(&self.text, t, -0.5, t.text)).wrap());
-                if let Some((_, exe, args)) = &self.command {
+                ui.add(Label::new(txt(&self.text, t, -0.5, if self.error {color} else {t.text})).wrap());
+                if let Some(Command { exe, args, cwd, .. }) = &self.command {
+                    if self.error {
+                        ui.add(Label::new(txt(format!("Run in {cwd}"), t, -1., t.text)).wrap());
+                        ui.add(
+                            Label::new(txt(
+                                "Only hides Git’s hint for this project’s Tandem checkpoints.",
+                                t,
+                                -1.,
+                                t.muted,
+                            ))
+                            .wrap(),
+                        );
+                    }
                     let line = std::iter::once(exe)
                         .chain(args)
                         .map(|s| {
@@ -56,16 +115,23 @@ impl Notice {
                         })
                         .collect::<Vec<_>>()
                         .join(" ");
-                    ui.add(Label::new(RichText::new(&line).monospace().color(t.accent)).wrap());
+                    let preview =
+                        || Label::new(RichText::new(&line).monospace().color(t.accent)).wrap();
+                    if !self.error {
+                        ui.add(preview());
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if primary(ui, t, "Run command").clicked() {
                             prefs.run = self.command.clone();
                             close = true;
                         }
                         if plain(ui, t, "Copy").clicked() {
-                            ui.ctx().copy_text(line);
+                            ui.ctx().copy_text(line.clone());
                         }
                     });
+                    if self.error {
+                        ui.add(preview());
+                    }
                 }
                 close
             })
@@ -101,11 +167,17 @@ impl Notices {
     }
 
     pub fn show(&mut self, ctx: &Context, t: &Theme, e: &mut Engine, prefs: &mut prefs::Prefs) {
-        for (text, error, _) in e.toasts.drain(..) {
-            self.push(text, error, None);
+        use crate::sounds::Cue;
+        for toast in e.toasts.drain(..) {
+            e.sounds.push(if toast.error {Cue::error(&toast.text,false)}
+                else if toast.text.starts_with("Tandem update") || toast.text.starts_with("Update installed") {Cue::Update}
+                else {Cue::Info});
+            let command = toast.git_project.and_then(Command::checkpoint);
+            self.push(toast.text, toast.error, command);
         }
         if let Some(cmd) = prefs.command.take() {
-            self.push(cmd.0.clone(), false, Some(cmd));
+            e.sounds.push(Cue::Review);
+            self.push(cmd.0.clone(), false, Some(Command::home(cmd)));
         }
         if self.0.is_empty() {
             return;
@@ -128,33 +200,22 @@ impl Notices {
                     .max_height((screen.height() * 0.55).max(120.))
                     .show(ui, |ui| {
                         for (i, n) in self.0.iter_mut().enumerate() {
-                            let lifetime = engine::toast_lifetime(n.error).as_secs_f32();
-                            let age = n.since.elapsed().as_secs_f32();
-                            let left = lifetime - age;
-                            let command = n.command.is_some();
-                            let card = ui
+                            let left = engine::TOAST_LIFETIME.as_secs_f32()
+                                - n.since.elapsed().as_secs_f32();
+                            let fade = if t.anim { 0.4 } else { 0. };
+                            let close = ui
                                 .push_id(n.id, |ui| {
-                                    if t.anim && !command {
-                                        ui.multiply_opacity((left / 0.18).clamp(0., 1.));
-                                    }
-                                    n.card(ui, t, prefs)
+                                    ui.multiply_opacity(opacity(left, fade));
+                                    n.card(ui, t, prefs).inner
                                 })
                                 .inner;
-                            if card.inner {
+                            if close {
                                 remove = Some(i);
                             }
-                            let card = card.response;
-                            if !command && card.contains_pointer() {
-                                n.since = Instant::now();
-                                ctx.request_repaint_after_secs(lifetime);
-                            } else if !command {
-                                if t.anim && left <= 0.18 {
-                                    ctx.request_repaint();
-                                } else {
-                                    ctx.request_repaint_after_secs(
-                                        (left - if t.anim { 0.18 } else { 0. }).max(0.),
-                                    );
-                                }
+                            if left <= fade {
+                                ctx.request_repaint();
+                            } else {
+                                ctx.request_repaint_after_secs(left - fade);
                             }
                         }
                     });
@@ -165,7 +226,7 @@ impl Notices {
         }
         let before = self.0.len();
         self.0
-            .retain(|n| n.command.is_some() || n.since.elapsed() < engine::toast_lifetime(n.error));
+            .retain(|n| n.since.elapsed() < engine::TOAST_LIFETIME);
         if before != self.0.len() {
             ctx.request_repaint();
         }
@@ -234,7 +295,7 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow
             if e.updater.available() {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, t, "Download and install").clicked() {
+                    if primary(ui, t, "Download and restart").clicked() {
                         e.updater.start(ctx, true);
                         close = true;
                     }
@@ -245,4 +306,79 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow
             }
         });
     !close && !modal.should_close()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_second_fade_respects_motion_setting() {
+        assert_eq!(engine::TOAST_LIFETIME.as_secs_f32(), 5.);
+        assert_eq!(opacity(4.,0.4),1.);
+        assert_eq!(opacity(0.2,0.4),0.5);
+        assert_eq!(opacity(0.,0.4),0.);
+        assert_eq!(opacity(0.2,0.),1.);
+    }
+
+    #[test]
+    fn git_hint_runs_in_original_project_and_only_changes_tandem_config() {
+        let Some(git) = crate::snap::git() else {
+            return;
+        };
+        let project = tempfile::Builder::new()
+            .prefix("Tandem project ")
+            .tempdir()
+            .unwrap();
+        let cwd = project.path().to_string_lossy().into_owned();
+        let store = crate::snap::store(&cwd);
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(&git)
+                .current_dir(project.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(&["init", "-q"]);
+        run(&["init", "--bare", "-q", store.to_str().unwrap()]);
+        let original = std::fs::read(project.path().join(".git/config")).unwrap();
+        let hint = "hint: git config set advice.addIgnoredFile false && echo unrelated";
+        let toast = engine::Toast::checkpoint(hint.into(), cwd.clone());
+        let action = toast.git_project.and_then(Command::checkpoint).unwrap();
+        assert_eq!(action.cwd, cwd);
+        assert!(!action.args.join(" ").contains("unrelated"));
+        assert!(engine::Toast::new(hint.into(), true).git_project.is_none());
+        assert!(
+            engine::Toast::checkpoint("timeout".into(), cwd)
+                .git_project
+                .is_none()
+        );
+        let args: Vec<_> = action.args.iter().map(String::as_str).collect();
+        let term =
+            crate::term::Term::open(&action.exe, &args, &action.cwd, &action.title, || {}).unwrap();
+        for _ in 0..250 {
+            if *term.dead.lock().unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            run(&[
+                &action.args[0],
+                "config",
+                "--local",
+                "--get",
+                "advice.addIgnoredFile"
+            ])
+            .trim(),
+            "false"
+        );
+        assert_eq!(
+            std::fs::read(project.path().join(".git/config")).unwrap(),
+            original
+        );
+        std::fs::remove_dir_all(store).unwrap();
+    }
 }

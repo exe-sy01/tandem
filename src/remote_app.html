@@ -167,7 +167,7 @@ footer{position:relative;flex:none;background:var(--bg);padding:8px 10px calc(va
 #team{display:flex;gap:8px;align-items:center;min-height:40px;border-radius:14px;background:var(--bg);padding:6px 10px;font-size:14px}
 #team span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 #team svg{color:var(--muted)}
-#tray{display:flex;gap:8px;flex-wrap:wrap}
+#tray{display:flex;gap:8px;flex-wrap:wrap;max-height:124px;overflow-y:auto}
 #tray:not(:empty){padding:4px}
 #tray button{width:54px;height:54px;padding:0;position:relative;border-radius:12px}
 #tray img{width:100%;height:100%;object-fit:cover;border-radius:12px}
@@ -770,7 +770,7 @@ function updateComposer(){
   $("send").disabled=d.sending||d.preparing||(!d.text.trim()&&!d.images.length)||!picked?.names.length;
   input.disabled=d.sending;
   $("team").disabled=!picked||d.sending;
-  $("attach").disabled=d.sending||d.preparing||d.images.length>=4;
+  $("attach").disabled=d.sending||d.preparing;
 }
 function drawTray(){
   const d=draft(cur);
@@ -801,8 +801,8 @@ async function preparePhoto(file){
       const result=(type)=>{
         const data=canvas.toDataURL(type,quality);
         if(!data.startsWith("data:"+type+";base64,"))return null;
-        const size=Math.ceil(data.split(",")[1].length*.75);
-        return size<=3*1024*1024?{data}:null;
+        const size=(data.length-data.indexOf(",")-1)*.75-(data.endsWith("==")?2:data.endsWith("=")?1:0);
+        return size<=3*1024*1024?{data,size}:null;
       };
       if(side===4096&&file.type==="image/png"&&file.size<=4*1024*1024){
         draw();const png=result("image/png");if(png)return png;
@@ -818,12 +818,17 @@ async function attachPhotos(files){
   if(!cur||!files.length)return;
   const id=cur,d=draft(id);
   if(d.sending||d.preparing)return;
-  if(files.length+d.images.length>4)return toast("Attach up to four images per message.");
   d.preparing=true;drawTray();
   try{
     const additions=[];
-    for(const file of files)additions.push(await preparePhoto(file));
-    d.images.push(...additions);
+    let total=d.images.reduce((sum,photo)=>sum+photo.size,0);
+    for(const file of files){
+      const photo=await preparePhoto(file);
+      total+=photo.size;
+      if(total>12*1024*1024)throw Error("These images exceed 12 MiB together. Send smaller batches.");
+      additions.push(photo);
+    }
+    d.images=d.images.concat(additions);
   }catch(e){toast(e.message)}
   finally{d.preparing=false;if(cur===id)drawTray()}
 }

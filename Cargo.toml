@@ -9,7 +9,7 @@ description = "Claude, ChatGPT, Grok and Cursor side by side, in one native work
 harness = []
 # Optional local Whisper dictation on Linux/Unix (always on for Windows).
 # Requires ALSA dev headers, CMake, and libclang when enabled on Linux.
-voice = ["dep:cpal", "dep:whisper-rs", "dep:sha2"]
+voice = ["dep:cpal", "dep:whisper-rs"]
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links"] }
@@ -36,23 +36,25 @@ chrono = "0.4"
 open = "5"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 futures-util = "0.3"
 tempfile = "3"
 resvg = "0.48.1"
 notify = { version = "8", default-features = false }
+sha2 = "0.10"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
 libc = "0.2"
 cpal = { version = "0.16", optional = true }
 whisper-rs = { version = "0.16", optional = true }
-sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.16"
 whisper-rs = "0.16"
-sha2 = "0.10"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_Storage_FileSystem"] }
 raw-window-handle = "0.6"
 
 [profile.release]

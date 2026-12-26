@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub enum Tab {
     #[default]
     Accounts,
+    Connections,
     Defaults,
     Appearance,
     Fonts,
@@ -23,11 +24,16 @@ pub enum Tab {
     Addons,
     Phone,
     General,
+    Editor,
+    Alerts,
 }
-const TABS: [(Tab, &str, &str); 11] = [
+const TABS: [(Tab, &str, &str); 14] = [
     (Tab::Accounts, ic::USER_CIRCLE, "Accounts"),
+    (Tab::Connections, ic::PLUGS_CONNECTED, "Connections"),
     (Tab::General, ic::GEAR_SIX, "General"),
     (Tab::Appearance, ic::DESKTOP, "Appearance"),
+    (Tab::Editor, ic::PALETTE, "Theme editor"),
+    (Tab::Alerts, ic::BELL, "Notifications"),
     (Tab::Fonts, ic::TEXT_AA, "Fonts"),
     (Tab::Phone, ic::DEVICE_MOBILE, "Phone"),
     (Tab::Defaults, ic::SLIDERS_HORIZONTAL, "Chat defaults"),
@@ -40,6 +46,8 @@ const TABS: [(Tab, &str, &str); 11] = [
 
 #[derive(Default)]
 pub struct Prefs {
+    pub(super) editor: super::editor::Editor,
+    search: String,
     pub changelog: bool,
     pub command: Option<(String, String, Vec<String>)>,
     pub tab: Tab,
@@ -50,6 +58,7 @@ pub struct Prefs {
     cli_details: Option<Agent>,
     api_provider: Option<Agent>,
     api_key: String,
+    api_url: String,
     has_api_key: bool,
     fonts: Arc<Mutex<Option<Vec<(String, bool)>>>>,
     font_q: String,
@@ -62,7 +71,7 @@ pub struct Prefs {
     edit: Option<(SkillRow, String, String)>,
     new_skill: Option<(Agent, String, String)>,
     /// A command the app should run in a terminal tab: (title, exe, args).
-    pub run: Option<(String, String, Vec<String>)>,
+    pub(super) run: Option<super::notifications::Command>,
     pub fonts_dirty: bool,
     addons: Addons,
 }
@@ -174,6 +183,27 @@ impl Default for AddMcp {
     }
 }
 
+fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
+    if query.trim().is_empty() { return true; }
+    let words = match tab {
+        Tab::Editor => "colors colours theme preview custom import export palette typography radius border agent background pattern randomise",
+        Tab::Appearance => "theme randomise layout motion animations scrolling smooth wheel middle click scale compact width office",
+        Tab::Alerts => "alert audio sound effects flash taskbar attention approval notification completion",
+        Tab::General => "update changelog enter thinking commands project terminal shell chat backup",
+        Tab::Connections => "grok bots bridge cloudflare tunnel automatic reports connection callback",
+        Tab::Accounts => "api keys url login providers connection models",
+        Tab::Defaults => "model effort default permissions",
+        Tab::Fonts => "typeface size code text",
+        Tab::Phone => "remote mobile",
+        Tab::Teamwork => "agents shared context",
+        Tab::Mcp => "tools server",
+        Tab::Addons => "extensions plugins",
+        Tab::Skills => "extensions",
+        Tab::Personality => "instructions persona",
+    };
+    format!("{label} {words}").to_lowercase().contains(&query.trim().to_lowercase())
+}
+
 impl Prefs {
     fn navigation(&mut self, ui: &mut Ui, t: &Theme) {
         let width = (t.size * 13.5).clamp(196.0, 248.0);
@@ -185,7 +215,9 @@ impl Prefs {
                         let (_, glyph, label) = TABS.iter().find(|x| x.0 == self.tab).unwrap();
                         ComboBox::from_id_salt("settings-menu").width((ui.available_width() - 4.0).min(width))
                             .selected_text(format!("{glyph}  {label}")).show_ui(ui, |ui| {
+                                ui.add(TextEdit::singleline(&mut self.search).hint_text("Find settings"));
                                 for (tab, g, label) in TABS {
+                                    if !matches_page(tab,label,&self.search) { continue; }
                                     ui.selectable_value(&mut self.tab, tab, format!("{g}  {label}"));
                                 }
                             });
@@ -198,14 +230,25 @@ impl Prefs {
                 ScrollArea::vertical().id_salt("settings-sections").auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(strong("  Settings", t, 6.0));
+                    ui.add_space(8.);
+                    ui.add(TextEdit::singleline(&mut self.search).hint_text("Find settings").desired_width(f32::INFINITY));
+                    if !self.search.is_empty() {
+                        if plain(ui, t, "Clear search").clicked() { self.search.clear(); }
+                        if !TABS.iter().any(|(tab,_,name)| matches_page(*tab,name,&self.search)) {
+                            ui.label(txt("No matching pages", t, -1., t.muted));
+                        }
+                    }
                     for (tab, g, label) in TABS {
+                        if !matches_page(tab,label,&self.search) { continue; }
                         let group = match tab {
                             Tab::Accounts => Some("Workspace"),
+                            Tab::Appearance => Some("Personalisation"),
+                            Tab::Phone => Some("Devices"),
                             Tab::Defaults => Some("Agents"),
                             Tab::Mcp => Some("Extensions"),
                             _ => None,
                         };
-                        if let Some(group) = group {
+                        if let Some(group) = group && self.search.is_empty() {
                             ui.add_space(16.0);
                             ui.label(RichText::new(format!("   {}", group.to_uppercase())).font(t.b(-2.5)).color(t.muted));
                             ui.add_space(4.0);
@@ -249,10 +292,12 @@ impl Prefs {
         let editing = ui.input(|i| i.pointer.any_down() || i.pointer.any_released()
             || i.events.iter().any(|ev| !matches!(ev, Event::PointerMoved(_) | Event::MouseMoved(_))));
         let before = editing.then(|| serde_json::to_string(&e.set).unwrap_or_default());
+        let look_before = (editing && self.editor.preview().is_some() && matches!(self.tab,Tab::Appearance|Tab::Fonts))
+            .then(||crate::settings::Look::from_settings(&e.set));
         let fonts_before = (e.set.ui_font.clone(), e.set.code_font.clone(), self.preview.clone());
         CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
             if let Some(entered) = self.entered {
-                let progress = (ui.input(|i| i.time) - entered) as f32 / 0.15;
+                let progress = (ui.input(|i| i.time) - entered) as f32 / t.duration;
                 if t.anim && progress < 1.0 {
                     ui.multiply_opacity(1.0 - 0.55 * (1.0 - progress).powi(3));
                     ui.ctx().request_repaint();
@@ -260,14 +305,33 @@ impl Prefs {
                     self.entered = None;
                 }
             }
+            if self.tab == Tab::Editor {
+                self.editor.show(ui,t,&mut e.set);
+                return;
+            }
             ScrollArea::vertical().id_salt(("prefs", self.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-                let pad = if ui.available_width() < 620.0 { 16 } else { 30 };
+                let pad = if ui.available_width() < 620.0 { 16 } else { ((ui.available_width() - 820.) * 0.5).clamp(30., 127.) as i8 };
                 Frame::new().inner_margin(Margin::symmetric(pad, 26)).show(ui, |ui| {
                     ui.set_width(ui.available_width().min(820.0));
                     match self.tab {
+                        Tab::Connections => {
+                            title(ui,t,"Connections","Grok Bot Bridge");
+                            if toggle(ui,t,&mut e.set.bot_tunnel,"Automatic Cloudflare Quick Tunnel").changed(){e.sync_bot_bridge();}
+                            ui.label("Applies to all existing and new bots without a custom callback. Cloudflare relays reports to this PC while Tandem is open. Only the dedicated reporting endpoint is exposed.");
+                            ui.add_space(10.);
+                            let state=e.bot_listener.bridge.state();
+                            let label=if !e.set.bot_tunnel{"Off"}else if state.message.is_empty(){"Waiting for a bot"}else{&state.message};
+                            ui.colored_label(if state.url.is_some(){t.good}else{t.muted},label);
+                            if let Some(err)=&e.bot_listener.error{ui.colored_label(t.bad,err);}
+                            if e.set.bot_tunnel && plain(ui,t,"Test connection").clicked(){e.sync_bot_bridge();e.bot_listener.bridge.check();}
+                            ui.label("Tests the HTTPS return path without contacting a bot. Temporary URLs change after a restart. Earlier tasks may finish only in Grok Bot.");
+                            ui.hyperlink_to("Cloudflare Quick Tunnel details","https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/");
+                        }
                         Tab::Accounts => self.accounts(ui, t, e),
                         Tab::Defaults => defaults(ui, t, e, &mut self.selected_agent),
-                        Tab::Appearance => appearance(ui, t, e),
+                        Tab::Appearance => appearance(ui, t, e, &mut self.editor),
+                        Tab::Editor => unreachable!(),
+                        Tab::Alerts => alerts(ui,t,&mut e.set),
                         Tab::Fonts => self.fonts(ui, t, e),
                         Tab::Personality => personality(ui, t, e, &mut self.selected_agent),
                         Tab::Teamwork => teamwork(ui, t, e),
@@ -280,6 +344,7 @@ impl Prefs {
                 });
             });
         });
+        if let Some(look) = look_before { self.editor.sync(&look,&e.set); }
         if fonts_before != (e.set.ui_font.clone(), e.set.code_font.clone(), self.preview.clone()) {
             self.fonts_dirty = true;
         }
@@ -321,7 +386,7 @@ impl Prefs {
         } else if acc.error == crate::acp::SIGNED_OUT {
             ("Sign in".into(), t.warn)
         } else if !acc.error.is_empty() {
-            ("Needs attention".into(), t.bad)
+            ("Needs attention".into(), t.critical(t.raised))
         } else if a.connection() && e.exe(a).is_some() {
             ("CLI available".into(), t.accent)
         } else if acc.subscription {
@@ -343,11 +408,8 @@ impl Prefs {
             let p = ui.painter_at(rect);
             p.rect_filled(rect, t.r_small(), mix(t.raised, t.hover(), h));
             p.text(pos + vec2(14.0, 0.0), Align2::CENTER_CENTER, if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT }, t.f(-2.0), t.muted);
-            if on {
-                p.circle_filled(pos + vec2(34.0, 0.0), 4.0, t.agent(a));
-            } else {
-                p.circle_stroke(pos + vec2(34.0, 0.0), 3.5, Stroke::new(1.0, mix(t.muted, t.raised, 0.42)));
-            }
+            super::marks::paint(ui, a, pos + vec2(34., 0.), 17.,
+                if on { t.agent(a) } else { mix(t.muted, t.raised, 0.42) });
             let offset = if stacked { 0.63 * t.size } else { 0.0 };
             p.text(pos + vec2(48.0, -offset), Align2::LEFT_CENTER, a.name(), t.b(0.0), if on { t.text } else { mix(t.text, t.muted, 0.4) });
             if stacked {
@@ -381,7 +443,7 @@ impl Prefs {
                 let used = clis.iter().find(|c| Some(&c.path) == exe.as_ref());
                 let error = &e.account[a.i()].error;
                 if !error.is_empty() && error != crate::acp::SIGNED_OUT {
-                    ui.add(Label::new(txt(error, t, -1.0, t.bad)).wrap());
+                    ui.add(Label::new(txt(error, t, -1.0, t.critical(t.raised))).wrap());
                 }
                 let line = match (&used, &exe) {
                     _ if util::design_preview() => format!("{} · preview", a.program()),
@@ -405,7 +467,7 @@ impl Prefs {
                         let with = |l: &[&str]| first.iter().cloned().chain(l.iter().map(|x| x.to_string())).collect::<Vec<String>>();
                         let (args, up) = (with(login), with(&["update"]));
                         if !matches!(a, Agent::Vibe | Agent::CustomAcp) && plain(ui, t, if a.api_catalog() { "Connect provider" } else { "Sign in" }).clicked() {
-                            self.run = Some((format!("{} sign-in", a.name()), x.clone(), args));
+                            self.run = Some(super::notifications::Command::home((format!("{} sign-in", a.name()), x.clone(), args)));
                         }
                         // Desktop apps update their own copy.
                         if !a.connection() && used.as_ref().is_none_or(|c| !c.source.contains("desktop")) && plain(ui, t, "Update").clicked() {
@@ -456,17 +518,63 @@ impl Prefs {
             ComboBox::from_id_salt("api-provider").width(210.0).selected_text(selected.name()).show_ui(ui, |ui| {
                 for p in crate::api::PROVIDERS {
                     let label = if e.set.enabled_connections.contains(&p.agent) { format!("{}  ·  On", p.name) } else { p.name.into() };
-                    ui.selectable_value(&mut selected, p.agent, label);
+                    ui.horizontal(|ui| {
+                        let (r,_) = ui.allocate_exact_size(Vec2::splat(18.),Sense::hover());
+                        super::marks::paint(ui,p.agent,r.center(),17.,t.agent(p.agent));
+                        if ui.selectable_value(&mut selected, p.agent, label).clicked() { ui.close(); }
+                    });
                 }
             });
-            let p = selected.api().unwrap();
+            let provider = selected.api().unwrap().configured(&e.set);
+            let p = &provider;
             if self.api_provider != Some(selected) {
                 self.api_key.clear();
                 self.api_provider = Some(selected);
+                self.api_url = p.base.to_string();
                 self.has_api_key = !util::design_preview() && crate::api::has_key(p);
                 if self.has_api_key && e.models[selected.i()].is_empty() { e.connect(selected); }
             }
-            ui.label(txt(p.base, t, -1.5, t.muted));
+            if let Some(slot) = p.slot() {
+                ui.label(strong("OpenAI-compatible base URL", t, 0.0));
+                ui.add(TextEdit::singleline(&mut self.api_url).desired_width(f32::INFINITY)
+                    .hint_text("https://example.com/v1"));
+                ui.label(txt("Include the API prefix. Tandem adds /models and /chat/completions. Keys are separate for each URL.", t, -1.5, t.muted));
+                if self.api_url != p.base || p.base.is_empty() {
+                    if !p.base.is_empty() {
+                        ui.label(txt(format!("Current URL  ·  {}", p.base), t, -1., t.muted));
+                        ui.label(txt("Changing the URL redirects future messages in chats using this slot, including shared history. Use another slot to keep them separate.", t, -1., t.warn));
+                    }
+                    let busy = e.sessions.iter().any(|s| s.busy(selected));
+                    if busy { ui.label(txt("Wait for active requests to finish before changing this URL.", t, -1., t.warn)); }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled_ui(!busy, |ui| primary(ui, t, "Save URL")).inner.clicked() {
+                            match crate::api::normalize_base(&self.api_url) {
+                                Ok(base) => {
+                                    if base != p.base {
+                                        e.revoke_api_terminal(selected);
+                                        e.models[selected.i()].clear();
+                                        e.set.defaults.of_mut(selected).model.clear();
+                                        e.set.custom_api_urls[slot] = base.clone();
+                                        self.api_key.clear();
+                                        let saved = p.configured(&e.set);
+                                        self.has_api_key = !util::design_preview() && crate::api::has_key(&saved);
+                                        if self.has_api_key { e.connect(selected); }
+                                    }
+                                    self.api_url = base;
+                                    e.toast("Endpoint saved.", false);
+                                }
+                                Err(err) => e.toast(err, true),
+                            }
+                        }
+                        if !p.base.is_empty() && plain(ui, t, "Cancel").clicked() {
+                            self.api_url = p.base.to_string();
+                        }
+                    });
+                    return;
+                }
+            } else {
+                ui.label(txt(p.base.as_ref(), t, -1.5, t.muted));
+            }
             ui.add_space(6.0);
             let mut on = e.set.enabled_connections.contains(&selected);
             row(ui, t, "Available in chat", "", |ui| {
@@ -475,6 +583,12 @@ impl Prefs {
                     if on { e.set.enabled_connections.push(selected); }
                 }
             });
+            if selected == Agent::Anthropic {
+                let mut cache = !e.set.anthropic_cache_off;
+                row(ui,t,"Prompt caching","Reuse matching prompts for five minutes. Writes cost more and reads cost less. See Usage for estimates.",|ui| {
+                    if toggle(ui,t,&mut cache,"Prompt caching").changed() { e.set.anthropic_cache_off = !cache; }
+                });
+            }
             let mut tools = !e.set.api_text_only.contains(&selected);
             row(ui, t, "Send Tandem tools with requests", "Turn off for text-only models.", |ui| {
                 if toggle(ui, t, &mut tools, "Send Tandem tools with requests").changed() {
@@ -507,7 +621,7 @@ impl Prefs {
                 if demo { ui.label(txt("Keys can be entered in your regular workspace.", t, -1.0, t.muted)); }
             });
             ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).password(true)
-                .hint_text(format!("Paste an API key or set {}", p.env)).desired_width(f32::INFINITY));
+                .hint_text(if p.slot().is_some() { "Paste a key for this URL".into() } else { format!("Paste an API key or set {}", p.env) }).desired_width(f32::INFINITY));
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(!demo && !self.api_key.trim().is_empty(), |ui| primary(ui, t, "Save key")).inner.clicked() {
                     match crate::api::save_key(p, self.api_key.trim()) {
@@ -1149,7 +1263,7 @@ impl Prefs {
                 if text != saved && primary(ui, t, "Save").clicked() {
                     match std::fs::write(&r.path, &*text) {
                         Ok(()) => *saved = text.clone(),
-                        Err(x) => e.toasts.push((format!("Could not save: {x}"), true, std::time::Instant::now())),
+                        Err(x) => e.toasts.push(crate::engine::Toast::new(format!("Could not save: {x}"), true)),
                     }
                 }
             });
@@ -1475,9 +1589,42 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>
     row(ui, t, "Rounds at most", "", |ui| ui.add(DragValue::new(&mut d.rounds).range(1..=12)));
 }
 
-fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
+fn alerts(ui:&mut Ui,t:&Theme,s:&mut crate::settings::Settings) {
+    use crate::sounds::Cue;
+    title(ui,t,"Notifications","Short sounds generated locally. Muting leaves your individual choices intact.");
+    card(ui,t,|ui|{
+        ui.set_width(ui.available_width());
+        row(ui,t,"Mute all sounds","Includes sound previews.",|ui|toggle(ui,t,&mut s.mute_sounds,"Mute all sounds"));
+        row(ui,t,"Flash the taskbar","When Tandem is in the background.",|ui|toggle(ui,t,&mut s.notify,"Flash the taskbar"));
+    });
+    for cue in Cue::ALL {
+        match cue {
+            Cue::Provider=>section(ui,t,"Errors"),
+            Cue::Approval=>section(ui,t,"Requests and decisions"),
+            Cue::Update=>section(ui,t,"Activity"),
+            _=>{}
+        }
+        ui.push_id(cue as usize,|ui|{
+            ui.horizontal(|ui|{
+                ui.label(txt(cue.label(),t,0.,t.text));
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    let mut on=cue.enabled(s);
+                    if toggle(ui,t,&mut on,cue.label()).changed() {
+                        s.sound_choices.insert(format!("{cue:?}"),on);
+                    }
+                    if ui.add_enabled_ui(!s.mute_sounds,|ui|plain(ui,t,"Preview")).inner.clicked(){cue.play();}
+                });
+            });
+        });
+    }
+}
+
+fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine, editor: &mut super::editor::Editor) {
     title(ui, t, "Appearance", "Adjust the workspace for your screen and reading comfort.");
     let s = &mut e.set;
+    section(ui,t,"Theme");
+    editor.selector(ui,t,s);
+    ui.label(txt("Preview a theme here, then apply or discard it. Fine-tune the result in Theme editor.",t,-1.,t.muted));
     section(ui, t, "Workspace");
     row(ui, t, "Layout", "Compact uses a smaller sidebar, header and composer.", |ui| {
         if segmented(ui,t,"workspace-layout",&mut s.compact,&[(false,"Standard",t.accent),(true,"Compact",t.accent)]) {
@@ -1500,7 +1647,9 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The eye button always opens the office.", |ui| {
         toggle(ui, t, &mut s.offer_office, "Offer to watch agents work")
     });
-    section(ui, t, "Motion");
+    section(ui, t, "Motion and scrolling");
+    row(ui,t,"Middle-click scrolling","Click the wheel and move up or down. Click again or press Esc to stop.",|ui| toggle(ui,t,&mut s.middle_scroll,"Middle-click scrolling"));
+    row(ui,t,"Smooth scrolling","Ease wheel movement and jumps independently of interface animations.",|ui| toggle(ui,t,&mut s.smooth_scroll,"Smooth scrolling"));
     row(ui, t, "Animations", "Smooth transitions between views and controls.", |ui| toggle(ui, t, &mut s.animations, "Animations"));
 }
 
@@ -1540,6 +1689,32 @@ fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     });
     row(ui, t, "Message limit", "Maximum messages agents can send each other for each message you send.", |ui| ui.add(DragValue::new(&mut s.peer_limit).range(1..=60)));
     row(ui, t, "Browser access", "Agents can read and click pages in the browser panel.", |ui| toggle(ui, t, &mut s.browser_tools, "Browser access"));
+    section(ui,t,"Grok Bot delegation");
+    {
+        use crate::grok_bots::Mode;
+        let p=&mut s.bot_policy;
+        ui.horizontal_wrapped(|ui|{
+            for (mode,name) in [(Mode::Manual,"Manual"),(Mode::Approval,"Approval"),(Mode::Autonomous,"Autonomous")]{
+                ui.selectable_value(&mut p.mode,mode,name);
+            }
+        });
+        let note=if !s.peer_tools{"Agent messages are off. Only you can send tasks."}else{match p.mode{
+            Mode::Manual=>"You assign cloud tasks. Agents can check status.",
+            Mode::Approval=>"Review agent requests in Studio → Grok Bots before sending.",
+            Mode::Autonomous=>"Agents send tasks and follow-ups to your cloud bots without asking. Task text leaves this PC and uses your shared plan. You can stop tracking in Studio."
+        }};
+        ui.label(txt(note,t,-1.,t.muted));
+        ui.add_enabled_ui(p.mode==Mode::Autonomous,|ui|{
+            row(ui,t,"Per user message","Shared by agents in this chat, including follow-ups.",|ui|ui.add(DragValue::new(&mut p.per_request).range(1..=40)));
+            row(ui,t,"Concurrent tasks","Across chats. Close stale tracking in Studio to release a slot.",|ui|ui.add(DragValue::new(&mut p.concurrent).range(1..=32)));
+            row(ui,t,"Concurrent per bot","Automatic routing favours available specialists and rotates equally busy bots.",|ui|ui.add(DragValue::new(&mut p.per_bot).range(1..=10)));
+            row(ui,t,"Per hour","Automatic sends across all chats over the last 60 minutes.",|ui|ui.add(DragValue::new(&mut p.hourly).range(1..=200)));
+        });
+        row(ui,t,"Follow-up depth","Maximum linked questions after the initial assignment. Zero disables follow-ups.",|ui|ui.add(DragValue::new(&mut p.depth).range(0..=8)));
+        if plain(ui,t,"Reset delegation limits").clicked(){
+            *p=crate::grok_bots::Policy{mode:p.mode,..Default::default()};
+        }
+    }
     section(ui, t, "Agent strengths");
     ui.label(txt("Agents use these notes to decide who takes each task.", t, -1.0, t.muted));
     for a in team {
@@ -1566,7 +1741,10 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
             action.is_some_and(|label| plain(ui, t, label).clicked())
         });
         if clicked {
-            if e.updater.available() {
+            if e.updater.installed() {
+                e.updater.toggle_restart();
+                ui.ctx().request_repaint();
+            } else if e.updater.available() {
                 *changelog = true;
             } else {
                 e.updater.start(ui.ctx(), false);
@@ -1581,7 +1759,7 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
     row(ui, t, "Show thinking", "", |ui| toggle(ui, t, &mut s.show_thinking, "Show thinking"));
     row(ui, t, "Group tool use", "Steps in a row show as one line, such as Run ×2 · Read ×5. Click it to see each one", |ui| toggle(ui, t, &mut s.compact_tools, "Group tool use"));
     row(ui, t, "Open file edits in the chat", "", |ui| toggle(ui, t, &mut s.expand_tools, "Open file edits in the chat"));
-    row(ui, t, "Flash the taskbar when done", "When a reply finishes or needs approval while you are elsewhere", |ui| toggle(ui, t, &mut s.notify, "Flash the taskbar when done"));
+
     section(ui, t, "Project");
     row(ui, t, "Let me undo an agent's changes", "Before each turn Tandem quietly saves the project's files, leaving out what .gitignore leaves out, so a turn can be undone. Saved for 14 days. Needs Git", |ui| toggle(ui, t, &mut s.undo, "Let me undo an agent's changes"));
     row(ui, t, "Projects folder", "Its subfolders are offered for new chats", |ui| {

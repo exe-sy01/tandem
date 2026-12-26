@@ -51,6 +51,80 @@ pub fn show(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     });
 }
 
+fn api_panel(ui: &mut Ui, t: &Theme, e: &mut Engine, team: &[Agent]) {
+    use crate::billing::{Credits,Usage};
+    let preview = util::design_preview();
+    let mut totals = e.api_totals;
+    if preview {
+        totals[Agent::Anthropic.i()] = Usage { input:42000,read:326000,write:58000,output:23000,requests:32,
+            nano_usd:786300000,saved:836700000,compared:32,..Default::default() };
+        totals[Agent::OpenAI.i()] = Usage { input:12000,read:48000,output:12000,requests:8,
+            nano_usd:222000000,saved:108000000,compared:8,..Default::default() };
+    }
+    let mut all = Usage::default();
+    for u in totals { all.add(u); }
+    let claude = totals[Agent::Anthropic.i()].requests > 0 || e.set.anthropic_credits.is_some() || team.contains(&Agent::Anthropic);
+    if all.requests == 0 && !claude && !team.iter().any(|a| a.api().is_some()) { return; }
+    section(ui,t,"API costs · USD");
+    card(ui,t,|ui| {
+        ui.set_width(ui.available_width());
+        if all.requests > 0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(strong(format!("Spend  {}",all.cost()),t,3.));
+                let color = if all.saved < 0 {t.warn} else if all.saved > 0 {t.good} else {t.muted};
+                ui.label(txt(all.savings(),t,1.,color));
+            });
+            ui.add(Label::new(txt(format!("Since tracking began · {} of {} requests compared with uncached pricing, including write premiums. ~ marks estimated spend.",all.compared,all.requests),t,-1.,t.muted)).wrap());
+            if all.unpriced > 0 {
+                ui.label(txt(format!("{} requests excluded from spend due to missing pricing or usage.",all.unpriced),t,-1.,t.warn));
+            }
+            for p in crate::api::PROVIDERS {
+                let u = totals[p.agent.i()];
+                if u.requests==0 {continue;}
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(strong(p.name,t,0.));
+                    ui.label(txt(u.cost(),t,0.,t.text));
+                    ui.label(txt(u.savings(),t,-1.,if u.saved < 0 { t.warn } else { t.muted }));
+                });
+                ui.add(Label::new(txt(u.detail(),t,-1.,t.muted)).wrap())
+                    .on_hover_text(format!("{} provider-reported charges · {} estimates · {} unpriced", u.reported,u.requests-u.reported-u.unpriced,u.unpriced));
+            }
+        } else { ui.label(txt("API costs will appear after the first request.",t,0.,t.muted)); }
+        if !claude { return; }
+        let u = totals[Agent::Anthropic.i()];
+        ui.separator();
+        ui.label(strong("Anthropic credits",t,0.));
+        let credits = if preview { Some(Credits {usd:20.,at_cost:0,unknown:0}) } else { e.set.anthropic_credits };
+        let label = match credits.map(|c| c.remaining(u)) {
+            Some(Some(d)) => format!("Estimated credits left  ${d:.2}"),
+            Some(None) => "Credits unknown · update your balance".into(),
+            None => "Set a balance to estimate remaining credits".into(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(strong(label,t,0.));
+            ui.hyperlink_to("Claude Billing", "https://platform.claude.com/spending/billing");
+            ui.hyperlink_to("Pricing", "https://platform.claude.com/docs/en/about-claude/pricing");
+        });
+        ui.add(Label::new(txt("Local estimate only. Enter your current USD balance again after other spending, top-ups, credit expiry or switching accounts.",t,-1.,t.muted)).wrap());
+        if preview { return; }
+        let id = ui.scope_id().with("anthropic-balance");
+        let mut draft = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(TextEdit::singleline(&mut draft).desired_width(132.).hint_text("Balance in USD"));
+            let amount = draft.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.);
+            if ui.add_enabled_ui(amount.is_some(),|ui| plain(ui,t,"Set balance")).inner.clicked()
+                && let Some(usd) = amount {
+                e.set.anthropic_credits = Some(Credits { usd, at_cost:u.nano_usd,unknown:u.unpriced });
+                e.set.save();
+                draft.clear();
+            }
+            if credits.is_some() && plain(ui,t,"Clear").clicked() { e.set.anthropic_credits = None; e.set.save(); draft.clear(); }
+        });
+        ui.data_mut(|d| d.insert_temp(id,draft));
+    });
+}
+
 fn dashboard(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     let mut refresh = false;
     ui.horizontal(|ui| {
@@ -74,9 +148,10 @@ fn dashboard(ui: &mut Ui, t: &Theme, e: &mut Engine) {
         .collect();
     let series: Vec<(&str, Color32)> = Agent::ALL.into_iter().map(|a| (a.name(), t.agent(a))).collect();
     chart(ui, t, "Tandem", &bars, &series, "Send a message to start tracking tokens, including cached input.");
+    let team = e.team();
+    api_panel(ui,t,e,&team);
     section(ui, t, "Account limits");
     let gap = 12.0;
-    let team = e.team();
     if team.is_empty() {
         ui.label(txt("Connect an agent in Settings to see its limits.", t, -1.0, t.muted));
     }
@@ -146,8 +221,8 @@ fn limits(ui: &mut Ui, t: &Theme, e: &Engine, a: Agent, w: f32) {
         ui.set_min_height(if l.is_empty() { 62.0 } else { 130.0 });
         let acc = &e.account[a.i()];
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.5, t.agent(a));
+            let (r, _) = ui.allocate_exact_size(vec2(19.0, 19.0), Sense::hover());
+            super::marks::paint(ui, a, r.center(), 18., t.agent(a));
             ui.label(strong(a.name(), t, 1.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let plan = if util::design_preview() { "Preview".to_owned() } else if a.api().is_some() { "API".to_owned() } else { plan_name(&acc.plan) };

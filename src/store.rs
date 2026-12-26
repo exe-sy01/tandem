@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, Transaction, params};
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
 }
 
 pub struct Row {
@@ -31,11 +31,29 @@ impl Store {
              CREATE TABLE IF NOT EXISTS sessions(
                id TEXT PRIMARY KEY, title TEXT, cwd TEXT, pinned INT, archived INT, created INT, updated INT,
                claude_id TEXT, codex_id TEXT, seen0 INT, seen1 INT, cfg TEXT, preview TEXT);
+             CREATE TABLE IF NOT EXISTS bot_routes(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, role TEXT, callback TEXT);
+             CREATE TABLE IF NOT EXISTS bot_jobs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               route TEXT, name TEXT, sender TEXT, task TEXT, state TEXT, result TEXT, updated INTEGER, token TEXT UNIQUE, expires INTEGER);
+             CREATE TABLE IF NOT EXISTS bot_delegations(
+               job TEXT PRIMARY KEY REFERENCES bot_jobs(id) ON DELETE CASCADE,
+               request TEXT NOT NULL, parent TEXT, depth INTEGER NOT NULL, started INTEGER);
+             CREATE INDEX IF NOT EXISTS bot_budget ON bot_delegations(started);
+             CREATE INDEX IF NOT EXISTS bot_request ON bot_delegations(request);
+             CREATE INDEX IF NOT EXISTS bot_chat ON bot_jobs(session);
              CREATE TABLE IF NOT EXISTS items(
                id TEXT PRIMARY KEY, session TEXT REFERENCES sessions(id) ON DELETE CASCADE, ord INT, json TEXT);
              CREATE INDEX IF NOT EXISTS items_by ON items(session, ord);
+             CREATE TABLE IF NOT EXISTS api_cost(
+               agent TEXT, raw INT, hits INT, writes INT, output INT, nano_usd INT, unpriced INT,
+               saved INT, compared INT, reported INT);
+             CREATE TABLE IF NOT EXISTS anthropic_cost(
+               id INTEGER PRIMARY KEY, raw INT, hits INT, writes INT, output INT, nano_usd INT, unpriced INT);
              CREATE TABLE IF NOT EXISTS spent(
                ts INT, agent TEXT, model TEXT, session TEXT, input INT, cached INT, output INT);
+             CREATE TABLE IF NOT EXISTS chat_saves(
+               id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               name TEXT NOT NULL, created INT NOT NULL, snapshot TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS saves_by_chat ON chat_saves(session,id);
              CREATE TABLE IF NOT EXISTS checkpoints(
                session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, json TEXT);
              CREATE TABLE IF NOT EXISTS members(
@@ -152,6 +170,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn save_chat(&self, id: &str, name: &str, snapshot: &str) -> Result<()> {
+        self.db.execute("INSERT INTO chat_saves(session,name,created,snapshot) VALUES (?1,?2,?3,?4)",
+            params![id, name, crate::util::now(), snapshot])?;
+        Ok(())
+    }
+
+    pub fn chat_saves(&self, id: &str) -> Result<Vec<(i64, String, i64)>> {
+        let mut stmt = self.db.prepare("SELECT id,name,created FROM chat_saves WHERE session=?1 ORDER BY id DESC")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn snapshot(&self, chat: &str, key: i64) -> Result<String> {
+        Ok(self.db.query_row("SELECT snapshot FROM chat_saves WHERE session=?1 AND id=?2",
+            params![chat,key], |r| r.get(0))?)
+    }
+
+    pub fn remove_save(&self, chat: &str, key: i64) -> Result<()> {
+        self.db.execute("DELETE FROM chat_saves WHERE session=?1 AND id=?2", params![chat,key])?;
+        Ok(())
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         self.db.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         Ok(())
@@ -163,6 +203,40 @@ impl Store {
             params![crate::util::now(), agent.name(), model, session, input as i64, cached as i64, output as i64],
         )?;
         Ok(())
+    }
+
+    pub fn record_api(&mut self, agent:Agent, model: &str, session: &str, u: crate::billing::Usage) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT INTO spent VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![crate::util::now(), agent.name(), model, session, i64::try_from(u.prompt())?, i64::try_from(u.read)?, i64::try_from(u.output)?])?;
+        tx.execute("INSERT INTO api_cost(agent,raw,hits,writes,output,nano_usd,unpriced,saved,compared,reported)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![agent.name(),i64::try_from(u.input)?, i64::try_from(u.read)?, i64::try_from(u.write)?,
+                i64::try_from(u.output)?, i64::try_from(u.nano_usd)?, i64::try_from(u.unpriced)?,
+                u.saved,i64::try_from(u.compared)?,i64::try_from(u.reported)?])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn api_totals(&self) -> Result<[crate::billing::Usage; N]> {
+        // Earlier builds stored Anthropic charges without a model or a cache TTL.
+        // Keep that spend in credit calculations without inventing historical savings.
+        let mut totals = [crate::billing::Usage::default(); N];
+        let mut q = self.db.prepare("SELECT agent,sum(raw),sum(hits),sum(writes),sum(output),sum(nano_usd),
+            sum(unpriced),count(*),sum(saved),sum(compared),sum(reported) FROM (
+            SELECT agent,raw,hits,writes,output,nano_usd,unpriced,saved,compared,reported FROM api_cost
+            UNION ALL SELECT ?1,raw,hits,writes,output,nano_usd,unpriced,0,0,0 FROM anthropic_cost
+            ) GROUP BY agent")?;
+        let mut rows = q.query([Agent::Anthropic.name()])?;
+        while let Some(r) = rows.next()? {
+            let Some(agent) = Agent::named(&r.get::<_,String>(0)?) else { continue };
+            let sum = |i:usize| r.get::<_,i64>(i).map(|n| n as u64);
+            totals[agent.i()] = crate::billing::Usage {
+                input:sum(1)?,read:sum(2)?,write:sum(3)?,output:sum(4)?,nano_usd:sum(5)?,
+                unpriced:sum(6)?,requests:sum(7)?,saved:r.get(8)?,compared:sum(9)?,reported:sum(10)?
+            };
+        }
+        Ok(totals)
     }
 
     /// Tokens per local day, oldest first, for each agent.
@@ -194,6 +268,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_charges_survive_reopen_without_changing_legacy_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.db");
+        let mut s=Store::open(&path).unwrap();
+        s.db.execute("INSERT INTO anthropic_cost(raw,hits,writes,output,nano_usd,unpriced) VALUES(10,20,30,40,500,0)",[]).unwrap();
+        let mut u=crate::billing::Usage {requests:1, nano_usd:300, saved:-50, compared:1,..Default::default()};
+        s.record_api(Agent::Anthropic,"claude","s",u).unwrap();
+        u.saved=100;
+        s.record_api(Agent::OpenAI,"gpt","s",u).unwrap();
+        drop(s);
+        let totals=Store::open(&path).unwrap().api_totals().unwrap();
+        let a=totals[Agent::Anthropic.i()];
+        assert_eq!((a.nano_usd,a.requests,a.compared,a.saved),(800,2,1,-50));
+        assert_eq!(totals[Agent::OpenAI.i()],u);
+        assert!(a.savings().contains("partial"));
+        let old:crate::billing::Usage=serde_json::from_str(r#"{"requests":1,"nano_usd":500}"#).unwrap();
+        assert_eq!(old.compared,0);
+    }
+
     #[test]
     fn round_trip_and_cascade() {
         let p = std::env::temp_dir().join(format!("tandem-test-{}.db", uuid::Uuid::new_v4()));

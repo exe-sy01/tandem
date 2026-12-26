@@ -3,11 +3,15 @@ use super::*;
 use engine::Session;
 use std::collections::HashMap;
 mod blender;
+mod sessions;
+mod bots;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tab {
     #[default]
     Live,
+    Sessions,
+    Bots,
     Workflow,
     Design,
     Plan,
@@ -15,8 +19,10 @@ enum Tab {
     Terminal,
     Review,
 }
-const TABS: [Tab; 7] = [
+const TABS: [Tab; 9] = [
     Tab::Live,
+    Tab::Sessions,
+    Tab::Bots,
     Tab::Workflow,
     Tab::Design,
     Tab::Plan,
@@ -29,12 +35,15 @@ const TABS: [Tab; 7] = [
 pub(super) struct Studio {
     pub open: bool,
     tab: Tab,
+    transition: Option<(Tab, f64)>,
     lead: Option<Agent>,
     helper: Option<String>,
     compare: [Option<String>; 2],
     panels: [project::ProjectPanel; 2],
     feedback: String,
     blender: blender::Preview,
+    bots: bots::Panel,
+    sessions: sessions::Peers,
 }
 fn hint(ui: &mut Ui, t: &Theme, s: impl Into<String>) {
     ui.label(txt(s, t, -1., t.muted));
@@ -108,6 +117,7 @@ fn activity_row(
     ui: &mut Ui,
     t: &Theme,
     selected: bool,
+    agent: Agent,
     color: Color32,
     name: &str,
     detail: &str,
@@ -120,8 +130,7 @@ fn activity_row(
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     p.rect_filled(rect, t.r(), t.tint(t.accent, 0.14).gamma_multiply(h));
     let center = rect.left_center() + vec2(25., 0.);
-    p.circle_filled(center, 13., t.tint(color, 0.14));
-    p.circle_filled(center, 5., color);
+    super::marks::paint(ui, agent, center, 20., color);
     p.text(
         rect.min + vec2(51., 8.),
         Align2::LEFT_TOP,
@@ -165,19 +174,23 @@ impl Studio {
             .inner_margin(Margin::symmetric(pad, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.;
+                    ui.spacing_mut().item_spacing.x = 4.;
                     for tab in TABS {
-                        let c = if tab == self.tab { t.accent } else { t.muted };
-                        if ui
-                            .add(
-                                Button::new(txt(format!("{tab:?}"), t, -0.5, c))
-                                    .frame(tab == self.tab)
-                                    .selected(tab == self.tab)
-                                    .min_size(vec2(0., 32.))
-                                    .corner_radius(t.r_small()),
-                            )
-                            .clicked()
-                        {
+                        let active = tab == self.tab;
+                        let label = if tab == Tab::Bots { "Grok Bots".into() } else { format!("{tab:?}") };
+                        let font = t.b(-1.);
+                        let width = ui.painter().layout_no_wrap(label.clone(), font.clone(), t.text).size().x + 20.;
+                        let (rect, r) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
+                        let k = anim(ui, t, r.id.with("tab"), active);
+                        let h = anim(ui, t, r.id, r.hovered() || r.has_focus());
+                        ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, &label, font, theme::mix(t.muted,t.text,k.max(h)));
+                        if k > 0. {
+                            let line = Rect::from_center_size(rect.center_bottom(), vec2((width - 16.) * k, 2.));
+                            ui.painter().rect_filled(line, 1., t.accent);
+                        }
+                        r.widget_info(|| WidgetInfo::selected(Role::Button, true, active, &label));
+                        if r.clicked() {
                             self.tab = tab;
                         }
                     }
@@ -196,17 +209,32 @@ impl Studio {
                     .id_salt(key)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if t.anim {
+                            let now = ui.input(|i| i.time);
+                            if self.transition.is_none_or(|(tab, _)| tab != self.tab) {
+                                self.transition = Some((self.tab, now));
+                            }
+                            if let Some((_, start)) = self.transition {
+                                let progress = ((now - start) as f32 / t.duration).clamp(0., 1.);
+                                if progress < 1. {
+                                    ui.multiply_opacity(1. - 0.55 * (1. - progress).powi(3));
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
                         ui.add_space(12.);
                         ui.push_id(key, |ui| {
                             ui.set_width(ui.available_width().min(ui.clip_rect().width()));
                             match self.tab {
                                 Tab::Live => self.live(ui, t, &e.sessions[i]),
+                                Tab::Bots => self.bots.show(ui, t, e, i),
+                                Tab::Sessions => self.sessions.show(ui, t, e, i),
                                 Tab::Workflow => self.workflow(ui, t, &e.sessions[i]),
                                 Tab::Terminal => self.terminal(ui, t, e, i),
                                 Tab::Review => self.review(ui, t, e, i),
                                 Tab::Plan => self.plan(ui, t, e, i, answers),
                                 Tab::Design => self.design(ui, t, e, i),
-                                Tab::Blender => self.blender.show(ui, t),
+                                Tab::Blender => self.blender.show(ui, t, &e.sessions[i]),
                             }
                         });
                     });
@@ -263,6 +291,7 @@ impl Studio {
                     ui,
                     t,
                     active && this.helper.is_none(),
+                    a,
                     t.agent(a),
                     a.name(),
                     &agent_label(s, a),
@@ -281,6 +310,7 @@ impl Studio {
                             ui,
                             t,
                             active && this.helper.as_ref() == Some(key),
+                            a,
                             t.agent(a),
                             &format!("{}  /  Subagent {}", a.name(), idx + 1),
                             label,

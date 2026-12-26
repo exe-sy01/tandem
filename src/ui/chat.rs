@@ -19,6 +19,7 @@ pub struct Chat {
     #[cfg(all(test, feature = "harness"))]
     pub(super) test_scroll: Option<(Rect, f32, f32)>,
     pub(super) office: super::office::Office,
+    pub(super) preview_studio: Option<bool>,
     pub(super) studio: super::studio::Studio,
     // Offscreen rows provide scroll estimates. Visible rows always measure at the current width.
     heights: HashMap<String, (f32, u64)>,
@@ -26,6 +27,9 @@ pub struct Chat {
     open: HashSet<String>,
     epoch: u64,
     session: String,
+    restore_offset: Option<f32>,
+    save_name: String,
+    deleting_save: Option<i64>,
     // The talk directory check can create directories. Do it only when the path changes.
     project: (String, Option<String>),
     pub focus: bool,
@@ -106,37 +110,49 @@ enum Art {
 #[derive(Clone, PartialEq, Debug)]
 enum Group {
     One(usize),
+    Receipt([usize;2]),
     Turn(Agent, Vec<usize>),
 }
 
-/// Parallel replies stay grouped by author in order of first appearance. Each has
-/// its own height estimate, so a streaming reply cannot invalidate its siblings.
+/// Keep parallel replies together within each exchange. A user correction
+/// can begin a new exchange without changing the provider's turn number.
 fn groups(items: &[Item]) -> Vec<Group> {
     let mut out: Vec<Group> = vec![];
     let mut at: HashMap<(Agent, u64), usize> = HashMap::new();
     for (i, it) in items.iter().enumerate() {
-        match it.author.agent() {
-            Some(a) => {
-                match at.get(&(a, it.turn)) {
-                Some(g) => {
-                    if let Group::Turn(_, v) = &mut out[*g] {
-                        v.push(i);
-                    }
-                }
-                None => {
-                    at.insert((a, it.turn), out.len());
-                    out.push(Group::Turn(a, vec![i]));
-                }
-                }
-                // What anyone says after a message between them belongs below it.
-                if matches!(&it.body, Body::Text { to: Some(_), .. } | Body::Text { peer: true, .. }) {
-                    at.clear();
-                }
+        let Some(a) = it.author.agent() else {
+            at.clear();
+            if i>0 && matches!(out.last(),Some(Group::One(_))) && correction_pair(&items[i-1],it) {
+                out.pop();
+                out.push(Group::Receipt([i-1,i]));
+            } else {
+                out.push(Group::One(i));
             }
-            None => out.push(Group::One(i)),
+            continue;
+        };
+        let key=(a,it.turn);
+        let index=*at.entry(key).or_insert_with(|| {
+            // After a handoff the speaker can continue directly underneath.
+            if !matches!(out.last(),Some(Group::Turn(prev,v)) if *prev==a && items[v[0]].turn==it.turn) {
+                out.push(Group::Turn(a,vec![]));
+            }
+            out.len()-1
+        });
+        if let Group::Turn(_,v)=&mut out[index] {v.push(i);}
+        if matches!(&it.body, Body::Text { to: Some(_), .. } | Body::Text { peer: true, .. }) {
+            at.clear();
         }
     }
     out
+}
+
+fn correction_pair(first:&Item,second:&Item)->bool {
+    if first.author!=Author::System || second.author!=Author::System {return false;}
+    let (Body::Notice{text:sent,error:false},Body::Notice{text:accepted,error:false})=(&first.body,&second.body) else{return false;};
+    if let Some(name)=sent.strip_prefix("Sent the correction to ").and_then(|v|v.strip_suffix("'s current turn.")){
+        return accepted.strip_suffix(" accepted the correction.")==Some(name);
+    }
+    sent=="Waiting for ChatGPT to accept the correction." && accepted=="ChatGPT accepted the correction in its running turn."
 }
 
 impl Chat {
@@ -177,9 +193,16 @@ impl Chat {
             self.arts.clear();
             self.thumbs.clear();
             self.focus = true;
-            self.jump = true;
+            let view = e.set.reading.get(id);
+            self.restore_offset = view.and_then(|v| v.offset);
+            self.open = view.map(|v| v.expanded.clone()).unwrap_or_default();
+            self.pins_open = view.is_some_and(|v| v.pins_open);
+            self.save_name.clear();
+            self.deleting_save = None;
+            self.jump = self.restore_offset.is_none();
             self.index(&e.sessions[si].cwd);
         }
+        if let Some(open)=self.preview_studio.take(){self.studio.open=open;}
         e.sessions[si].unread = false;
         let cwd = &e.sessions[si].cwd;
         if self.project.0 != *cwd {
@@ -187,6 +210,7 @@ impl Chat {
         }
         self.team = e.team();
         self.masthead(ui, t, e, si);
+        if self.opened.is_some() { return; }
         let inset = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 22 };
         let room = ui.available_height();
         Panel::bottom("composer")
@@ -232,7 +256,7 @@ impl Chat {
 
     fn transcript(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, open_file: &mut Option<String>) {
         let mut acts: Vec<Act> = self.pending_edit.take().map(Act::Edit).into_iter().collect();
-        let (think, expand, compact, cw) = (e.set.show_thinking, e.set.expand_tools, e.set.compact_tools, e.set.chat_width);
+        let (think, expand, compact, cw) = (e.set.show_thinking, e.set.expand_tools, e.set.compact_tools, t.chat_width);
         for a in Agent::ALL {
             if self.names[a.i()].len() != e.models[a.i()].len() {
                 self.names[a.i()] = e.models[a.i()].clone();
@@ -253,8 +277,12 @@ impl Chat {
             return;
         }
         let gs = self.grouped.as_ref().unwrap().2.clone();
+        let mut latest=[None;N];
+        for group in gs.iter().rev() {
+            if let Group::Turn(a,v)=group { latest[a.i()].get_or_insert(v[0]); }
+        }
         let arrival = self.arriving.and_then(|(index, start)| {
-            let progress = ((ui.input(|i| i.time) - start) / 0.19).clamp(0., 1.) as f32;
+            let progress = ((ui.input(|i| i.time) - start) / f64::from(t.duration)).clamp(0., 1.) as f32;
             (t.anim && progress < 1.).then_some((index, 1. - 0.65 * (1. - progress).powi(3)))
         });
         if arrival.is_none() {
@@ -265,6 +293,8 @@ impl Chat {
         let mut area = ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).stick_to_bottom(jump || !self.find.open);
         if self.top {
             area = area.vertical_scroll_offset(0.0);
+        } else if let Some(y) = self.restore_offset.take().filter(|_| !jump) {
+            area = area.vertical_scroll_offset(y).stick_to_bottom(false);
         } else if jump {
             // Fresh state starts pinned to the measured end and drops any old scroll
             // momentum. An oversized offset rubber-bands and corrupts row measurements.
@@ -279,6 +309,7 @@ impl Chat {
             for g in gs.iter() {
                 let idx: &[usize] = match g {
                     Group::One(i) => std::slice::from_ref(i),
+                    Group::Receipt(pair) => pair,
                     Group::Turn(_, v) => v,
                 };
                 let key = &s.items[idx[0]].id;
@@ -308,9 +339,22 @@ impl Chat {
                         }
                         match g {
                             Group::One(i) => self.user(ui, t, s, *i, &mut acts),
-                            Group::Turn(a, v) => self.turn(ui, t, s, *a, v, think, expand, compact, &mut acts),
+                            Group::Receipt([first,last]) => {
+                                if let (Body::Notice{text:sent,..},Body::Notice{text:accepted,..})=(&s.items[*first].body,&s.items[*last].body){
+                                    ui.spacing_mut().interact_size.y = t.size + 2.;
+                                    ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(txt(format!("{}  {accepted}", ic::CHECK), t, -2., t.muted)).on_hover_text(sent);
+                                    }));
+                                }
+                            }
+                            Group::Turn(a, v) => self.turn(ui, t, s, *a, v, latest[a.i()]==Some(v[0]), think, expand, compact, &mut acts),
                         }
-                        ui.add_space(t.gap * 2.5);
+                        let receipt=matches!(g,Group::One(i) if s.items[*i].author==Author::User && s.items.get(*i+1).is_some_and(|it|it.author==Author::System));
+                        if !receipt {
+                            let notice = matches!(g, Group::Receipt(_))
+                                || matches!(g, Group::One(i) if s.items[*i].author == Author::System);
+                            ui.add_space(if notice { t.gap } else { t.gap * 2.5 });
+                        }
                     }));
                 });
                 self.heights.insert(key.clone(), (r.response.rect.height(), rev));
@@ -393,6 +437,13 @@ impl Chat {
         {
             self.test_scroll = Some((scrolled.inner_rect, scrolled.content_size.y, scrolled.state.unclamped_offset().y));
         }
+        if !self.find.open && !self.top {
+            let offset = scrolled.state.clamped_offset().y;
+            let remaining = scrolled.content_size.y - scrolled.inner_rect.height() - offset;
+            let view = e.set.reading.entry(s.id.clone()).or_default();
+            view.offset = (remaining > 3.).then_some(offset);
+            view.pins_open = self.pins_open;
+        }
         self.latest(ui, t, scrolled);
         for a in acts {
             match a {
@@ -400,6 +451,7 @@ impl Chat {
                     if !self.open.remove(&id) {
                         self.open.insert(id);
                     }
+                    e.set.reading.entry(self.session.clone()).or_default().expanded.clone_from(&self.open);
                     self.epoch += 1;
                 }
                 Act::OpenFile(p) => *open_file = Some(p),
@@ -444,7 +496,7 @@ impl Chat {
                 Act::Plan(super::project::PlanAct::Approve(build)) => e.approve_plan(si, build),
                 Act::Plan(super::project::PlanAct::Tasks) => e.approve_plan_tasks(si),
                 Act::Link(l) => {
-                    let local = !l.contains("://") && !l.starts_with("mailto:");
+                    let local = l.starts_with("file:///") || !l.contains("://") && !l.starts_with("mailto:");
                     if local {
                         *open_file = Some(l.split('#').next().unwrap_or(&l).to_string());
                     } else if l.starts_with("http://") || l.starts_with("https://") {
@@ -616,13 +668,55 @@ impl Chat {
 
     fn user(&mut self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, n: usize, acts: &mut Vec<Act>) {
         let (it, cwd) = (&s.items[n], &s.cwd);
+        if let (Some(bot), Body::Notice {text,..})=(&it.bot,&it.body) {
+            let (label,color)=match bot.status.as_str(){
+                "done"=>("Completed",t.good),"failed"=>("Failed",t.bad),_=>("Working",t.accent)
+            };
+            ui.push_id(&it.id,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    let (r,_)=ui.allocate_exact_size(vec2(23.,23.),Sense::hover());
+                    super::marks::paint(ui,Agent::Grok,r.center(),21.,t.grok);
+                    ui.label(strong(&bot.name,t,1.));
+                    ui.label(txt("Grok Bot",t,-1.,t.muted));
+                    ui.label(txt(label,t,-1.,color));
+                    ui.label(txt(util::ago(it.ts),t,-2.,t.muted));
+                    if icon(ui,t,ic::COPY,"Copy reply").clicked(){ui.ctx().copy_text(text.clone())}
+                });
+                let count=bot.history.len().saturating_sub(usize::from(bot.status=="working"));
+                if count>0 {
+                    CollapsingHeader::new(txt(format!("Progress · {count}"),t,-1.,t.muted)).id_salt("history").show(ui,|ui|{
+                        for (ts,line) in bot.history.iter().take(count){
+                            ui.label(txt(format!("{}   {line}",util::ago(*ts)),t,-1.,t.muted));
+                        }
+                    });
+                }
+                ui.add(Label::new(txt(text,t,0.,if bot.status=="failed"{t.bad}else{t.text})).wrap().selectable(true));
+                for (id,title,kind) in &bot.artifacts{self.artifact(ui,t,id,title,kind);}
+                for warning in &bot.warnings{ui.colored_label(t.bad,warning);}
+                ui.add_space(8.);
+            });
+            return
+        }
         let pinned = s.cfg.pinned.contains(&it.id);
         match &it.body {
             Body::Text { text, to, files, .. } => {
-                let card = Frame::new()
-                    .fill(mix(t.raised, t.accent, 0.035))
-                    .corner_radius((t.radius + 3.0) as u8)
-                    .inner_margin(Margin { left: 16, right: 14, top: 10, bottom: 14 })
+                let width=ui.available_width();
+                let limit=if width<380. {width*0.95} else {width*t.bubble_width};
+                let bubble=if files.is_empty() && text.len()<650 {
+                    let measured=ui.painter().layout_no_wrap(text.clone(),t.f(0.5),t.text).size().x;
+                    (measured+38.).max(236.).min(limit)
+                }else{limit};
+                let card = ui.horizontal_top(|ui|{
+                    ui.spacing_mut().item_spacing.x=0.;
+                    ui.add_space(width-bubble);
+                    ui.vertical(|ui|{
+                        ui.set_width(bubble);
+                        ui.spacing_mut().item_spacing.x=7.;
+                        Frame::new()
+                    .fill(t.bubble)
+                    .stroke(Stroke::new(1.,mix(t.line,t.accent,0.28)))
+                    .corner_radius(CornerRadius{se:4,..CornerRadius::same((t.radius+5.) as u8)})
+                    .inner_margin(Margin { left: 15, right: 13, top: 7, bottom: 12 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let hover = ui.response().container_hovered();
@@ -641,15 +735,18 @@ impl Chat {
                                 more
                             }).inner
                         }).inner;
-                        ui.add(Label::new(RichText::new(text).font(t.f(0.5)).line_height(Some((t.size * 1.5).round()))).wrap().selectable(true));
+                        ui.add(Label::new(RichText::new(text).color(t.user_text).font(t.f(0.5)).line_height(Some((t.size * 1.5).round()))).wrap().selectable(true));
                         if !files.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 for f in files {
                                     match self.thumb(ui.ctx(), f) {
                                         Some(tex) => {
                                             if ui.add(Image::new(&tex).max_size(vec2(ui.max_rect().width(), 96.0)).corner_radius(t.r_small()).sense(Sense::click())).on_hover_text(util::rel(f, cwd)).clicked() {
-                                                let _ = open::that(f);
+                                                super::gallery::request(ui.ctx(),Some(f.into()));
                                             }
+                                        }
+                                        None if super::gallery::supported(std::path::Path::new(f)) => {
+                                            if plain(ui,t,&util::base_name(f)).clicked(){super::gallery::request(ui.ctx(),Some(f.into()));}
                                         }
                                         None => {
                                             ui.label(txt(format!("{} {}", ic::PAPERCLIP, util::rel(f, cwd)), t, -2.0, t.muted));
@@ -659,7 +756,9 @@ impl Chat {
                             });
                         }
                         more
-                    });
+                    })
+                    }).inner
+                }).inner;
                 let mut commands = |ui: &mut Ui| {
                     ui.set_width(205.);
                     if menu_item(ui, t, ic::COPY, "Copy message") {
@@ -678,23 +777,25 @@ impl Chat {
                 Popup::menu(&card.inner).show(&mut commands);
                 card.response.container_context_menu(commands);
             }
-            Body::Notice { text, error } => self.notice(ui, t, text, *error),
+            Body::Notice { text, error } => self.notice(ui, t, text, *error, false),
             _ => {}
         }
     }
 
-    fn notice(&self, ui: &mut Ui, t: &Theme, text: &str, error: bool) {
-        let col = if error { t.bad } else { t.muted };
+    fn notice(&self, ui: &mut Ui, t: &Theme, text: &str, error: bool, api: bool) {
+        let col = if error { t.critical(t.bg) } else { t.muted };
+        let source = crate::sounds::source(text).or(api.then_some("API request"));
+        let message = if error && let Some(source)=source {format!("{source}  ·  {text}")}else{text.to_owned()};
         ui.horizontal_top(|ui| {
             ui.label(RichText::new(if error { ic::WARNING_CIRCLE } else { ic::INFO }).size(15.0).color(col));
-            ui.add(Label::new(txt(text, t, -1.0, col)).wrap().selectable(true));
+            ui.add(Label::new(txt(message, t, -1.0, col)).wrap().selectable(true));
         });
     }
 
     fn header(&self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, a: Agent, live: bool) {
         ui.horizontal(|ui| {
             avatar(ui, t, a, live);
-            ui.label(strong(a.name(), t, 0.5));
+            ui.label(RichText::new(a.name()).font(t.b(0.5)).color(t.agent(a)));
             if live {
                 let run = &s.run[a.i()];
                 let w = if let Some(o) = run.asking {
@@ -714,9 +815,10 @@ impl Chat {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn turn(&mut self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, a: Agent, v: &[usize], think: bool, expand: bool, compact: bool, acts: &mut Vec<Act>) {
-        ui.spacing_mut().item_spacing.y = if t.gap < 6.0 { 4.0 } else { 6.0 };
-        let live = s.busy(a) && s.items[v[0]].turn == s.run[a.i()].turn_no();
+    fn turn(&mut self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, a: Agent, v: &[usize], latest: bool, think: bool, expand: bool, compact: bool, acts: &mut Vec<Act>) {
+        ui.spacing_mut().item_spacing.y = if t.compact { 6.0 } else { 9.0 };
+        let ongoing = s.busy(a) && s.items[v[0]].turn == s.run[a.i()].turn_no();
+        let live=ongoing && latest;
         let entry = &s.items[v[0]];
         let hover = ui.response().container_hovered();
         let heading = ui.horizontal(|ui| {
@@ -726,7 +828,7 @@ impl Chat {
                     acts.push(Act::Stop(a));
                 }
                 let turn = entry.turn;
-                if let Some(c) = s.checkpoints.iter().find(|c| c.agent == a && c.turn == turn && c.post.is_some() && !c.files.is_empty()).filter(|_| !live) {
+                if let Some(c) = s.checkpoints.iter().find(|c| c.agent == a && c.turn == turn && c.post.is_some() && !c.files.is_empty()).filter(|_| !ongoing) {
                     if c.undone {
                         ui.label(txt(format!("{} Undone", ic::ARROW_COUNTER_CLOCKWISE), t, -2.0, t.muted));
                     } else {
@@ -750,6 +852,15 @@ impl Chat {
                 more
             }).inner
         });
+        if a.api().is_some() {
+            let usage = if live { Some(s.run[a.i()].api_usage) } else { v.iter().rev().find_map(|i| s.items[*i].api_usage) };
+            if let Some(u) = usage.filter(|u| u.requests > 0) {
+                let mut line = format!("{} · {} tokens · {} cached", u.cost(), util::tokens(u.prompt()+u.output),util::tokens(u.read));
+                if u.read > 0 || u.write > 0 { line.push_str(&format!(" · {}",u.savings())); }
+                ui.add(Label::new(txt(line,t,-1.5,t.muted)).wrap())
+                    .on_hover_text(format!("USD including helpers and tool rounds. ~ marks a standard-rate estimate. Savings include cache write premiums.\n{}",u.detail()));
+            }
+        }
         let said = v.iter().rev().find(|i| matches!(s.items[**i].body, Body::Text { peer: false, .. })).map(|i| s.items[*i].id.clone());
         let pinned = said.as_ref().is_some_and(|x| s.cfg.pinned.contains(x));
         let mut commands = |ui: &mut Ui| {
@@ -766,7 +877,7 @@ impl Chat {
             {
                 acts.push(Act::Pin(x.clone(), !pinned));
             }
-            if !live {
+            if !ongoing {
                 if menu_item(ui, t, ic::ARROW_CLOCKWISE, &format!("Ask {} again", a.name())) {
                     acts.push(Act::Retry(v[0], a, a));
                 }
@@ -785,6 +896,9 @@ impl Chat {
         if pinned {
             ui.label(txt(format!("{} Pinned", ic::PUSH_PIN), t, -2.0, t.accent)).on_hover_text("The agents are given it with every message");
         }
+        let inset=if ui.available_width()>400.{36}else{12};
+        let body=Frame::new().inner_margin(Margin{left:inset,..Default::default()}).show(ui,|ui|{
+        ui.set_width(ui.available_width());
         for g in steps(&s.items, v, think, expand, compact) {
             if g.len() == 1 {
                 self.item(ui, t, &s.items[g[0]], a, think, expand, acts);
@@ -792,38 +906,36 @@ impl Chat {
             }
             let id = format!("steps {}", s.items[g[0]].id);
             let open = self.open.contains(&id);
-            let now = live && g.last() == v.last();
-            let (title, counts) = used(&s.items, &g);
-            let mut tools = g.iter().filter_map(|i| if let Body::Tool { name, title, .. } = &s.items[*i].body { Some((name, title)) } else { None });
-            let (ic, name, title) = match (tools.next(), tools.next()) {
-                // Just the one, so there is room to say what it was.
-                (Some((n, what)), None) => (tool_icon(n), n.as_str(), what),
-                (None, _) => (ic::BRAIN, "Thought it through", &String::new()),
-                _ => (ic::STACK, "Used", &title),
+            let (summary,counts)=used(&s.items,&g);
+            let thinking=matches!(s.items[g[0]].body,Body::Thinking{..});
+            let commands=g.iter().all(|i|matches!(&s.items[*i].body,Body::Tool{name,..} if name=="Run"));
+            let running=g.iter().any(|i|matches!(s.items[*i].body,Body::Tool{state:ToolState::Running,..}));
+            let failed=g.iter().filter(|i|matches!(s.items[**i].body,Body::Tool{state:ToolState::Failed,..})).count();
+            let (glyph,label,detail)=if thinking {
+                (ic::BRAIN,"Thinking".to_string(),format!("{} entries",g.len()))
+            } else if commands {
+                let detail=if failed>0 {format!("{failed} failed")}else if running {"Running".into()}else{"Completed".into()};
+                (ic::TERMINAL,format!("{} commands",g.len()),detail)
+            } else {
+                (ic::STACK,format!("{} actions",g.len()),summary)
             };
-            if fold(ui, t, &id, ic, name, title, open, now.then_some(ToolState::Running), counts) {
+            let state=if running{Some(ToolState::Running)}else if failed>0{Some(ToolState::Failed)}else{None};
+            if fold(ui,t,&id,glyph,&label,&detail,open,state,counts){
                 acts.push(Act::Toggle(id));
             }
             if open {
-                indent(ui, t, |ui| {
-                    for i in &g {
-                        self.item(ui, t, &s.items[*i], a, think, expand, acts);
+                indent(ui,t,|ui|{
+                    for &i in &g {
+                        if let Body::Thinking{text}=&s.items[i].body{
+                            ui.add(Label::new(txt(text.trim(),t,-1.,t.muted)).wrap().selectable(true));
+                        }else{
+                            self.item(ui,t,&s.items[i],a,think,expand,acts);
+                        }
                     }
                 });
-            } else if now {
-                // What it is doing this moment.
-                let running = g.iter().rev().filter(|i| matches!(&s.items[**i].body, Body::Tool { state: ToolState::Running, .. })).take(3);
-                let mut show: Vec<usize> = running.copied().collect();
-                show.reverse();
-                if show.is_empty() {
-                    show.extend(g.last());
-                }
-                for i in show {
-                    self.item(ui, t, &s.items[i], a, think, expand, acts);
-                }
             }
         }
-        if !live {
+        if !ongoing {
             let names = reply_skills(&s.items, v);
             if !names.is_empty() {
                 let mut line = text::LayoutJob::default();
@@ -831,6 +943,11 @@ impl Chat {
                 line.append(&names.join("  ·  "), 0.0, text::TextFormat::simple(t.f(-1.5), t.muted));
                 ui.add(Label::new(line).wrap());
             }
+        }
+        });
+        let rect=body.response.rect;
+        if inset>12 && rect.height()>4.{
+            ui.painter().vline(rect.left()+13.,rect.y_range(),Stroke::new(1.5,mix(t.bg,t.agent(a),0.25)));
         }
     }
 
@@ -840,21 +957,25 @@ impl Chat {
             Body::Text { text, to, peer, files } => {
                 if *peer {
                     let to = to.unwrap_or_default().label();
-                    Frame::new().fill(t.tint(t.agent(a), 0.08)).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    Frame::new().fill(t.peer).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(txt(format!("{} to {to}", ic::CHATS), t, -2.0, t.muted));
+                        ui.label(txt(format!("{}  {}  →  {to}", ic::CHATS, a.name()), t, -1.0, t.peer_ink));
                         let b = self.blocks(it, text);
-                        if let Some(md::Click::Link(l)) = md::show(ui, t, &b, t.text) {
+                        if let Some(md::Click::Link(l)) = md::show(ui, t, &b, t.agent_text) {
                             acts.push(Act::Link(l));
                         }
                     });
                     return;
                 }
                 let b = self.blocks(it, text);
-                if let Some(md::Click::Link(l)) = ui.push_id(&it.id, |ui| md::show(ui, t, &b, t.text)).inner {
+                if let Some(md::Click::Link(l)) = ui.push_id(&it.id, |ui| md::show(ui, t, &b, t.agent_text)).inner {
                     acts.push(Act::Link(l));
                 }
-                for path in files.iter().filter(|f| crate::media::managed(f).is_some()) {
+                for path in files.iter().filter(|f|super::gallery::supported(std::path::Path::new(f))) {
+                    if crate::media::mime(std::path::Path::new(path)).is_none(){
+                        if plain(ui,t,&format!("View image  ·  {}",util::base_name(path))).clicked(){ acts.push(Act::OpenFile(path.clone())); }
+                        continue;
+                    }
                     let label=if crate::media::mime(std::path::Path::new(path)).unwrap().starts_with("audio") { "▶ Preview audio" } else { "▶ Preview video" };
                     if primary(ui,t,label).clicked() { acts.push(Act::OpenFile(path.clone())); }
                 }
@@ -872,9 +993,9 @@ impl Chat {
                     return;
                 }
                 let open = self.open.contains(&it.id);
-                let label = if it.live { "Thinking" } else { "Thought it through" };
-                let first = text.trim().lines().next().unwrap_or("").replace("**", "");
-                if fold(ui, t, &it.id, ic::BRAIN, label, &first, open, None, None) {
+                let label = "Thinking";
+                let first = if it.live { "In progress" } else if open { "" } else { "Show details" };
+                if fold(ui, t, &it.id, ic::BRAIN, label, first, open, None, None) {
                     acts.push(Act::Toggle(it.id.clone()));
                 }
                 if open {
@@ -889,7 +1010,8 @@ impl Chat {
                 let open = self.open.contains(&it.id) != (expand && !diffs.is_empty());
                 let counts = diffs.iter().map(|d| d.counts()).fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
                 let c = (!diffs.is_empty()).then_some(counts);
-                if fold(ui, t, &it.id, tool_icon(name), name, title, open, Some(*state), c) {
+                let label=if name=="Run" {"Command"}else{name};
+                if fold(ui, t, &it.id, tool_icon(name), label, title, open, Some(*state), c) {
                     acts.push(Act::Toggle(it.id.clone()));
                 }
                 if open {
@@ -902,8 +1024,8 @@ impl Chat {
                             });
                             ui.push_id(&d.path, |ui| diff_view(ui, t, &d.diff, &it.id, 320.0));
                         }
-                        if diffs.is_empty() && !input.is_empty() && input != title {
-                            pre(ui, t, input, ("in", &it.id), 180.0, t.text);
+                        if diffs.is_empty() && (name=="Run" || !input.is_empty() && input != title) {
+                            pre(ui, t, if input.is_empty(){title}else{input}, ("in", &it.id), 180.0, t.text);
                         }
                         if !output.trim().is_empty() {
                             pre(ui, t, output.trim_end(), ("out", &it.id), 260.0, if *state == ToolState::Failed { t.bad } else { t.muted });
@@ -911,7 +1033,7 @@ impl Chat {
                     });
                 }
             }
-            Body::Notice { text, error } => self.notice(ui, t, text, *error),
+            Body::Notice { text, error } => self.notice(ui, t, text, *error, a.api().is_some()),
             Body::Artifact { id, title, kind } => self.artifact(ui, t, id, title, kind),
         }
     }
@@ -955,7 +1077,8 @@ impl Chat {
                         let _ = std::fs::copy(&path, to);
                     }
                     if icon(ui, t, ic::ARROW_SQUARE_OUT, "Open").clicked() {
-                        let _ = open::that(&path);
+                        if super::gallery::supported(&path){super::gallery::request(ui.ctx(),Some(path.clone()));}
+                        else {let _=open::that(&path);}
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(Label::new(RichText::new(title).font(t.b(0.0)).color(t.text)).truncate()).on_hover_text(title);
@@ -973,9 +1096,9 @@ impl Chat {
                     let size = tex.size_vec2();
                     let scale = (ui.available_width() / size.x).min(1.0);
                     let image = Image::new((tex.id(), size * scale)).corner_radius(t.r_small());
-                    if matches!(kind, "png" | "jpeg") {
+                    if matches!(kind, "png" | "jpeg" | "svg") {
                         if ui.add(image.sense(Sense::click())).on_hover_cursor(CursorIcon::ZoomIn).on_hover_text("Open full image").clicked() {
-                            let _ = open::that(&path);
+                            super::gallery::request(ui.ctx(),Some(path.clone()));
                         }
                     } else { ui.add(image); }
                 }
@@ -1017,7 +1140,7 @@ impl Chat {
 
     fn composer(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, room: f32) {
         let full = ui.available_width();
-        let w = full.min(e.set.chat_width);
+        let w = full.min(t.chat_width);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space((full - w) / 2.0);
@@ -1546,10 +1669,10 @@ impl Chat {
             });
         }
         let focus = anim(ui, t, edit_id.with("focus"), focused);
-        let border = mix(t.line, t.accent, 0.48 * focus);
+        let border = mix(t.line, t.focus, 0.48 * focus);
         Frame::new()
-            .fill(t.raised)
-            .stroke(Stroke::new(1.0, border))
+            .fill(t.composer)
+            .stroke(Stroke::new(t.border, border))
             .corner_radius((t.radius + 6.0) as u8)
             .inner_margin(Margin { left: 12, right: 10, top: 12, bottom: 10 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1587,8 +1710,16 @@ impl Chat {
                                 }
                                 None => ui.add(Button::new(txt(format!("{} {}  {}", ic::FILE, util::base_name(f), ic::X), t, -2.0, t.text)).fill(t.hover())),
                             };
-                            if r.on_hover_text(format!("{}\nClick to remove", util::base_name(f))).clicked() {
+                            let media=super::gallery::supported(std::path::Path::new(f));
+                            let preview=crate::engine::is_image(f) && self.thumbs.get(f).is_some_and(Option::is_some);
+                            let remove_corner=r.hover_pos().is_some_and(|p|p.x>=r.rect.right()-18. && p.y<=r.rect.top()+18.);
+                            if preview && !remove_corner {
+                                if r.on_hover_text("View image in Tandem").clicked(){super::gallery::request(ui.ctx(),Some(f.into()));}
+                            } else if r.on_hover_text(format!("{}\nClick to remove", util::base_name(f))).clicked() {
                                 rm = Some(n);
+                            }
+                            if media && !preview && icon(ui,t,ic::EYE,"Preview in Tandem").clicked(){
+                                super::gallery::request(ui.ctx(),Some(f.into()));
                             }
                         }
                     });
@@ -2073,6 +2204,23 @@ fn reply_skills<'a>(items: &'a [Item], group: &[usize]) -> Vec<&'a str> {
 fn active_skills(ui: &mut Ui, t: &Theme, cfg: &SessionCfg, session: &str) {
     let mut agents = Agent::ALL.into_iter().filter(|&a| !cfg.of(a).active_skills.is_empty()).peekable();
     if agents.peek().is_none() { return; }
+    let count:usize=agents.clone().map(|a|cfg.of(a).active_skills.len()).sum();
+    if count>3 {
+        let id=ui.make_persistent_id(("skill-list",session));
+        let mut expanded=ui.data(|d|d.get_temp::<bool>(id).unwrap_or(false));
+        let mut line=text::LayoutJob::default();
+        let arrow=if expanded {ic::CARET_DOWN}else{ic::CARET_RIGHT};
+        line.append(&format!("{arrow}  Active skills   "),0.,text::TextFormat::simple(t.f(-1.5),t.muted));
+        for a in agents.clone(){
+            line.append(&format!("{}  {}     ",a.name(),cfg.of(a).active_skills.len()),0.,text::TextFormat::simple(t.b(-1.5),t.agent(a)));
+        }
+        if ui.add(Label::new(line).truncate().sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Show or hide active skills for each agent").clicked(){
+            expanded=!expanded;
+            ui.data_mut(|d|d.insert_temp(id,expanded));
+        }
+        if !expanded {return;}
+    }
     ScrollArea::vertical().id_salt(("active-skills", session)).max_height(76.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         for agent in agents {
@@ -2284,7 +2432,7 @@ fn shown_as_message(b: &Body) -> bool {
 /// A turn in pieces. Steps that follow each other make one piece, so a long job stays short on screen.
 fn steps(items: &[Item], v: &[usize], think: bool, expand: bool, compact: bool) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = vec![];
-    let mut run = false;
+    let mut run = None;
     for i in v {
         let b = &items[*i].body;
         if shown_as_message(b) || matches!(b, Body::Thinking { text } if !think || text.trim().is_empty()) {
@@ -2292,12 +2440,12 @@ fn steps(items: &[Item], v: &[usize], think: bool, expand: bool, compact: bool) 
         }
         // Edits the user wants open stay on their own.
         let step = match b {
-            Body::Thinking { .. } => compact,
-            Body::Tool { diffs, .. } => compact && (diffs.is_empty() || !expand),
-            _ => false,
+            Body::Thinking { .. } if compact => Some(true),
+            Body::Tool { diffs, .. } if compact && (diffs.is_empty() || !expand) => Some(false),
+            _ => None,
         };
         match out.last_mut() {
-            Some(g) if step && run => g.push(*i),
+            Some(g) if step.is_some() && step == run => g.push(*i),
             _ => out.push(vec![*i]),
         }
         run = step;
@@ -2354,7 +2502,7 @@ fn tool_icon(n: &str) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn fold(ui: &mut Ui, t: &Theme, id: &str, g: &str, name: &str, title: &str, open: bool, state: Option<ToolState>, counts: Option<(usize, usize)>) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if t.compact {30.} else {35.}), Sense::hover());
     let resp = ui.interact(rect, Id::unique(("fold", id)), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, open, format!("{name} {title}")));
     if !ui.is_rect_visible(rect) {
@@ -2362,17 +2510,25 @@ fn fold(ui: &mut Ui, t: &Theme, id: &str, g: &str, name: &str, title: &str, open
     }
     let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
     let k = anim(ui, t, resp.id.with("open"), open);
-    ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), t.r_small(), t.raised.gamma_multiply(h));
+    let thinking = g == ic::BRAIN;
+    let command = g == ic::TERMINAL;
+    let tone = if thinking { t.thinking_ink } else if command { t.command_ink } else { t.grok };
+    let tone = if state == Some(ToolState::Failed) {t.bad} else {tone};
+    let base = if command { t.command } else if thinking { t.thinking } else { t.bg };
+    let edge = if state == Some(ToolState::Failed) { 0.42 } else if thinking { 0. } else { 0.16 };
+    ui.painter().rect(rect, t.r_small(), mix(base, tone, 0.045*h),
+        Stroke::new(1., mix(base, tone, edge + 0.15*h)), StrokeKind::Inside);
     let y = rect.center().y;
-    let icon_pos = pos2(rect.left() + 8.0, y);
-    if state == Some(ToolState::Running) {
-        dot(ui, t, icon_pos, t.accent, true);
-    } else {
-        let col = if state == Some(ToolState::Failed) { t.bad } else { t.muted };
-        ui.painter().text(icon_pos, Align2::CENTER_CENTER, g, FontId::proportional(15.0), col);
+    let icon_pos = pos2(rect.left() + 18.0, y);
+    ui.painter().text(icon_pos, Align2::CENTER_CENTER, g, FontId::proportional(16.0), tone);
+    let mut right = rect.right() - 31.0;
+    if state==Some(ToolState::Running){
+        dot(ui,t,pos2(right-4.,y),tone,true);
+        right-=18.;
+    } else if state==Some(ToolState::Failed) && !matches!(g,ic::STACK) && !name.ends_with(" commands") {
+        right=ui.painter().text(pos2(right,y),Align2::RIGHT_CENTER,"Failed",t.b(-2.),t.bad).left()-8.;
     }
-    let mut right = rect.right() - 18.0;
-    let center = pos2(rect.right() - 6.0, y);
+    let center = pos2(rect.right() - 14.0, y);
     let direction = Vec2::angled(k * std::f32::consts::FRAC_PI_2);
     let tip = center + direction * 2.0;
     let base = center - direction * 1.5;
@@ -2387,11 +2543,18 @@ fn fold(ui: &mut Ui, t: &Theme, id: &str, g: &str, name: &str, title: &str, open
     }
     let clip = Rect::from_min_max(rect.min, pos2(right, rect.bottom())).intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
-    let n = p.text(pos2(rect.left() + 24.0, y), Align2::LEFT_CENTER, name, FontId::new(t.size - 1.0, bold()), t.text);
+    let n = p.text(pos2(rect.left() + 34.0, y), Align2::LEFT_CENTER, name, FontId::new(t.size - 1.0, bold()), tone);
     let x = n.right() + 8.0;
     if right > x {
         let p = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(right, rect.bottom())).intersect(ui.clip_rect()));
-        p.text(pos2(x, y), Align2::LEFT_CENTER, title, FontId::new(t.code_size - 0.5, FontFamily::Monospace), t.muted);
+        let font=if name=="Command" {FontId::new(t.code_size-0.5,FontFamily::Monospace)}else{t.f(-1.5)};
+        let job=text::LayoutJob::simple_singleline(util::one_line(title,200),font,t.muted);
+        let mut job=job;
+        job.wrap.max_width=right-x;
+        job.wrap.max_rows=1;
+        job.wrap.break_anywhere=true;
+        let galley=ui.fonts_mut(|f|f.layout_job(job));
+        p.galley(pos2(x,y-galley.size().y*0.5),galley,t.muted);
     }
     resp.clicked()
 }
@@ -2476,6 +2639,19 @@ mod tests {
         assert!(tool.recorded_skill().is_none());
     }
     #[test]
+    fn mid_turn_followup_separates_both_parallel_replies() {
+        let mut follow=it(Author::User,0);
+        follow.body=Body::Text{text:"Also ACES tone mapping".into(),to:Some(Agent::Claude.target()),peer:false,files:vec![]};
+        let notice=|text:&str|Item::new(Author::System,Body::Notice{text:text.into(),error:false});
+        let items=vec![it(Author::Claude,5),it(Author::Codex,6),follow,
+            notice("Sent the correction to Claude's current turn."),notice("Claude accepted the correction."),
+            it(Author::Claude,5),it(Author::Codex,6),it(Author::Claude,5)];
+        assert_eq!(groups(&items),vec![Group::Turn(Agent::Claude,vec![0]),Group::Turn(Agent::Codex,vec![1]),
+            Group::One(2),Group::Receipt([3,4]),Group::Turn(Agent::Claude,vec![5,7]),Group::Turn(Agent::Codex,vec![6])]);
+        assert_eq!(groups(&[items[0].clone(),items[2].clone(),items[5].clone()]),vec![Group::Turn(Agent::Claude,vec![0]),Group::One(1),Group::Turn(Agent::Claude,vec![2])]);
+        assert!(!correction_pair(&items[3],&notice("Cursor accepted the correction.")));
+    }
+    #[test]
     fn interleaved_turns_keep_each_author_together() {
         let v = vec![it(Author::User, 0), it(Author::Codex, 2), it(Author::Claude, 1), it(Author::Codex, 2), it(Author::Claude, 1)];
         assert_eq!(groups(&v), vec![Group::One(0), Group::Turn(Agent::Codex, vec![1, 3]), Group::Turn(Agent::Claude, vec![2, 4])]);
@@ -2508,10 +2684,10 @@ mod tests {
         let v = vec![it(Author::Cursor, 1), tool("Run", Done, ""), tool("tandem · ask partner", Done, ""), tool("Read", Done, ""), tool("Run", Failed, ""), tool("Edit", Done, "+a\n-b\n+c\n"), say, tool("unity · build", Done, "")];
         let all: Vec<usize> = (0..v.len()).collect();
         let g = steps(&v, &all, true, false, true);
-        assert_eq!(g, vec![vec![0, 1, 3, 4, 5], vec![6], vec![7]]);
-        assert_eq!(used(&v, &g[0]), ("Run ×2 · Read · Edit · 1 failed".into(), Some((2, 1))));
+        assert_eq!(g, vec![vec![0], vec![1, 3, 4, 5], vec![6], vec![7]]);
+        assert_eq!(used(&v, &g[1]), ("Run ×2 · Read · Edit · 1 failed".into(), Some((2, 1))));
         assert_eq!(steps(&v, &all, false, false, true)[0], [1, 3, 4, 5]);
-        assert_eq!(steps(&v, &all, true, true, true)[..2], [vec![0, 1, 3, 4], vec![5]]);
+        assert_eq!(steps(&v, &all, true, true, true)[..3], [vec![0],vec![1, 3, 4], vec![5]]);
         assert!(steps(&v, &all, true, false, false).iter().all(|g| g.len() == 1));
     }
     #[test]

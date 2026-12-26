@@ -110,6 +110,7 @@ impl Engine {
             .ok_or("This shared plan is no longer running.")?;
         let response = flow.plan.ask(agent, args)?;
         self.sessions[i].unread = true;
+        self.sounds.push(crate::sounds::Cue::Question);
         self.attention = true;
         self.checkpoint_flow(i);
         Ok(json!({"structured":response}))
@@ -206,6 +207,7 @@ impl Engine {
                 if let Some(q) = room.questions.iter_mut().find(|q| &q.id == id) { q.followed_up = true; }
             }
             PlanTurn::Synthesis if room.questions.iter().all(|q| q.answer.is_some() && q.followed_up) => {
+                if error.is_none() { self.sounds.push(crate::sounds::Cue::Plan); }
                 room.draft = if error.is_none() && !contribution.trim().is_empty() {
                     util::clip(&contribution, 24_000)
                 } else {

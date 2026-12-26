@@ -165,10 +165,16 @@ impl Git {
         if !review { args.push("--ignore-errors"); }
         args.extend(["--", "."]);
         // A content folder can legitimately be called Saved or Binaries.
-        let exclusions: Vec<_> = UNREAL_OUTPUTS.iter().flat_map(|d| [
-            format!(":(exclude,glob){d}/**"),
-            format!(":(exclude,glob)Plugins/**/{d}/**"),
-        ]).collect();
+        // A literal directory prefix makes git add treat an ignored directory
+        // as explicitly requested even in a negative pathspec. Match the same
+        // first character as a glob so Git leaves ignored directories alone.
+        let exclusions: Vec<_> = UNREAL_OUTPUTS.iter().flat_map(|d| {
+            let (first, rest) = d.split_at(1);
+            [
+                format!(":(exclude,glob)[{first}]{rest}/**"),
+                format!(":(exclude,glob)[P]lugins/**/{d}/**"),
+            ]
+        }).collect();
         if self.unreal { args.extend(exclusions.iter().map(String::as_str)); }
         match self.run(&args, None) {
             Err(e) if !review && (e.contains("unable to index file") || e.contains("Permission denied")) => Ok(()),
@@ -525,7 +531,7 @@ mod tests {
         let pre = g.take("pre").unwrap();
         assert_eq!(g.text(&["ls-tree", "-r", "--name-only", &pre]).unwrap(), "Content/A.uasset\nContent/Saved/Map.umap\nGame.uproject\nold\nscratch");
         std::fs::remove_file(dir.join("old")).unwrap();
-        std::fs::write(dir.join(".gitignore"), "scratch\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "scratch\n/Saved/\n/DerivedDataCache/\n/Binaries/\n/Plugins/\n").unwrap();
         std::fs::write(dir.join("Content/A.uasset"), [0, 2]).unwrap();
         let base = review_base(None, &exe, &cwd, &id).unwrap();
         assert_eq!(changed_in(&g, &pre, &base.revision).unwrap(), [".gitignore", "Content/A.uasset", "old", "scratch"]);

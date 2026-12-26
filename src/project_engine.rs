@@ -269,7 +269,6 @@ impl Engine {
     }
 
     fn save_artifact(&mut self, i: usize, title: &str, kind: &str, author: Option<Agent>, data: &[u8], inline: bool) -> Result<Artifact, String> {
-        if self.sessions[i].work.artifacts.len() >= 100 { return Err("This chat already has 100 artifacts.".into()); }
         let artifact = Artifact::write(title, kind, author, data)?;
         // Commit the preview and its project entry together before confirming delivery.
         let session = &mut self.sessions[i];
@@ -287,6 +286,7 @@ impl Engine {
             let _ = std::fs::remove_file(artifact.path());
             return Err("Could not save the artifact to this chat.".into());
         }
+        self.sounds.push(crate::sounds::Cue::Artifact);
         Ok(artifact)
     }
 
@@ -514,6 +514,32 @@ mod tests {
     use super::*;
     use crate::engine::tests::engine;
     use std::fs;
+
+    #[test]
+    fn chat_artifacts_survive_reloading_past_one_hundred() {
+        let (mut e, _rx, session) = engine();
+        for n in 1..=105 {
+            let note = format!("Note {n}");
+            e.project_tool(0, Agent::Codex, "artifact_create",
+                &json!({"title": note, "kind": "text", "content": note})).unwrap();
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(8, 8).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        e.publish_screenshot(0, Agent::Codex, "Screenshot", png.get_ref()).unwrap();
+        assert!(matches!(e.sessions[0].items.last().unwrap().body, Body::Artifact { .. }));
+        let row = e.store.sessions().unwrap().into_iter().find(|r| r.id == session).unwrap();
+        e.sessions[0].work = row.work.unwrap();
+        let list = e.project_tool(0, Agent::Codex, "artifact_list", &json!({})).unwrap();
+        let artifacts = list["structured"]["artifacts"].as_array().unwrap();
+        assert_eq!(artifacts.len(), 106);
+        for index in [0, 99, 100, 104] {
+            let read = e.project_tool(0, Agent::Codex, "artifact_read", &json!({"id": artifacts[index]["id"]})).unwrap();
+            assert_eq!(read["structured"]["text"], format!("Note {}", index + 1));
+        }
+        for artifact in &e.sessions[0].work.artifacts {
+            fs::remove_file(artifact.path()).unwrap();
+        }
+    }
 
     #[test]
     fn screenshot_survives_worktree_removal_and_fits_the_model_when_read_back() {

@@ -148,7 +148,7 @@ impl App {
             e.toast("Plan together is on. Say what you want to build.", false);
         }
         if let Some(p) = open_file {
-            let _ = open::that(p);
+            if super::gallery::supported(&p){super::gallery::request(ui.ctx(),Some(p));}else{let _=open::that(p);}
         }
     }
 }

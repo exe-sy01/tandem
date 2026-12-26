@@ -319,7 +319,7 @@ impl ProjectPanel {
             if let Some(image) = image {
                 let size = image.size_vec2();
                 let scale = (ui.available_width() / size.x).min(1.0);
-                ui.add(Image::new((image.id(), size * scale)));
+                if ui.add(Image::new((image.id(), size * scale)).sense(Sense::click())).on_hover_cursor(CursorIcon::ZoomIn).clicked(){super::gallery::request(ui.ctx(),Some(a.path()));}
             } else if a.kind == "markdown" {
                 markdown(ui, t, content);
             } else {

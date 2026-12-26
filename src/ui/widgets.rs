@@ -7,8 +7,8 @@ pub fn brand_pixels(n: u32) -> image::RgbaImage {
     use resvg::{tiny_skia, usvg};
     const MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
         <g fill="none" stroke-width="10" stroke-linecap="round" transform="rotate(-32 40 40)">
-            <path stroke="#9584f6" d="M46 56 H61 A16 16 0 0 0 61 24 H43 A16 16 0 0 0 27 40"/>
-            <path stroke="#c6bbff" d="M34 24 H19 A16 16 0 0 0 19 56 H37 A16 16 0 0 0 53 40"/>
+            <path stroke="#929292" d="M46 56 H61 A16 16 0 0 0 61 24 H43 A16 16 0 0 0 27 40"/>
+            <path stroke="#f5f5f5" d="M34 24 H19 A16 16 0 0 0 19 56 H37 A16 16 0 0 0 53 40"/>
         </g>
     </svg>"##;
     let tree = usvg::Tree::from_data(MARK, &usvg::Options::default()).expect("built-in mark");
@@ -23,7 +23,7 @@ pub fn brand_pixels(n: u32) -> image::RgbaImage {
     rgba
 }
 
-pub fn brand(ui: &Ui, rect: Rect, _accent: Color32) {
+pub fn brand(ui: &Ui, rect: Rect, accent: Color32) {
     // Rasterize once per physical size. Sampling the large icon at 29 pt
     // skips antialiasing on the thin diagonal links.
     let ppp = ui.ctx().pixels_per_point();
@@ -38,7 +38,8 @@ pub fn brand(ui: &Ui, rect: Rect, _accent: Color32) {
     });
     let origin = pos2((rect.min.x*ppp).round()/ppp, (rect.min.y*ppp).round()/ppp);
     let rect = Rect::from_min_size(origin, Vec2::splat(n as f32/ppp));
-    ui.painter().image(mark.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+    let tint = if ui.visuals().dark_mode { Color32::WHITE } else { accent };
+    ui.painter().image(mark.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), tint);
 }
 
 pub fn txt(s: impl Into<String>, t: &Theme, d: f32, c: Color32) -> RichText {
@@ -57,12 +58,13 @@ pub fn icon_on(ui: &mut Ui, t: &Theme, glyph: &str, tip: &str, on: bool) -> Resp
     if ui.is_rect_visible(rect) {
         let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
         let down = anim(ui, t, resp.id.with("pressed"), resp.is_pointer_button_down_on());
-        let fill = if on { t.tint(t.accent, 0.17 + h * 0.08) } else { t.hover().gamma_multiply(h) };
+        let active = anim(ui, t, resp.id.with("active"), on);
+        let fill = mix(t.hover(), t.accent, active).gamma_multiply(h.max(active));
         ui.painter().rect_filled(rect.shrink(1.4 * down), t.r_small(), fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
-        let col = if !ui.is_enabled() { t.muted.gamma_multiply(0.5) } else if on { t.accent } else { mix(t.muted, t.text, h) };
+        let col = if !ui.is_enabled() { t.muted.gamma_multiply(0.5) } else { mix(mix(t.muted, t.text, h), t.on(t.accent), active) };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0 - down), col);
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
@@ -96,7 +98,7 @@ fn action(ui: &mut Ui, t: &Theme, label: &str, fill: Option<Color32>) -> Respons
         let face = mix(mix(color, Color32::WHITE, 0.13*h), t.bg, 0.14*k);
         (t.b(-0.5), t.on(color), face, Stroke::NONE)
     } else {
-        let face = mix(t.raised, t.hover(), h);
+        let face = mix(t.button, t.hover(), h);
         (t.f(-0.5), t.text, mix(face,t.panel,k*0.32), Stroke::new(1., mix(t.line,t.muted,0.44*h)))
     };
     let line = if previous.as_ref().is_some_and(|r| r.has_focus()) {Stroke::new(1.3, t.text)} else {line};
@@ -104,7 +106,7 @@ fn action(ui: &mut Ui, t: &Theme, label: &str, fill: Option<Color32>) -> Respons
 }
 
 pub fn primary(ui: &mut Ui, t: &Theme, label: &str) -> Response {
-    action(ui, t, label, Some(t.accent))
+    action(ui, t, label, Some(t.actions))
 }
 pub fn danger(ui: &mut Ui, t: &Theme, label: &str) -> Response {
     action(ui, t, label, Some(t.bad))

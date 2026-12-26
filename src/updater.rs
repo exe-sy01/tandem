@@ -57,13 +57,14 @@ enum State {
     Installing,
     Current,
     Available(Asset, String),
-    Installed(String),
+    Installed(String, std::path::PathBuf),
     Failed(String),
 }
 
 #[derive(Default)]
 pub struct Updater {
     state: State,
+    restart: bool,
     pending: Option<mpsc::Receiver<Result<State>>>,
 }
 
@@ -76,7 +77,10 @@ impl Updater {
             State::Installing => ("Downloading and verifying…", None),
             State::Current => ("Tandem is up to date", check),
             State::Available(..) => ("An update is available", Some("Install update")),
-            State::Installed(_) => ("Installed · Reopen Tandem to finish", None),
+            State::Installed(..) if self.restart => {
+                ("Restarting when agents finish", Some("Restart later"))
+            }
+            State::Installed(..) => ("Update installed", Some("Restart now")),
             State::Failed(error) => (error, Some("Retry check")),
         }
     }
@@ -84,7 +88,7 @@ impl Updater {
     pub fn release_notes(&self) -> Option<&str> {
         match &self.state {
             State::Available(asset, _) => Some(&asset.notes),
-            State::Installed(notes) => Some(notes),
+            State::Installed(notes, _) => Some(notes),
             _ => None,
         }
     }
@@ -93,10 +97,40 @@ impl Updater {
         matches!(self.state, State::Available(..))
     }
 
+    pub fn installed(&self) -> bool {
+        matches!(self.state, State::Installed(..))
+    }
+
+    pub fn restart_pending(&self) -> bool {
+        self.restart && self.installed()
+    }
+
+    pub fn toggle_restart(&mut self) {
+        if self.installed() {
+            self.restart = !self.restart;
+        }
+    }
+
+    pub fn launch_update(&mut self) -> Result<()> {
+        ensure!(self.restart_pending(), "No restart pending");
+        self.restart = false;
+        // The running image was renamed during installation. Use the verified
+        // destination, never the backup or a re-resolved current_exe().
+        if let State::Installed(_, exe) = &self.state {
+            std::process::Command::new(exe)
+                .arg("--after-update")
+                .arg(std::process::id().to_string())
+                .spawn()?;
+        }
+        Ok(())
+    }
+
     pub fn start(&mut self, ctx: &egui::Context, install: bool) {
         if self.pending.is_some() || !enabled() {
             return;
         }
+        // Only an explicit install from the release notes requests a restart.
+        self.restart = install && self.available();
         let previous = std::mem::replace(
             &mut self.state,
             if install {
@@ -139,11 +173,42 @@ impl Updater {
                 "Tandem update available in Settings → General".into(),
                 false,
             )),
-            State::Installed(_) => {
-                Some(("Update installed. Reopen Tandem when ready.".into(), false))
-            }
+            State::Installed(..) if self.restart => Some((
+                "Update installed. Tandem will restart when agents finish.".into(),
+                false,
+            )),
+            State::Installed(..) => Some((
+                "Update installed. Restart from Settings → General when ready.".into(),
+                false,
+            )),
             State::Failed(error) => Some((error.clone(), true)),
             _ => None,
+        }
+    }
+}
+
+/// The replacement must not load settings or open the store until the old
+/// window has run its normal shutdown and released the local services.
+pub fn wait_for_previous_instance() {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--after-update") {
+        return;
+    }
+    if let Some(pid) = args.next().and_then(|v| v.parse::<u32>().ok())
+        && pid != std::process::id()
+    {
+        // SAFETY: OpenProcess gives us an owned synchronization handle. If the
+        // previous instance already exited, there is nothing left to wait for.
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !process.is_null() {
+                WaitForSingleObject(process, INFINITE);
+                CloseHandle(process);
+            }
         }
     }
 }
@@ -209,7 +274,7 @@ async fn update(
         staged.write_all(&chunk)?;
     }
     replace(&exe, staged, &asset, &local)?;
-    Ok(State::Installed(asset.notes))
+    Ok(State::Installed(asset.notes, exe))
 }
 
 fn replace(exe: &Path, staged: tempfile::NamedTempFile, asset: &Asset, local: &str) -> Result<()> {
@@ -240,6 +305,25 @@ fn replace(exe: &Path, staged: tempfile::NamedTempFile, asset: &Asset, local: &s
 mod tests {
     use super::*;
 
+    #[test]
+    fn restart_only_after_install_and_retry_launch_failure() {
+        let mut u = Updater {
+            state: State::Installing,
+            restart: true,
+            ..Default::default()
+        };
+        assert!(!u.restart_pending());
+        let dir = tempfile::tempdir().unwrap();
+        u.state = State::Installed(String::new(), dir.path().join("missing.exe"));
+        assert!(u.restart_pending());
+        u.toggle_restart();
+        assert!(!u.restart_pending());
+        u.toggle_restart();
+        assert!(u.launch_update().is_err());
+        assert!(!u.restart_pending());
+        assert_eq!(u.status().1, Some("Restart now"));
+    }
+
     fn fixture() -> Asset {
         Asset {
             name: "Tandem.exe".into(),
@@ -256,7 +340,7 @@ mod tests {
         asset.notes = "New compact layout".into();
         let mut updater = Updater {
             state: State::Available(asset, "hash".into()),
-            pending: None,
+            ..Default::default()
         };
         assert_eq!(updater.release_notes(), Some("New compact layout"));
         assert_eq!(updater.status().1, Some("Install update"));
@@ -318,7 +402,7 @@ mod tests {
         assert!(matches!(available, State::Available(..)));
         assert!(matches!(
             rt.block_on(update(available, true, exe.clone(), 0))?,
-            State::Installed(_)
+            State::Installed(..)
         ));
         assert!(matches!(
             rt.block_on(update(State::Idle, true, exe, 0))?,

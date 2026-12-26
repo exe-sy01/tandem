@@ -2,6 +2,7 @@
 
 mod acp;
 mod api;
+mod billing;
 mod api_files;
 mod attachments;
 mod media;
@@ -14,17 +15,20 @@ mod codex;
 mod engine;
 mod game_dev;
 mod hub;
+mod grok_bots;
 mod model;
 mod mcp_share;
 mod project;
 mod remote;
 mod services;
 mod settings;
+mod sounds;
 mod snap;
 mod store;
 mod svg;
 mod talk;
 mod term;
+mod timelapse;
 mod work;
 mod ui;
 mod util;
@@ -39,6 +43,8 @@ fn main() -> eframe::Result {
         hub::bridge_main();
         return Ok(());
     }
+    #[cfg(windows)]
+    updater::wait_for_previous_instance();
     let set = settings::Settings::load();
     // Scanning installed fonts takes a moment, and startup needs it.
     let warm = std::thread::spawn(|| {

@@ -3,15 +3,17 @@ use super::*;
 
 impl Chat {
     pub(super) fn masthead(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
-        let gutter = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 20 };
+        let gutter = if t.compact { 8 } else if ui.available_width() < 580.0 { 12 } else { 10 };
         Panel::top("conversation-heading")
             .exact_size(if t.compact { 40. } else { 56. })
             .show_separator_line(true)
-            .frame(Frame::new().fill(if t.compact { t.panel } else { t.bg }).inner_margin(Margin::symmetric(gutter, 0)))
+            .frame(Frame::new().fill(t.header).inner_margin(Margin::symmetric(gutter, 0)))
             .show(ui, |ui| {
                 // Lay out the tools first. Even an unbroken title cannot push them out of reach.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = if t.compact || ui.available_width() < 325. { 1. } else { 4. };
+                    let tools = ui.available_rect_before_wrap();
+                    let rail = ui.painter().add(Shape::Noop);
                     let expanded = !e.set.tools_collapsed;
                     let amount = anim(ui,t,ui.scope_id().with("chat-tools"),expanded);
                     let overflow = ui.available_width() < 260.;
@@ -33,27 +35,89 @@ impl Chat {
                             e.set.tools_collapsed = expanded;
                         }
                     }
+                    if icon(ui,t,ic::IMAGE,"Media · View images and videos or organise images").clicked(){
+                        crate::ui::gallery::request(ui.ctx(),None);
+                    }
+                    self.save_menu(ui, t, e, si);
+                    if !t.compact {
+                        let left = ui.available_rect_before_wrap().right();
+                        let rect = Rect::from_min_max(pos2(left, tools.center().y - 18.), pos2(tools.right()+4., tools.center().y + 18.));
+                        ui.painter().set(rail, Shape::rect_filled(rect, t.r(), t.rail));
+                    }
                     ui.add_space(if t.compact { 3. } else { 8. });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;
                         let s = &e.sessions[si];
                         let width = ui.available_width();
-                        if width > 360.0 && let Some(name) = &self.project.1 {
-                            ui.scope(|ui| {
-                                ui.set_max_width((width * 0.36).min(230.0));
+                        let tip = if self.project.1.is_some() { format!("{}\n{}", s.title, s.cwd) } else { s.title.clone() };
+                        if !t.compact && width > 160. && t.size <= 18. && let Some(name) = &self.project.1 {
+                            ui.allocate_ui_with_layout(vec2(width, 2.*t.size + 9.), Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.;
                                 let place = format!("{}  {name}", ic::FOLDER_SIMPLE);
-                                let r = ui.add(Label::new(txt(place, t, -1.0, t.muted)).truncate().sense(Sense::click()));
+                                let r = ui.add(Label::new(txt(place, t, -2.5, t.muted)).truncate().sense(Sense::click()));
                                 if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&s.cwd).clicked() {
                                     let _ = open::that(&s.cwd);
                                 }
+                                ui.add(Label::new(strong(&s.title, t, 1.)).truncate()).on_hover_text(tip);
                             });
-                            ui.label(RichText::new(ic::CARET_RIGHT).size(12.0).color(t.muted));
+                        } else if width > 12. {
+                            ui.add(Label::new(strong(&s.title, t, 0.)).truncate()).on_hover_text(tip);
                         }
-                        let tip = if self.project.1.is_some() { format!("{}\n{}", s.title, s.cwd) } else { s.title.clone() };
-                        ui.add(Label::new(strong(&s.title, t, if t.compact { 0. } else { 1. })).truncate()).on_hover_text(tip);
                     });
                 });
             });
+    }
+
+    fn save_menu(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
+        let button = icon(ui, t, ic::BOOKMARK_SIMPLE, "Chat save states");
+        Popup::menu(&button).width(345.).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(345.);
+            let id = e.sessions[si].id.clone();
+            ui.label(strong("Chat save states", t, 1.));
+            ui.label(txt("Open a saved conversation as a new branch. Files stay as they are. Deleting this chat also deletes its saves.", t, -1., t.muted));
+            let busy = e.sessions[si].any_busy();
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.save_name).desired_width(230.).hint_text("Name this point").char_limit(80));
+                if ui.add_enabled_ui(!busy && !self.save_name.trim().is_empty(), |ui| primary(ui, t, "Save")).inner.clicked() {
+                    match e.save_point(&id, &self.save_name) {
+                        Ok(()) => { self.save_name.clear(); e.toast("Chat saved", false); }
+                        Err(err) => e.toast(err.to_string(), true),
+                    }
+                }
+            });
+            if busy { ui.label(txt("Save when the agents finish.", t, -1., t.muted)); }
+            ui.separator();
+            let saves = match e.store.chat_saves(&id) {
+                Ok(list) => list,
+                Err(err) => { ui.label(err.to_string()); return; }
+            };
+            if saves.is_empty() { ui.label(txt("No saves yet", t, -1., t.muted)); }
+            ScrollArea::vertical().max_height(265.).show(ui, |ui| {
+                for (key, name, ts) in saves {
+                    ui.push_id(key, |ui| {
+                        ui.add(Label::new(strong(&name, t, 0.)).wrap());
+                        ui.horizontal(|ui| {
+                            ui.label(txt(util::ago(ts), t, -1., t.muted));
+                            if self.deleting_save == Some(key) {
+                                if danger(ui, t, "Delete save").clicked() {
+                                    if let Err(err) = e.store.remove_save(&id, key) { e.toast(err.to_string(), true); }
+                                    self.deleting_save = None;
+                                }
+                                if plain(ui, t, "Cancel").clicked() { self.deleting_save = None; }
+                            } else {
+                                if plain(ui, t, "Open branch").clicked() {
+                                    match e.open_save(&id, key, &name) {
+                                        Ok(new) => { self.opened = Some(new); ui.close(); }
+                                        Err(err) => e.toast(err.to_string(), true),
+                                    }
+                                }
+                                if icon(ui, t, ic::TRASH, "Delete save").clicked() { self.deleting_save = Some(key); }
+                            }
+                        });
+                    });
+                }
+            });
+        });
     }
 
     fn toolbar(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
@@ -189,16 +253,8 @@ pub(crate) fn avatar(ui: &mut Ui, t: &Theme, a: Agent, live: bool) {
         return;
     }
     let col = t.agent(a);
-    let glyph = match a {
-        Agent::Claude | Agent::Anthropic => ic::ASTERISK,
-        Agent::Codex | Agent::OpenAI => ic::HEXAGON,
-        Agent::Grok | Agent::Xai => ic::WAVE_SINE,
-        Agent::Cursor => ic::CUBE,
-        Agent::Gemini | Agent::GeminiCli => ic::SPARKLE,
-        _ => ic::ROBOT,
-    };
-    ui.painter().rect_filled(rect, 9.0, t.tint(col, 0.16));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), col);
+    ui.painter().rect_filled(rect, t.r_small(), t.tint(col, 0.13));
+    crate::ui::marks::paint(ui, a, rect.center(), 19., col);
     if live {
         let p = rect.right_bottom() - vec2(2.0, 2.0);
         ui.painter().circle_filled(p, 5.0, t.bg);

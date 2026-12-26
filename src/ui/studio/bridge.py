@@ -10,11 +10,12 @@ scene_id = bpy.context.scene.as_pointer()
 previous = None
 
 
-def snapshot():
+def snapshot(graph=None):
     objects = []
     budget = 6000
     vertex_budget = 24000
-    graph = bpy.context.evaluated_depsgraph_get()
+    if graph is None:
+        graph = bpy.context.evaluated_depsgraph_get()
     for obj in bpy.context.view_layer.objects:
         if obj.type != "MESH" or not obj.visible_get():
             continue
@@ -34,7 +35,16 @@ def snapshot():
             faces = [list(p.vertices) for p in mesh.polygons if len(p.vertices) <= 64]
             budget -= count
             vertex_budget -= len(verts)
-        objects.append(dict(name=obj.name, points=points, faces=faces, bounds=box))
+        material = item.active_material
+        color = None
+        if material:
+            rgb = material.diffuse_color
+            if material.node_tree:
+                node = next((n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                if node and node.inputs.get("Base Color"):
+                    rgb = node.inputs["Base Color"].default_value
+            color = [round(255 * min(1, max(0, v)) ** (1 / 2.2)) for v in rgb[:3]]
+        objects.append(dict(name=obj.name, points=points, faces=faces, bounds=box, color=color))
         if len(objects) >= 64:
             break
     return dict(scene=bpy.context.scene.name, file=Path(bpy.data.filepath).name or "Unsaved", objects=objects)
@@ -43,7 +53,7 @@ def snapshot():
 def update():
     global previous
     try:
-        if time.time() - (folder / "active").stat().st_mtime > 12 or bpy.context.scene.as_pointer() != scene_id:
+        if (not __TANDEM_ONESHOT__ and time.time() - (folder / "active").stat().st_mtime > 12) or bpy.context.scene.as_pointer() != scene_id:
             return None
         data = json.dumps(snapshot(), allow_nan=False, separators=(",", ":"))
         if data != previous:
@@ -64,7 +74,7 @@ key = "tandem_" + folder.name
 old = bpy.app.driver_namespace.get(key)
 if old and bpy.app.timers.is_registered(old):
     bpy.app.timers.unregister(old)
-if update() is not None and not bpy.app.background:
+if update() is not None and not __TANDEM_ONESHOT__ and not bpy.app.background:
     bpy.app.driver_namespace[key] = update
     bpy.app.timers.register(update, first_interval=1.5)
 

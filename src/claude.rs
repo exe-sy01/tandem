@@ -35,8 +35,11 @@ impl Drop for TempFile {
 }
 
 impl Claude {
+    pub(crate) fn pid(&self) -> u32 { self.child.id() }
+
     pub fn spawn(s: Spawn, session: &str, run: u64, tx: Sender<Msg>) -> Result<Self, String> {
         let mut c = Command::new(s.exe);
+        if !matches!(s.cfg.perm.as_str(), "talk" | "plan") { crate::timelapse::configure(&mut c, session); }
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json"]);
         c.args(["--verbose", "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio"]);
         let talk = s.cfg.perm == "talk";

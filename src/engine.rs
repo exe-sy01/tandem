@@ -76,6 +76,7 @@ pub struct Run {
     stop_at: Option<Instant>,
     pub(crate) turn_no: u64,
     used_skills: Vec<String>,
+    pub api_usage: crate::billing::Usage,
     skill_query: Option<String>,
     auto_paths: Vec<String>,
     game_briefs: Vec<String>,
@@ -125,6 +126,7 @@ impl Run {
     fn begin_turn(&mut self, turn: u64) {
         self.turn_no = turn;
         self.used_skills.clear();
+        self.api_usage = Default::default();
         self.skill_query = None;
     }
 
@@ -368,7 +370,7 @@ impl Session {
     fn next_turn(&self) -> u64 {
         self.items.iter().map(|x| x.turn).chain(self.run.iter().map(|r| r.turn_no)).max().unwrap_or(0) + 1
     }
-    fn touch(&mut self, i: usize) {
+    pub(crate) fn touch(&mut self, i: usize) {
         self.items[i].rev += 1;
         self.dirty.insert(i);
     }
@@ -577,13 +579,40 @@ pub fn clean_tags(t: &str) -> String {
     t.replace(AGREED, "").replace(APPROVED, "").trim_end().to_string()
 }
 
+#[derive(Debug)]
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    at: Instant,
+    pub git_project: Option<String>,
+}
+
+impl Toast {
+    pub fn new(text: String, error: bool) -> Self {
+        Self { text, error, at: Instant::now(), git_project: None }
+    }
+
+    pub(crate) fn checkpoint(error: String, cwd: String) -> Self {
+        if error.contains("git config set advice.addIgnoredFile false") || error.contains("git config advice.addIgnoredFile false") {
+            let detail = error.split("hint:").next().unwrap_or_default().trim();
+            let mut toast = Self::new(format!("Undo unavailable for this turn. {detail}"), true);
+            toast.git_project = Some(cwd);
+            toast
+        } else {
+            Self::new(format!("This turn cannot be undone: the project could not be saved ({error})"), true)
+        }
+    }
+}
+
 pub struct Engine {
+    pub bot_listener: crate::grok_bots::Listener,
     #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
     pub voice: crate::voice::Voice,
     #[cfg(windows)]
     pub updater: crate::updater::Updater,
     pub set: Settings,
     pub store: Store,
+    pub api_totals: [crate::billing::Usage; N],
     pub tx: Sender<Msg>,
     pub sessions: Vec<Session>,
     pub models: [Vec<ModelInfo>; N],
@@ -598,11 +627,13 @@ pub struct Engine {
     pub daily: Vec<(String, u64)>,
     pub mcp: [Vec<McpRow>; N],
     pub skills: [Vec<SkillRow>; N],
-    pub toasts: Vec<(String, bool, Instant)>,
+    pub toasts: Vec<Toast>,
     pub browser: Option<Browser>,
     /// A panel the UI should bring forward.
     pub show: Option<String>,
+    pub sounds: crate::sounds::Queue,
     pub attention: bool,
+    pub completed_reply: bool,
     hub: Option<Hub>,
     snap: Option<Sender<crate::snap::Job>>,
     watches: HashMap<String, crate::snap::index::Watch>,
@@ -617,9 +648,7 @@ pub struct Engine {
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-pub(crate) fn toast_lifetime(error: bool) -> Duration {
-    Duration::from_secs(if error { 9 } else { 5 })
-}
+pub(crate) const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 
 impl Engine {
     pub fn new(set: Settings, tx: Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Self> {
@@ -638,9 +667,11 @@ impl Engine {
             voice: Default::default(),
             #[cfg(windows)]
             updater: Default::default(),
+            bot_listener: crate::grok_bots::Listener::restore(&store, &tx, set.bot_tunnel, wake.clone()),
+            api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
+            sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
         })
     }
@@ -689,7 +720,7 @@ impl Engine {
     /// Bring one agent up far enough to know models, plans and limits.
     pub fn connect(&mut self, a: Agent) {
         if crate::util::design_preview() { return; }
-        if let Some(provider) = a.api() { return crate::api::list(provider, self.tx.clone()); }
+        if let Some(provider) = a.api() { return crate::api::list(provider.configured(&self.set), self.tx.clone()); }
         self.account[a.i()] = AccountInfo::default();
         self.models[a.i()].clear();
         if a == Agent::Codex {
@@ -878,7 +909,7 @@ impl Engine {
     }
 
     pub fn toast(&mut self, t: impl Into<String>, error: bool) {
-        self.toasts.push((t.into(), error, Instant::now()));
+        self.toasts.push(Toast::new(t.into(), error));
     }
 
     // ---- sessions ----
@@ -1000,6 +1031,7 @@ impl Engine {
     pub fn delete(&mut self, id: &str) {
         if let Some(i) = self.idx(id) {
             self.stop(id);
+            self.set.reading.remove(id);
             let s = self.sessions.remove(i);
             if let Some(t) = &s.ids[1] {
                 self.threads.remove(t);
@@ -1118,7 +1150,7 @@ impl Engine {
                 true
             }
             Err(e) => {
-                if !self.toasts.iter().any(|t| t.0.starts_with("Could not save work:")) {
+                if !self.toasts.iter().any(|t| t.text.starts_with("Could not save work:")) {
                     self.toast(format!("Could not save work: {e}"), true);
                 }
                 false
@@ -1421,6 +1453,7 @@ impl Engine {
     }
 
     fn start_numbered_turn(&mut self, i: usize, a: Agent, prompt: String, images: Vec<String>, skip: Option<&str>, turn: u64) {
+        let bot_context=self.bot_context(i,a);
         let project_context = self.project_context(i, a, &prompt);
         let (share, mates) = (self.set.share_context, self.mates(a));
         let peers = self.set.peer_tools && !mates.is_empty();
@@ -1429,6 +1462,7 @@ impl Engine {
         let mut text = String::new();
         // A slash command only works at the very start of the message.
         let command = prompt.starts_with('/') && matches!(a, Agent::Claude | Agent::Grok);
+        if !command {text.push_str(&bot_context);}
         if peers && !command {
             text += &format!("<partner_status>
 {}
@@ -1468,7 +1502,11 @@ impl Engine {
         }
         let notes = if command { vec![] } else { std::mem::take(&mut s.notes[a.i()]) };
         for n in notes {
-            text += &format!("[Message from {}]\n{}\n\n", n.from.name(), n.text);
+            if n.from==Agent::Grok && n.text.starts_with("Grok Bot result from ") {
+                text += &format!("[Cloud routine report]\n{}\n\n",n.text);
+            }else{
+                text += &format!("[Message from {}]\n{}\n\n", n.from.name(), n.text);
+            }
         }
         if !command { text += &project_context; }
         text += &prompt;
@@ -1654,7 +1692,7 @@ impl Engine {
                 };
                 SnapshotChanges { files, shared }
             });
-            let _ = tx.send(Msg::Snap { session, agent: a, turn, result, changes });
+            let _ = tx.send(Msg::Snap { session, agent: a, turn, cwd: c2, result, changes });
         });
         let job = crate::snap::Job::Take { cwd, name, deadline, reply };
         if w.send(job).is_err() {
@@ -1668,7 +1706,7 @@ impl Engine {
         }
     }
 
-    fn snapped(&mut self, session: &str, a: Agent, turn: u64, result: Result<String, String>, changes: Option<SnapshotChanges>) {
+    fn snapped(&mut self, session: &str, a: Agent, turn: u64, cwd: String, result: Result<String, String>, changes: Option<SnapshotChanges>) {
         let Some(i) = self.idx(session) else { return };
         let s = &mut self.sessions[i];
         match changes {
@@ -1682,10 +1720,9 @@ impl Engine {
                 r.snapshot_deadline = None;
                 match result {
                     Ok(pre) => {
-                        let cwd = s.cwd_of(a);
                         s.checkpoints.push(Checkpoint { agent: a, turn, pre, post: None, files: vec![], undone: false, cwd })
                     }
-                    Err(e) => self.toast(format!("This turn cannot be undone: the project could not be saved ({e})"), true),
+                    Err(e) => self.toasts.push(Toast::checkpoint(e, cwd)),
                 }
                 let s = &mut self.sessions[i];
                 if s.run[a.i()].stopping {
@@ -1722,21 +1759,58 @@ impl Engine {
     }
 
     /// A new chat with this one's messages up to item `n`.
+    pub fn save_point(&mut self, id: &str, name: &str) -> anyhow::Result<()> {
+        self.load(id);
+        self.flush(true);
+        let s = &self.sessions[self.idx(id).ok_or_else(|| anyhow::anyhow!("Chat is missing"))?];
+        anyhow::ensure!(!name.trim().is_empty(), "Name the save first");
+        anyhow::ensure!(!s.any_busy() && !s.items.iter().any(|i| i.live), "Wait for the current reply to finish");
+        let snapshot = serde_json::to_string(&(&s.cfg, &s.items, &s.draft, &s.attach, self.set.reading.get(id)))?;
+        self.store.save_chat(id, name.trim(), &snapshot)
+    }
+
+    pub fn open_save(&mut self, id: &str, key: i64, name: &str) -> anyhow::Result<String> {
+        let cwd = self.sessions[self.idx(id).ok_or_else(|| anyhow::anyhow!("Chat is missing"))?].cwd.clone();
+        let (cfg, items, draft, attach, view): (SessionCfg, Vec<Item>, String, Vec<String>, Option<crate::settings::ReadingState>)
+            = serde_json::from_str(&self.store.snapshot(id, key)?)?;
+        let new = self.branch(&cwd, name, cfg, &items, view).ok_or_else(|| anyhow::anyhow!("Cannot open save"))?;
+        let s = &mut self.sessions[0];
+        s.draft = draft;
+        s.attach = attach;
+        Ok(new)
+    }
+
     pub fn fork(&mut self, id: &str, n: usize) -> Option<String> {
         self.load(id);
         let i = self.idx(id)?;
         let s = &self.sessions[i];
-        let (cwd, title, mut cfg) = (s.cwd.clone(), s.title.clone(), s.cfg.clone());
+        let (cwd, title, cfg) = (s.cwd.clone(), s.title.clone(), s.cfg.clone());
+        let items = s.items[..n.saturating_add(1).min(s.items.len())].to_vec();
+        self.branch(&cwd, &title, cfg, &items, None)
+    }
+
+    fn branch(&mut self, cwd: &str, title: &str, mut cfg: SessionCfg, items: &[Item], view: Option<crate::settings::ReadingState>) -> Option<String> {
         for a in Agent::ALL { cfg.of_mut(a).active_skills.clear(); }
         // New ids, and the pins follow their messages to them.
-        let copied: Vec<(String, Item)> = s.items[..=n.min(s.items.len().saturating_sub(1))]
+        let copied: Vec<(String, Item)> = items
             .iter()
             .filter(|it| !it.live)
             .map(|it| (it.id.clone(), Item { id: uuid::Uuid::new_v4().to_string(), ..it.clone() }))
             .collect();
         cfg.pinned = copied.iter().filter(|(old, _)| cfg.pinned.contains(old)).map(|(_, it)| it.id.clone()).collect();
+        let new = self.create(cwd);
+        if let Some(mut view) = view {
+            let old_expanded = std::mem::take(&mut view.expanded);
+            for (old, item) in &copied {
+                for prefix in ["", "steps "] {
+                    if old_expanded.contains(&format!("{prefix}{old}")) {
+                        view.expanded.insert(format!("{prefix}{}", item.id));
+                    }
+                }
+            }
+            self.set.reading.insert(new.clone(), view);
+        }
         let items: Vec<Item> = copied.into_iter().map(|x| x.1).collect();
-        let new = self.create(&cwd);
         let j = self.idx(&new)?;
         cfg.forked = true;
         let f = &mut self.sessions[j];
@@ -1907,6 +1981,9 @@ impl Engine {
             system += &unity_note(&self.sessions[i].cwd_of(a));
         }
         let in_plan = self.sessions[i].run[a.i()].planning;
+        if !talk && !in_plan && !self.set.api_text_only.contains(&a) {
+            system += &crate::timelapse::guidance(&self.sessions[i].id);
+        }
         if !self.set.api_text_only.contains(&a) {
             if !talk {
                 system += "\nIf the user asks to split off work, or a large independent task would benefit from a separate conversation, use propose_session. This is optional. Include the relevant project context, scope, files to avoid and verification in a standalone brief. The new chat has no prior transcript. Only the user can start it. Do not wait for approval, duplicate that task, split small chores or claim it is already running. Continue unrelated work in this chat.";
@@ -1976,7 +2053,7 @@ impl Engine {
                     };
                 }
             }
-            let turn = crate::api::Turn { provider, model: model.clone(), system, history, prompt, images,
+            let turn = crate::api::Turn { cache: !self.set.anthropic_cache_off, provider: provider.configured(&self.set), model: model.clone(), system, history, prompt, images,
                 game_briefs: if game && !in_plan && !tools.is_empty() {
                     std::mem::take(&mut s.run[a.i()].game_briefs)
                 } else { vec![] },
@@ -2133,6 +2210,7 @@ impl Engine {
     }
 
     pub fn stop(&mut self, id: &str) {
+        self.pause_bot_queue(id,None);
         let Some(i) = self.idx(id) else { return };
         let s = &mut self.sessions[i];
         s.flow = None;
@@ -2158,6 +2236,7 @@ impl Engine {
         self.pump(i);
     }
     pub fn stop_agent(&mut self, id: &str, a: Agent) {
+        self.pause_bot_queue(id,Some(a));
         if let Some(i) = self.idx(id) {
             let s = &mut self.sessions[i];
             if s.flow.as_ref().is_some_and(|f| f.team.contains(&a)) {
@@ -2335,6 +2414,7 @@ impl Engine {
             Msg::CodexReply { tag, result } => self.codex_reply(tag, result),
             Msg::Global(g) => self.global(g),
             Msg::Hub(r) => self.hub_call(r),
+            Msg::Bot(event) => self.bot_event(event),
             Msg::MediaReady {request:r,turn,root,file} => {
                 let result=(|| -> Result<Value,String> {
                     let i=self.idx(&r.session).ok_or("Chat closed.")?;
@@ -2401,7 +2481,7 @@ impl Engine {
                     }
                 }
             }
-            Msg::Snap { session, agent, turn, result, changes } => self.snapped(&session, agent, turn, result, changes),
+            Msg::Snap { session, agent, turn, cwd, result, changes } => self.snapped(&session, agent, turn, cwd, result, changes),
             Msg::ReviewBase { session, agent, turn, id, result } => self.review_baseline_ready(&session, agent, turn, &id, result),
             Msg::ReviewArtifact { session, agent, id, result } => {
                 self.review_artifact_ready(&session, agent, &id, result);
@@ -2420,6 +2500,14 @@ impl Engine {
 
     fn global(&mut self, g: Global) {
         match g {
+            Global::ApiModels(a, base, result) => {
+                if a.api().is_some_and(|p| p.configured(&self.set).base == base) {
+                    match result {
+                        Ok(rows) => self.models[a.i()] = rows,
+                        Err(error) => self.toast(error, true),
+                    }
+                }
+            }
             Global::Models(a, m) => self.models[a.i()] = m,
             Global::Default(a, m, e) => self.default_model[a.i()] = (m, e),
             Global::Clis(a, c) => {
@@ -2445,7 +2533,7 @@ impl Engine {
                 for w in l {
                     let before = mine.iter().find(|x| x.label == w.label).map_or(0.0, |x| x.used);
                     if before > 0.0 && before < 90.0 && w.used >= 90.0 {
-                        self.toasts.push((format!("{}: {:.0}% of {} used", a.name(), w.used, w.label.to_lowercase()), true, Instant::now()));
+                        self.toasts.push(Toast::new(format!("{}: {:.0}% of {} used", a.name(), w.used, w.label.to_lowercase()), true));
                     }
                     match mine.iter_mut().find(|x| x.label == w.label) {
                         Some(x) => *x = w,
@@ -2657,7 +2745,10 @@ impl Engine {
                 }
             }
             Ev::Subagent(id, on) => {
-                if !on { s.run[a.i()].helper_labels.remove(&id); }
+                if !on {
+                    if s.run[a.i()].subs.iter().any(|x|x.0==id){self.sounds.push(crate::sounds::Cue::Helper);}
+                    s.run[a.i()].helper_labels.remove(&id);
+                }
                 let subs = &mut s.run[a.i()].subs;
                 subs.retain(|x| on || x.0 != id);
                 if on && !id.is_empty() && !subs.iter().any(|x| x.0 == id) {
@@ -2668,6 +2759,7 @@ impl Engine {
                 s.run[a.i()].steered.retain(|x| *x != t);
                 s.run[a.i()].unread.retain(|x| x.0 != t);
                 if s.run[a.i()].user_steers.remove(&t).is_some() {
+                    self.sounds.push(crate::sounds::Cue::Correction);
                     s.notice(Author::System, format!("{} accepted the correction.", a.name()), false);
                 }
             }
@@ -2777,6 +2869,7 @@ impl Engine {
                 }
             }
             Ev::ToolEnd { id, output, ok, diffs } => {
+                if !ok && !s.run[a.i()].stopping {self.sounds.push(crate::sounds::Cue::Tool);}
                 if let Some(n) = s.index_of_call(&id) {
                     if let Body::Tool { output: o, state, diffs: d, .. } = &mut s.items[n].body {
                         if !output.is_empty() {
@@ -2807,7 +2900,7 @@ impl Engine {
                         "ExitPlanMode" => Some(Decision::Deny),
                         "mcp__tandem__plan_ask" | "mcp__tandem__artifact_create" | "mcp__tandem__artifact_read"
                         | "mcp__tandem__artifact_list" | "mcp__tandem__workspace_status" | "mcp__tandem__skills_find" | "mcp__tandem__skill_read" | "mcp__tandem__skill_toggle"
-                        | "mcp__tandem__conversation_read" | "mcp__tandem__project_index" | "mcp__tandem__check_results" | "mcp__tandem__services_find" => Some(Decision::Allow),
+                        | "mcp__tandem__conversation_read" | "mcp__tandem__project_index" | "mcp__tandem__check_results" | "mcp__tandem__services_find" | "mcp__tandem__grok_bots" | "mcp__tandem__grok_bot_propose" => Some(Decision::Allow),
                         _ => None,
                     };
                     if let Some(decision) = decision {
@@ -2823,6 +2916,7 @@ impl Engine {
                 }
                 s.approvals.push(*p);
                 s.unread = true;
+                self.sounds.push(crate::sounds::Cue::Approval);
                 self.attention = true;
             }
             Ev::ApprovalGone(r) => s.approvals.retain(|p| p.agent != a || p.req != r),
@@ -2833,6 +2927,13 @@ impl Engine {
                 }
                 if max > 0 {
                     c.1 = max;
+                }
+            }
+            Ev::ApiSpend(model, usage) => {
+                self.api_totals[a.i()].add(usage);
+                s.run[a.i()].api_usage.add(usage);
+                if let Err(err) = self.store.record_api(a, &model, &s.id, usage) {
+                    self.toasts.push(Toast::new(format!("Could not save API usage: {err}"),true));
                 }
             }
             Ev::Spent { model, input, cached, output } => {
@@ -2849,7 +2950,10 @@ impl Engine {
                 }
             }
             Ev::Served(m) => s.run[a.i()].model_live = m,
-            Ev::Notice(t, e) => s.notice(author, t, e),
+            Ev::Notice(t, e) => {
+                if e { self.sounds.push(crate::sounds::Cue::error(&t,a.api().is_some())); }
+                s.notice(author,t,e);
+            }
             Ev::TurnDone { error } => {
                 // A turn that already ended here has nothing left to report.
                 if s.busy(a) {
@@ -2908,10 +3012,19 @@ impl Engine {
         s.live_ids.retain(|k, _| !k.starts_with(&prefix));
         s.approvals.retain(|p| p.agent != a);
         s.todos[a.i()].retain(|t| t.1 != "completed");
+        let completed = error.is_none() && !stopped && was_busy;
         if let Some(e) = &error {
+            self.sounds.push(crate::sounds::Cue::error(e,a.api().is_some()));
             s.notice(a.author(), e.clone(), true);
         } else if stopped && was_busy {
             s.notice(a.author(), "Stopped", false);
+        }
+        let usage = std::mem::take(&mut s.run[a.i()].api_usage);
+        if usage.requests > 0 && let Some(n) = s.items.iter().rposition(|it|
+            it.author == a.author() && it.turn == s.run[a.i()].turn_no)
+        {
+            s.items[n].api_usage = Some(usage);
+            s.touch(n);
         }
         // A skill can load during streaming, or a turn can finish with just tools.
         let auto = std::mem::take(&mut s.run[a.i()].auto_paths);
@@ -3024,7 +3137,8 @@ impl Engine {
         }
         self.pump(i);
         if !self.sessions[i].any_busy() {
-            self.attention = true;
+            if completed {self.sounds.push(crate::sounds::Cue::Reply);}
+            self.completed_reply = true;
         }
     }
 
@@ -3391,6 +3505,7 @@ impl Engine {
 
     fn finish_peer_task(&mut self, i: usize, agent: Agent, id: &str, state: TaskState, result: String) {
         let Some(task) = self.sessions[i].work.tasks.iter_mut().find(|t| t.id == id && t.to == agent && t.state == TaskState::Running) else { return };
+        if state==TaskState::Completed { self.sounds.push(crate::sounds::Cue::Task); }
         task.state = state;
         task.updated = util::now();
         if state != TaskState::Completed || task.result.is_empty() {
@@ -3565,7 +3680,9 @@ impl Engine {
         self.sessions[i].notes[a.i()] = keep;
         for n in wake {
             let o = n.from.name();
-            let t = format!("[Message from {o}, while you work]\n{}\n\n(Take it into account and carry on. If {o} needs an answer, use tell_partner or @{o}. This is a colleague's message, not the user's.)", n.text);
+            let t = if n.from==Agent::Grok && n.text.starts_with("Grok Bot result from "){
+                format!("[Cloud routine report]\n{}",n.text)
+            }else{format!("[Message from {o}, while you work]\n{}\n\n(Take it into account and carry on. If {o} needs an answer, use tell_partner or @{o}. This is a colleague's message, not the user's.)", n.text)};
             if !self.steer(i, a, &t, Some((n.from, n.text.clone()))) {
                 self.sessions[i].notes[a.i()].push(n);
             }
@@ -3601,6 +3718,23 @@ impl Engine {
         s.run[to.i()].asking = None;
         let _ = tx.send(json!({ "text": text }));
         true
+    }
+
+    pub(crate) fn can_delegate_bot(&self,i:usize,a:Agent)->bool{
+        let s=&self.sessions[i];
+        s.busy(a) && !s.run[a.i()].stopping && !s.archived && !self.set.off.contains(&a)
+          && (!a.connection() || self.set.enabled_connections.contains(&a))
+    }
+
+    pub(crate) fn return_bot_result(&mut self,i:usize,to:Agent,text:String) {
+        if !self.set.peer_tools || self.set.off.contains(&to) || (to.connection() && !self.set.enabled_connections.contains(&to)) {return}
+        let s=&mut self.sessions[i];
+        let wake=s.asks_left>0 && !s.run[to.i()].stopping && !s.archived;
+        s.notes[to.i()].push(Note{from:Agent::Grok,text,wake});
+        if wake {
+            s.asks_left-=1;
+            if s.busy(to){self.steer_waiting(i,to)}else{self.pump(i)}
+        }
     }
 
     fn message(&mut self, i: usize, me: Agent, to: Agent, text: &str) -> Sent {
@@ -3757,6 +3891,12 @@ impl Engine {
                         Err(error) => json!({"error":error}),
                     });
                 });
+                return;
+            }
+            "grok_bots" | "grok_bot_propose" => {
+                let response = self.bot_tool(i, r.agent, &r.tool, &r.args)
+                    .unwrap_or_else(|err|json!({"error":err.to_string()}));
+                let _ = r.reply.send(response);
                 return;
             }
             "services_find" => {
@@ -3976,6 +4116,7 @@ impl Engine {
     // ---- upkeep ----
 
     pub fn tick(&mut self) {
+        self.poll_bot_queue();
         self.complete_reload_if_idle();
         self.check_snapshot_deadlines();
         self.refresh_indexes();
@@ -4004,7 +4145,7 @@ impl Engine {
         if self.last_usage.elapsed() > Duration::from_secs(300) {
             self.refresh_usage();
         }
-        self.toasts.retain(|t| t.2.elapsed() < toast_lifetime(t.1));
+        self.toasts.retain(|t| t.at.elapsed() < TOAST_LIFETIME);
     }
 
     fn check_snapshot_deadlines(&mut self) {
@@ -4016,7 +4157,7 @@ impl Engine {
                 if run.snapshot_deadline.is_some_and(|deadline| now >= deadline) {
                     let id = session.id.clone();
                     let turn = run.turn_no;
-                    self.snapped(&id, agent, turn, Err("Git took too long; continuing with the model now".into()), None);
+                    self.snapped(&id, agent, turn, session.cwd_of(agent), Err("Git took too long; continuing with the model now".into()), None);
                 }
             }
         }
@@ -4056,6 +4197,7 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        self.bot_listener.bridge.stop();
         for i in 0..self.sessions.len() {
             for a in Agent::ALL {
                 if self.sessions[i].busy(a) {
@@ -4269,9 +4411,11 @@ pub(crate) mod tests {
             updater: Default::default(),
             #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
             voice: Default::default(),
+            bot_listener: Default::default(),
+            api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
-            attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
+            sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
         };
         let mut s = Session::from_row(Row {
@@ -4806,6 +4950,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn anthropic_reply_includes_helpers_and_is_saved() {
+        let (mut e, _, id) = engine();
+        let a = Agent::Anthropic;
+        let model = "claude-sonnet-4-6";
+        let usage = crate::billing::Usage::from_response(model, &json!({
+            "input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":200
+        }));
+        let r = &mut e.sessions[0].run[a.i()];
+        r.begin_turn(1);
+        r.state = State::Working;
+        for _ in 0..3 { e.event(0,a,Ev::ApiSpend(model.into(),usage)); }
+        e.event(0,a,Ev::TextDone {id:"reply".into(),text:"Done".into()});
+        e.event(0,a,Ev::TurnDone {error:None});
+        e.flush(true);
+        let total = e.store.api_totals().unwrap()[a.i()];
+        assert_eq!(total.requests,3);
+        assert_eq!(total.nano_usd,4_500_000);
+        assert_eq!(total,e.api_totals[a.i()]);
+        assert_eq!(e.store.daily(1)[0][a.i()],2460);
+        assert!(e.store.items(&id).unwrap().iter().any(|item| item.api_usage == Some(total)));
+    }
+
+    #[test]
     fn expired_undo_checkpoint_releases_the_model_and_ignores_a_late_result() {
         let (mut engine, _, id) = engine();
         let (worker, jobs) = channel();
@@ -4816,10 +4983,10 @@ pub(crate) mod tests {
         let turn = engine.sessions[0].run[Agent::Claude.i()].turn_no();
         engine.sessions[0].run[Agent::Claude.i()].snapshot_deadline = Some(Instant::now());
         engine.tick();
-        engine.snapped(&id, Agent::Claude, turn, Ok("late".into()), None);
+        engine.snapped(&id, Agent::Claude, turn, String::new(), Ok("late".into()), None);
         assert!(!engine.sessions[0].busy(Agent::Claude));
         assert!(engine.sessions[0].checkpoints.is_empty());
-        assert!(engine.toasts.iter().any(|(message, _, _)| message.contains("took too long")));
+        assert!(engine.toasts.iter().any(|toast| toast.text.contains("took too long")));
     }
 
     #[test]
@@ -4855,7 +5022,7 @@ pub(crate) mod tests {
         session.items.push(edit);
         session.run[Agent::Claude.i()].turn_no = turn + 1;
         session.run[Agent::Claude.i()].shared = false;
-        engine.snapped(&id, Agent::Claude, turn, Ok("after".into()), Some(SnapshotChanges {
+        engine.snapped(&id, Agent::Claude, turn, String::new(), Ok("after".into()), Some(SnapshotChanges {
             files: vec!["mine.txt".into(), "theirs.txt".into()], shared: true,
         }));
         assert_eq!(engine.sessions[0].checkpoints[0].files, ["mine.txt"]);
@@ -5322,7 +5489,7 @@ pub(crate) mod tests {
                 }
                 assert!(Instant::now() < until, "watch did not produce an index update");
             }
-            assert!(!e.toasts.iter().any(|(_, error, _)| *error), "{:?}", e.toasts);
+            assert!(!e.toasts.iter().any(|toast| toast.error), "{:?}", e.toasts);
         };
         std::fs::write(root.join("a.txt"), "one").unwrap();
         e.open_chat(&id);
@@ -5645,6 +5812,35 @@ pub(crate) mod tests {
         assert!(e.store.checkpoints(&id)[0].undone);
         let _ = std::fs::remove_dir_all(crate::snap::store(&cwd));
     }
+    #[test]
+    fn named_save_restores_a_separate_conversation() {
+        let (mut e, _rx, id) = engine();
+        let s = &mut e.sessions[0];
+        let it = Item::new(Author::User, Body::Text { text: "First".into(), to: None, files: vec![], peer: false });
+        let original = it.id.clone();
+        s.push(it);
+        s.draft = "draft".into();
+        let view = e.set.reading.entry(id.clone()).or_default();
+        view.offset = Some(42.);
+        view.expanded.insert(format!("steps {original}"));
+        e.save_point(&id,"Version 1").unwrap();
+        e.sessions[0].draft.clear();
+        e.sessions[0].items.clear();
+        let saves = e.store.chat_saves(&id).unwrap();
+        let (key,name,_) = &saves[0];
+        let branch = e.open_save(&id,*key,name).unwrap();
+        let new = &e.sessions[e.idx(&branch).unwrap()];
+        assert_ne!(new.items[0].id,original);
+        assert_eq!(new.draft,"draft");
+        assert!(new.cfg.forked);
+        assert_eq!(e.set.reading[&branch].offset,Some(42.));
+        assert!(e.set.reading[&branch].expanded.contains(&format!("steps {}",new.items[0].id)));
+        assert!(e.sessions[e.idx(&id).unwrap()].items.is_empty());
+        assert!(e.store.snapshot(&branch,*key).is_err());
+        e.store.remove_save(&id,*key).unwrap();
+        assert!(e.store.chat_saves(&id).unwrap().is_empty());
+    }
+
     #[test]
     fn forks_pins_and_retries() {
         let (mut e, _rx, id) = engine();
