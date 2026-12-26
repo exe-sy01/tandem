@@ -370,7 +370,7 @@ impl Session {
     fn next_turn(&self) -> u64 {
         self.items.iter().map(|x| x.turn).chain(self.run.iter().map(|r| r.turn_no)).max().unwrap_or(0) + 1
     }
-    fn touch(&mut self, i: usize) {
+    pub(crate) fn touch(&mut self, i: usize) {
         self.items[i].rev += 1;
         self.dirty.insert(i);
     }
@@ -605,6 +605,7 @@ impl Toast {
 }
 
 pub struct Engine {
+    pub bot_listener: crate::grok_bots::Listener,
     #[cfg(windows)]
     pub voice: crate::voice::Voice,
     #[cfg(windows)]
@@ -666,6 +667,7 @@ impl Engine {
             voice: Default::default(),
             #[cfg(windows)]
             updater: Default::default(),
+            bot_listener: crate::grok_bots::Listener::restore(&store, &tx, set.bot_tunnel, wake.clone()),
             api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
@@ -1451,6 +1453,7 @@ impl Engine {
     }
 
     fn start_numbered_turn(&mut self, i: usize, a: Agent, prompt: String, images: Vec<String>, skip: Option<&str>, turn: u64) {
+        let bot_context=self.bot_context(i,a);
         let project_context = self.project_context(i, a, &prompt);
         let (share, mates) = (self.set.share_context, self.mates(a));
         let peers = self.set.peer_tools && !mates.is_empty();
@@ -1459,6 +1462,7 @@ impl Engine {
         let mut text = String::new();
         // A slash command only works at the very start of the message.
         let command = prompt.starts_with('/') && matches!(a, Agent::Claude | Agent::Grok);
+        if !command {text.push_str(&bot_context);}
         if peers && !command {
             text += &format!("<partner_status>
 {}
@@ -1498,7 +1502,11 @@ impl Engine {
         }
         let notes = if command { vec![] } else { std::mem::take(&mut s.notes[a.i()]) };
         for n in notes {
-            text += &format!("[Message from {}]\n{}\n\n", n.from.name(), n.text);
+            if n.from==Agent::Grok && n.text.starts_with("Grok Bot result from ") {
+                text += &format!("[Cloud routine report]\n{}\n\n",n.text);
+            }else{
+                text += &format!("[Message from {}]\n{}\n\n", n.from.name(), n.text);
+            }
         }
         if !command { text += &project_context; }
         text += &prompt;
@@ -2202,6 +2210,7 @@ impl Engine {
     }
 
     pub fn stop(&mut self, id: &str) {
+        self.pause_bot_queue(id,None);
         let Some(i) = self.idx(id) else { return };
         let s = &mut self.sessions[i];
         s.flow = None;
@@ -2227,6 +2236,7 @@ impl Engine {
         self.pump(i);
     }
     pub fn stop_agent(&mut self, id: &str, a: Agent) {
+        self.pause_bot_queue(id,Some(a));
         if let Some(i) = self.idx(id) {
             let s = &mut self.sessions[i];
             if s.flow.as_ref().is_some_and(|f| f.team.contains(&a)) {
@@ -2404,6 +2414,7 @@ impl Engine {
             Msg::CodexReply { tag, result } => self.codex_reply(tag, result),
             Msg::Global(g) => self.global(g),
             Msg::Hub(r) => self.hub_call(r),
+            Msg::Bot(event) => self.bot_event(event),
             Msg::MediaReady {request:r,turn,root,file} => {
                 let result=(|| -> Result<Value,String> {
                     let i=self.idx(&r.session).ok_or("Chat closed.")?;
@@ -2889,7 +2900,7 @@ impl Engine {
                         "ExitPlanMode" => Some(Decision::Deny),
                         "mcp__tandem__plan_ask" | "mcp__tandem__artifact_create" | "mcp__tandem__artifact_read"
                         | "mcp__tandem__artifact_list" | "mcp__tandem__workspace_status" | "mcp__tandem__skills_find" | "mcp__tandem__skill_read" | "mcp__tandem__skill_toggle"
-                        | "mcp__tandem__conversation_read" | "mcp__tandem__project_index" | "mcp__tandem__check_results" | "mcp__tandem__services_find" => Some(Decision::Allow),
+                        | "mcp__tandem__conversation_read" | "mcp__tandem__project_index" | "mcp__tandem__check_results" | "mcp__tandem__services_find" | "mcp__tandem__grok_bots" | "mcp__tandem__grok_bot_propose" => Some(Decision::Allow),
                         _ => None,
                     };
                     if let Some(decision) = decision {
@@ -3669,7 +3680,9 @@ impl Engine {
         self.sessions[i].notes[a.i()] = keep;
         for n in wake {
             let o = n.from.name();
-            let t = format!("[Message from {o}, while you work]\n{}\n\n(Take it into account and carry on. If {o} needs an answer, use tell_partner or @{o}. This is a colleague's message, not the user's.)", n.text);
+            let t = if n.from==Agent::Grok && n.text.starts_with("Grok Bot result from "){
+                format!("[Cloud routine report]\n{}",n.text)
+            }else{format!("[Message from {o}, while you work]\n{}\n\n(Take it into account and carry on. If {o} needs an answer, use tell_partner or @{o}. This is a colleague's message, not the user's.)", n.text)};
             if !self.steer(i, a, &t, Some((n.from, n.text.clone()))) {
                 self.sessions[i].notes[a.i()].push(n);
             }
@@ -3705,6 +3718,23 @@ impl Engine {
         s.run[to.i()].asking = None;
         let _ = tx.send(json!({ "text": text }));
         true
+    }
+
+    pub(crate) fn can_delegate_bot(&self,i:usize,a:Agent)->bool{
+        let s=&self.sessions[i];
+        s.busy(a) && !s.run[a.i()].stopping && !s.archived && !self.set.off.contains(&a)
+          && (!a.connection() || self.set.enabled_connections.contains(&a))
+    }
+
+    pub(crate) fn return_bot_result(&mut self,i:usize,to:Agent,text:String) {
+        if !self.set.peer_tools || self.set.off.contains(&to) || (to.connection() && !self.set.enabled_connections.contains(&to)) {return}
+        let s=&mut self.sessions[i];
+        let wake=s.asks_left>0 && !s.run[to.i()].stopping && !s.archived;
+        s.notes[to.i()].push(Note{from:Agent::Grok,text,wake});
+        if wake {
+            s.asks_left-=1;
+            if s.busy(to){self.steer_waiting(i,to)}else{self.pump(i)}
+        }
     }
 
     fn message(&mut self, i: usize, me: Agent, to: Agent, text: &str) -> Sent {
@@ -3861,6 +3891,12 @@ impl Engine {
                         Err(error) => json!({"error":error}),
                     });
                 });
+                return;
+            }
+            "grok_bots" | "grok_bot_propose" => {
+                let response = self.bot_tool(i, r.agent, &r.tool, &r.args)
+                    .unwrap_or_else(|err|json!({"error":err.to_string()}));
+                let _ = r.reply.send(response);
                 return;
             }
             "services_find" => {
@@ -4080,6 +4116,7 @@ impl Engine {
     // ---- upkeep ----
 
     pub fn tick(&mut self) {
+        self.poll_bot_queue();
         self.complete_reload_if_idle();
         self.check_snapshot_deadlines();
         self.refresh_indexes();
@@ -4160,6 +4197,7 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) {
+        self.bot_listener.bridge.stop();
         for i in 0..self.sessions.len() {
             for a in Agent::ALL {
                 if self.sessions[i].busy(a) {
@@ -4373,6 +4411,7 @@ pub(crate) mod tests {
             updater: Default::default(),
             #[cfg(windows)]
             voice: Default::default(),
+            bot_listener: Default::default(),
             api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,

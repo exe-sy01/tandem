@@ -15,6 +15,7 @@ mod codex;
 mod engine;
 mod game_dev;
 mod hub;
+mod grok_bots;
 mod model;
 mod mcp_share;
 mod project;

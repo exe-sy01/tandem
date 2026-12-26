@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub enum Tab {
     #[default]
     Accounts,
+    Connections,
     Defaults,
     Appearance,
     Fonts,
@@ -26,8 +27,9 @@ pub enum Tab {
     Editor,
     Alerts,
 }
-const TABS: [(Tab, &str, &str); 13] = [
+const TABS: [(Tab, &str, &str); 14] = [
     (Tab::Accounts, ic::USER_CIRCLE, "Accounts"),
+    (Tab::Connections, ic::PLUGS_CONNECTED, "Connections"),
     (Tab::General, ic::GEAR_SIX, "General"),
     (Tab::Appearance, ic::DESKTOP, "Appearance"),
     (Tab::Editor, ic::PALETTE, "Theme editor"),
@@ -188,6 +190,7 @@ fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
         Tab::Appearance => "theme randomise layout motion animations scrolling smooth wheel middle click scale compact width office",
         Tab::Alerts => "alert audio sound effects flash taskbar attention approval notification completion",
         Tab::General => "update changelog enter thinking commands project terminal shell chat backup",
+        Tab::Connections => "grok bots bridge cloudflare tunnel automatic reports connection callback",
         Tab::Accounts => "api keys url login providers connection models",
         Tab::Defaults => "model effort default permissions",
         Tab::Fonts => "typeface size code text",
@@ -311,6 +314,19 @@ impl Prefs {
                 Frame::new().inner_margin(Margin::symmetric(pad, 26)).show(ui, |ui| {
                     ui.set_width(ui.available_width().min(820.0));
                     match self.tab {
+                        Tab::Connections => {
+                            title(ui,t,"Connections","Grok Bot Bridge");
+                            if toggle(ui,t,&mut e.set.bot_tunnel,"Automatic Cloudflare Quick Tunnel").changed(){e.sync_bot_bridge();}
+                            ui.label("Applies to all existing and new bots without a custom callback. Cloudflare relays reports to this PC while Tandem is open. Only the dedicated reporting endpoint is exposed.");
+                            ui.add_space(10.);
+                            let state=e.bot_listener.bridge.state();
+                            let label=if !e.set.bot_tunnel{"Off"}else if state.message.is_empty(){"Waiting for a bot"}else{&state.message};
+                            ui.colored_label(if state.url.is_some(){t.good}else{t.muted},label);
+                            if let Some(err)=&e.bot_listener.error{ui.colored_label(t.bad,err);}
+                            if e.set.bot_tunnel && plain(ui,t,"Test connection").clicked(){e.sync_bot_bridge();e.bot_listener.bridge.check();}
+                            ui.label("Tests the HTTPS return path without contacting a bot. Temporary URLs change after a restart. Earlier tasks may finish only in Grok Bot.");
+                            ui.hyperlink_to("Cloudflare Quick Tunnel details","https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/");
+                        }
                         Tab::Accounts => self.accounts(ui, t, e),
                         Tab::Defaults => defaults(ui, t, e, &mut self.selected_agent),
                         Tab::Appearance => appearance(ui, t, e, &mut self.editor),
@@ -1663,6 +1679,32 @@ fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     });
     row(ui, t, "Message limit", "Maximum messages agents can send each other for each message you send.", |ui| ui.add(DragValue::new(&mut s.peer_limit).range(1..=60)));
     row(ui, t, "Browser access", "Agents can read and click pages in the browser panel.", |ui| toggle(ui, t, &mut s.browser_tools, "Browser access"));
+    section(ui,t,"Grok Bot delegation");
+    {
+        use crate::grok_bots::Mode;
+        let p=&mut s.bot_policy;
+        ui.horizontal_wrapped(|ui|{
+            for (mode,name) in [(Mode::Manual,"Manual"),(Mode::Approval,"Approval"),(Mode::Autonomous,"Autonomous")]{
+                ui.selectable_value(&mut p.mode,mode,name);
+            }
+        });
+        let note=if !s.peer_tools{"Agent messages are off. Only you can send tasks."}else{match p.mode{
+            Mode::Manual=>"You assign cloud tasks. Agents can check status.",
+            Mode::Approval=>"Review agent requests in Studio → Grok Bots before sending.",
+            Mode::Autonomous=>"Agents send tasks and follow-ups to your cloud bots without asking. Task text leaves this PC and uses your shared plan. You can stop tracking in Studio."
+        }};
+        ui.label(txt(note,t,-1.,t.muted));
+        ui.add_enabled_ui(p.mode==Mode::Autonomous,|ui|{
+            row(ui,t,"Per user message","Shared by agents in this chat, including follow-ups.",|ui|ui.add(DragValue::new(&mut p.per_request).range(1..=40)));
+            row(ui,t,"Concurrent tasks","Across chats. Close stale tracking in Studio to release a slot.",|ui|ui.add(DragValue::new(&mut p.concurrent).range(1..=32)));
+            row(ui,t,"Concurrent per bot","Automatic routing favours available specialists and rotates equally busy bots.",|ui|ui.add(DragValue::new(&mut p.per_bot).range(1..=10)));
+            row(ui,t,"Per hour","Automatic sends across all chats over the last 60 minutes.",|ui|ui.add(DragValue::new(&mut p.hourly).range(1..=200)));
+        });
+        row(ui,t,"Follow-up depth","Maximum linked questions after the initial assignment. Zero disables follow-ups.",|ui|ui.add(DragValue::new(&mut p.depth).range(0..=8)));
+        if plain(ui,t,"Reset delegation limits").clicked(){
+            *p=crate::grok_bots::Policy{mode:p.mode,..Default::default()};
+        }
+    }
     section(ui, t, "Agent strengths");
     ui.label(txt("Agents use these notes to decide who takes each task.", t, -1.0, t.muted));
     for a in team {

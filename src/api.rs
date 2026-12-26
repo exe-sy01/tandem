@@ -35,7 +35,7 @@ pub const PROVIDERS: &[Provider] = &[
 ];
 
 #[cfg(windows)]
-mod vault {
+pub(crate) mod vault {
     use windows_sys::Win32::Security::Credentials::*;
     fn target(name: &str) -> Vec<u16> {
         format!("Tandem/API/{name}").encode_utf16().chain(Some(0)).collect()
@@ -124,7 +124,7 @@ fn key(p: &Provider) -> Result<String, String> {
         .ok_or_else(|| format!("Add a key for {} in Settings › Accounts, or set {}.", p.name, p.env))
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("HTTP runtime"))
 }

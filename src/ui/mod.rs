@@ -163,8 +163,8 @@ impl App {
             v if v.starts_with("prefs") => {
                 app.page = Page::Prefs;
                 use prefs::Tab::*;
-                let i = v[5..].parse::<usize>().unwrap_or(0).min(12);
-                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons, Editor, Alerts][i];
+                let i = v[5..].parse::<usize>().unwrap_or(0).min(13);
+                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons, Editor, Alerts, Connections][i];
                 app.prefs.preview = "Georgia".into();
                 app.prefs.fonts_dirty = true;
             }

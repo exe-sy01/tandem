@@ -4,12 +4,14 @@ use engine::Session;
 use std::collections::HashMap;
 mod blender;
 mod sessions;
+mod bots;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tab {
     #[default]
     Live,
     Sessions,
+    Bots,
     Workflow,
     Design,
     Plan,
@@ -17,9 +19,10 @@ enum Tab {
     Terminal,
     Review,
 }
-const TABS: [Tab; 8] = [
+const TABS: [Tab; 9] = [
     Tab::Live,
     Tab::Sessions,
+    Tab::Bots,
     Tab::Workflow,
     Tab::Design,
     Tab::Plan,
@@ -39,6 +42,7 @@ pub(super) struct Studio {
     panels: [project::ProjectPanel; 2],
     feedback: String,
     blender: blender::Preview,
+    bots: bots::Panel,
     sessions: sessions::Peers,
 }
 fn hint(ui: &mut Ui, t: &Theme, s: impl Into<String>) {
@@ -173,7 +177,7 @@ impl Studio {
                     ui.spacing_mut().item_spacing.x = 4.;
                     for tab in TABS {
                         let active = tab == self.tab;
-                        let label = format!("{tab:?}");
+                        let label = if tab == Tab::Bots { "Grok Bots".into() } else { format!("{tab:?}") };
                         let font = t.b(-1.);
                         let width = ui.painter().layout_no_wrap(label.clone(), font.clone(), t.text).size().x + 20.;
                         let (rect, r) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
@@ -223,6 +227,7 @@ impl Studio {
                             ui.set_width(ui.available_width().min(ui.clip_rect().width()));
                             match self.tab {
                                 Tab::Live => self.live(ui, t, &e.sessions[i]),
+                                Tab::Bots => self.bots.show(ui, t, e, i),
                                 Tab::Sessions => self.sessions.show(ui, t, e, i),
                                 Tab::Workflow => self.workflow(ui, t, &e.sessions[i]),
                                 Tab::Terminal => self.terminal(ui, t, e, i),

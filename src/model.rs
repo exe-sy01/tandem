@@ -339,6 +339,8 @@ pub struct Item {
     /// Machine-readable details for a persisted review handoff or verdict notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub bot: Option<crate::grok_bots::Reply>,
     /// Successful skill loads for this reply, independent of the live skill list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_skills: Vec<String>,
@@ -352,7 +354,7 @@ pub struct Item {
 }
 impl Item {
     pub fn new(author: Author, body: Body) -> Self {
-        Self { id: uuid::Uuid::new_v4().to_string(), author, ts: crate::util::now(), body, turn: 0, model: String::new(), review: None, api_usage: None, used_skills: vec![], live: false, rev: 0 }
+        Self { id: uuid::Uuid::new_v4().to_string(), author, ts: crate::util::now(), body, turn: 0, model: String::new(), review: None, bot: None, api_usage: None, used_skills: vec![], live: false, rev: 0 }
     }
 
     /// Older transcripts may only have the completed tool event. Avoid inferring
@@ -687,6 +689,7 @@ pub struct SnapshotChanges {
 }
 
 pub enum Msg {
+    Bot(crate::grok_bots::Event),
     Indexed { key: String, started: std::time::Instant, result: Result<usize, String> },
     Agent { session: String, agent: Agent, run: u64, ev: Ev },
     /// Codex shares one process; the engine maps threads to sessions.

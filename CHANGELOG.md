@@ -1,5 +1,9 @@
 ## 25 December 2026
 
+- Autonomous Grok Bot tasks wait for a verified bridge and send once when ready. Studio shows queued work and lets you cancel it.
+- Grok Bots default to autonomous delegation with balanced routing, shared assignments, follow-ups and adjustable limits in Settings → Teamwork. Manual and Approval modes remain available.
+- Automatic Cloudflare return paths for existing and new Grok Bots, connection checks, chat progress history, returned artifacts and agent handoffs with completion and failure alerts.
+- Studio → Grok Bots connects individual cloud routines, reviews agent proposals and tracks per-chat dispatches with optional authenticated progress reports.
 - Choose ten new themes or randomise a coordinated palette, adjust background patterns and intensity and preview Chat, Studio, Usage and Settings before applying.
 - Original notification sounds have a master mute and individual switches. Major errors keep red text across themes and distinguish API, connection and local problems.
 - Agent avatars now use locally bundled provider marks tinted with your theme across chat, Studio, accounts and usage.

@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, Transaction, params};
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
 }
 
 pub struct Row {
@@ -31,6 +31,15 @@ impl Store {
              CREATE TABLE IF NOT EXISTS sessions(
                id TEXT PRIMARY KEY, title TEXT, cwd TEXT, pinned INT, archived INT, created INT, updated INT,
                claude_id TEXT, codex_id TEXT, seen0 INT, seen1 INT, cfg TEXT, preview TEXT);
+             CREATE TABLE IF NOT EXISTS bot_routes(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, role TEXT, callback TEXT);
+             CREATE TABLE IF NOT EXISTS bot_jobs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               route TEXT, name TEXT, sender TEXT, task TEXT, state TEXT, result TEXT, updated INTEGER, token TEXT UNIQUE, expires INTEGER);
+             CREATE TABLE IF NOT EXISTS bot_delegations(
+               job TEXT PRIMARY KEY REFERENCES bot_jobs(id) ON DELETE CASCADE,
+               request TEXT NOT NULL, parent TEXT, depth INTEGER NOT NULL, started INTEGER);
+             CREATE INDEX IF NOT EXISTS bot_budget ON bot_delegations(started);
+             CREATE INDEX IF NOT EXISTS bot_request ON bot_delegations(request);
+             CREATE INDEX IF NOT EXISTS bot_chat ON bot_jobs(session);
              CREATE TABLE IF NOT EXISTS items(
                id TEXT PRIMARY KEY, session TEXT REFERENCES sessions(id) ON DELETE CASCADE, ord INT, json TEXT);
              CREATE INDEX IF NOT EXISTS items_by ON items(session, ord);

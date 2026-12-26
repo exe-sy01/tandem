@@ -668,6 +668,35 @@ impl Chat {
 
     fn user(&mut self, ui: &mut Ui, t: &Theme, s: &crate::engine::Session, n: usize, acts: &mut Vec<Act>) {
         let (it, cwd) = (&s.items[n], &s.cwd);
+        if let (Some(bot), Body::Notice {text,..})=(&it.bot,&it.body) {
+            let (label,color)=match bot.status.as_str(){
+                "done"=>("Completed",t.good),"failed"=>("Failed",t.bad),_=>("Working",t.accent)
+            };
+            ui.push_id(&it.id,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    let (r,_)=ui.allocate_exact_size(vec2(23.,23.),Sense::hover());
+                    super::marks::paint(ui,Agent::Grok,r.center(),21.,t.grok);
+                    ui.label(strong(&bot.name,t,1.));
+                    ui.label(txt("Grok Bot",t,-1.,t.muted));
+                    ui.label(txt(label,t,-1.,color));
+                    ui.label(txt(util::ago(it.ts),t,-2.,t.muted));
+                    if icon(ui,t,ic::COPY,"Copy reply").clicked(){ui.ctx().copy_text(text.clone())}
+                });
+                let count=bot.history.len().saturating_sub(usize::from(bot.status=="working"));
+                if count>0 {
+                    CollapsingHeader::new(txt(format!("Progress · {count}"),t,-1.,t.muted)).id_salt("history").show(ui,|ui|{
+                        for (ts,line) in bot.history.iter().take(count){
+                            ui.label(txt(format!("{}   {line}",util::ago(*ts)),t,-1.,t.muted));
+                        }
+                    });
+                }
+                ui.add(Label::new(txt(text,t,0.,if bot.status=="failed"{t.bad}else{t.text})).wrap().selectable(true));
+                for (id,title,kind) in &bot.artifacts{self.artifact(ui,t,id,title,kind);}
+                for warning in &bot.warnings{ui.colored_label(t.bad,warning);}
+                ui.add_space(8.);
+            });
+            return
+        }
         let pinned = s.cfg.pinned.contains(&it.id);
         match &it.body {
             Body::Text { text, to, files, .. } => {
