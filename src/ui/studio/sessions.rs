@@ -70,9 +70,56 @@ Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | ForEach-Object {
         })
         .collect())
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn processes() -> Result<HashMap<u32, (String, bool)>, String> {
-    Err("Claude session discovery requires Windows.".into())
+    // Read /proc directly: only the process name, the permission mode from the
+    // command line, and whether the parent process is Tandem.
+    let mut map = HashMap::new();
+    for entry in fs::read_dir("/proc").map_err(|e| e.to_string())?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.trim() != "claude" {
+            continue;
+        }
+        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline).into_owned();
+        let args: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
+        let mode = args
+            .iter()
+            .position(|a| *a == "--permission-mode")
+            .and_then(|i| args.get(i + 1))
+            .copied()
+            .or_else(|| {
+                args.iter()
+                    .find_map(|a| a.strip_prefix("--permission-mode="))
+            })
+            .unwrap_or_default()
+            .to_string();
+        let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+        let tandem = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .is_some_and(|ppid| {
+                fs::read_to_string(format!("/proc/{ppid}/comm"))
+                    .map(|parent| parent.trim().eq_ignore_ascii_case("tandem"))
+                    .unwrap_or(false)
+            });
+        map.insert(pid, (mode, tandem));
+    }
+    Ok(map)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn processes() -> Result<HashMap<u32, (String, bool)>, String> {
+    Err("Claude session discovery requires Windows or Linux.".into())
 }
 fn scan() -> Result<Vec<Peer>, String> {
     if util::design_preview() {

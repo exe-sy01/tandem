@@ -15,8 +15,12 @@ pub(super) fn request(ctx: &Context, file: Option<PathBuf>) {
 
 fn decode(path: &Path) -> anyhow::Result<ColorImage> {
     use std::io::Read;
-    let file = crate::attachments::safe_open(path)
-        .ok_or_else(|| anyhow::anyhow!("This image is missing or unavailable."))?;
+    let Some(file) = crate::attachments::safe_open(path) else {
+        if path.is_symlink() || path.exists() {
+            anyhow::bail!("Secure preview isn't available for this file (symbolic or hard link). Use Open externally instead.");
+        }
+        anyhow::bail!("This image is missing or unavailable.");
+    };
     anyhow::ensure!(
         file.metadata()?.len() <= 128 * 1024 * 1024,
         "Image exceeds 128 MiB"
@@ -116,6 +120,11 @@ impl Window {
             }
             View::Error(error) => {
                 ui.label(txt(error.as_str(), t, 0., t.warn));
+                if let Some(path) = self.files.paths.get(self.index)
+                    && plain(ui, t, "Open externally").on_hover_text("Open with the operating system's default application.").clicked()
+                {
+                    let _ = open::that_detached(path);
+                }
             }
             View::Player(p) => p.show(ui, t),
             View::Photo(tex) => {
@@ -291,6 +300,7 @@ impl Gallery {
                 ui.horizontal_wrapped(|ui|{
                     if icon(ui,t,ic::ARROW_CLOCKWISE,"Reload local file").clicked(){w.select(ctx,&e.set.chrome_path,w.index);}
                     if icon(ui,t,ic::FOLDER_OPEN,"Show containing folder").clicked()&&let Some(dir)=path.parent(){let _=open::that_detached(dir);}
+                    if icon(ui,t,ic::ARROW_SQUARE_OUT,"Open externally in the default application").clicked(){let _=open::that_detached(&path);}
                     if icon(ui,t,ic::DOWNLOAD_SIMPLE,"Save a local copy").clicked()&&let Some(dest)=rfd::FileDialog::new().set_file_name(util::base_name(&path.to_string_lossy())).save_file(){
                         if dest.exists() && dest.canonicalize().ok()==path.canonicalize().ok(){return;}
                         if let Err(e)=fs::copy(&path,dest){w.view=View::Error(e.to_string());}

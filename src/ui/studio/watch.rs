@@ -150,6 +150,8 @@ fn saved(path: &Path, cancelled: impl Fn() -> bool) -> Result<Scene> {
     let script = export_script(temp.path())?;
     ensure!(!cancelled(), "Stopped");
     let mut cmd = Command::new(blender_exe()?);
+    // Own process group so cancellation stops wrapper scripts and child processes too.
+    util::own_group(&mut cmd);
     let child = util::quiet(&mut cmd)
         .args([
             "--background",

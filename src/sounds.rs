@@ -143,6 +143,55 @@ impl Cue {
                 );
             }
         }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            // Render once per cue and cache the WAV in a temporary file.
+            static WAV: [OnceLock<Option<std::path::PathBuf>>; Cue::ALL.len()] =
+                [const { OnceLock::new() }; Cue::ALL.len()];
+            let Some(path) = WAV[self as usize]
+                .get_or_init(|| {
+                    let path = std::env::temp_dir().join(format!(
+                        "tandem-cue-{}-{}.wav",
+                        std::process::id(),
+                        self as usize
+                    ));
+                    std::fs::File::create(&path)
+                        .and_then(|mut f| f.write_all(&self.render()))
+                        .ok()
+                        .map(|_| path)
+                })
+                .as_ref()
+            else {
+                return;
+            };
+            // First available player: PipeWire, PulseAudio, ALSA, or afplay on macOS.
+            static PLAYER: OnceLock<Option<&'static str>> = OnceLock::new();
+            let Some(player) = PLAYER
+                .get_or_init(|| {
+                    ["pw-play", "paplay", "aplay", "afplay"]
+                        .into_iter()
+                        .find(|p| crate::util::which(p).is_some())
+                })
+                .as_ref()
+            else {
+                return;
+            };
+            let mut cmd = std::process::Command::new(player);
+            if *player == "aplay" {
+                cmd.arg("-q");
+            }
+            cmd.arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                // Reap the player when it exits so zombies do not accumulate.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
     }
 }
 

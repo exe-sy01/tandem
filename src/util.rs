@@ -34,6 +34,7 @@ pub fn is_billing_or_host_var(k: &str) -> bool {
         || u == "CODEX_API_KEY"
         || u == "CODEX_ACCESS_TOKEN"
         || u.starts_with("XAI_")
+        || u == "JAILBROKENAI_API_KEY"
         || u == "GEMINI_API_KEY"
         || u == "GOOGLE_API_KEY"
         || u.starts_with("GOOGLE_GENAI_")

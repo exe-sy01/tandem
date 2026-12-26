@@ -201,7 +201,12 @@ impl Files {
 
     pub fn open_path(&mut self, cwd: &str, p: &str) {
         if !cwd.is_empty() { self.set_root(cwd); }
-        let p = p.trim().trim_start_matches("file:///");
+        let p = p.trim();
+        let p = if let Some(rest) = p.strip_prefix("file://") {
+            rest.trim_start_matches('/')
+        } else {
+            p
+        };
         // "src/a.rs:12" is a place in a file.
         let p = match p.rsplit_once(':') {
             Some((h, n)) if h.len() > 1 && n.chars().all(|c| c.is_ascii_digit()) => h,

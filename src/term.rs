@@ -47,11 +47,17 @@ impl Term {
             }
         }
         c.env("TERM", "xterm-256color");
-        if !cwd.is_empty() {
-            if !std::path::Path::new(cwd).is_dir() {
-                return Err(format!("Working directory unavailable: {cwd}"));
-            }
-            c.cwd(cwd);
+        let home = dirs::home_dir();
+        let home_str = home.as_ref().and_then(|h| h.to_str());
+        let target = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+            Some(cwd)
+        } else if cwd.is_empty() {
+            None
+        } else {
+            home_str
+        };
+        if let Some(dir) = target {
+            c.cwd(dir);
         }
         let child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
