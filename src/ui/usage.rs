@@ -1,5 +1,5 @@
 //! Usage and limits.
-use super::theme::{Theme, mix};
+use super::theme::{self, Theme, mix};
 use super::widgets::*;
 use crate::engine::Engine;
 use crate::model::*;
@@ -36,16 +36,16 @@ fn history(ui: &Ui, e: &Engine, refresh: bool) -> Arc<Vec<[u64; N]>> {
 
 pub fn show(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     ScrollArea::vertical().id_salt("usage").auto_shrink([false, false]).show(ui, |ui| {
-        let pad = if ui.available_width() < 620.0 { 16.0 } else { 30.0 };
+        let pad = theme::page_margin(ui.available_width()) as f32;
         let width = (ui.available_width() - pad * 2.0).clamp(160.0, 1000.0);
         let left = (ui.available_width() - width) * 0.5;
         ui.horizontal_top(|ui| {
             ui.add_space(left);
             ui.vertical(|ui| {
                 ui.set_width(width);
-                ui.add_space(26.0);
+                ui.add_space(24.0);
                 dashboard(ui, t, e);
-                ui.add_space(26.0);
+                ui.add_space(24.0);
             });
         });
     });
@@ -111,7 +111,7 @@ fn api_panel(ui: &mut Ui, t: &Theme, e: &mut Engine, team: &[Agent]) {
         let id = ui.scope_id().with("anthropic-balance");
         let mut draft = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.add(TextEdit::singleline(&mut draft).desired_width(132.).hint_text("Balance in USD"));
+            ui.add(TextEdit::singleline(&mut draft).align(egui::Align2::LEFT_CENTER).desired_width(132.).hint_text("Balance in USD"));
             let amount = draft.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.);
             if ui.add_enabled_ui(amount.is_some(),|ui| plain(ui,t,"Set balance")).inner.clicked()
                 && let Some(usd) = amount {
@@ -155,11 +155,11 @@ fn dashboard(ui: &mut Ui, t: &Theme, e: &mut Engine) {
     if team.is_empty() {
         ui.label(txt("Connect an agent in Settings to see its limits.", t, -1.0, t.muted));
     }
-    let cols = if team.len() > 1 && ui.available_width() >= (t.size * 42.0).max(660.0) { 2 } else { 1 };
+    let cols = if team.len() > 1 && ui.available_width() >= (t.size * 42.0).max(theme::EXPANDED) { 2 } else { 1 };
     let w = (ui.available_width() + gap) / cols as f32 - gap;
     for (n, line) in team.chunks(cols).enumerate() {
         if n > 0 {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -172,7 +172,7 @@ fn dashboard(ui: &mut Ui, t: &Theme, e: &mut Engine) {
         });
     }
     if !e.daily.is_empty() {
-        ui.add_space(18.0);
+        ui.add_space(16.0);
         let get = |d: &str| e.daily.iter().find(|x| x.0 == d).map_or(0, |x| x.1);
         let bars: Vec<Bar> = (0..30)
             .map(|i| {
@@ -205,7 +205,7 @@ fn dashboard(ui: &mut Ui, t: &Theme, e: &mut Engine) {
 }
 
 fn limits(ui: &mut Ui, t: &Theme, e: &Engine, a: Agent, w: f32) {
-    Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+    Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
         ui.set_width(w - 32.0);
         let sample;
         let l = if util::design_preview() && matches!(a, Agent::Claude | Agent::Codex) {
@@ -289,14 +289,14 @@ fn nice_max(v: u64) -> u64 {
 }
 
 fn chart(ui: &mut Ui, t: &Theme, source: &str, bars: &[Bar], series: &[(&str, Color32)], none: &str) {
-    Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(18, 16)).show(ui, |ui| {
+    Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 16)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let total = bars.iter().flat_map(|b| &b.parts).sum::<u64>();
         ui.horizontal_wrapped(|ui| {
             ui.label(strong(format!("{} tokens", util::tokens(total)), t, 6.0));
             ui.label(txt(format!("{source}  ·  Last {} days", bars.len()), t, -0.5, t.muted));
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         plot(ui, t, source, bars, series, none);
     });
 }
@@ -309,7 +309,7 @@ fn plot(ui: &mut Ui, t: &Theme, id: &str, bars: &[Bar], series: &[(&str, Color32
     }
     if series.len() > 1 {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.spacing_mut().item_spacing.x = 16.0;
             for (k, (name, color)) in series.iter().enumerate() {
                 let total = bars.iter().map(|b| b.parts[k]).sum::<u64>();
                 if total > 0 {
@@ -339,6 +339,7 @@ fn plot(ui: &mut Ui, t: &Theme, id: &str, bars: &[Bar], series: &[(&str, Color32
         let resp = ui.interact(hit, ui.scope_id().with((id, i)), Sense::hover());
         let h = anim(ui, t, resp.id, resp.hovered());
         if h > 0.0 { ui.painter().rect_filled(hit, 5.0, t.hover().gamma_multiply(h)); }
+        let grown = super::motion::enter(ui, t, ui.scope_id().with((id, i, "grow")), i.min(20));
         let mut y = plot.bottom();
         let last = b.parts.iter().rposition(|v| *v > 0);
         for (k, v) in b.parts.iter().enumerate() {
@@ -346,7 +347,7 @@ fn plot(ui: &mut Ui, t: &Theme, id: &str, bars: &[Bar], series: &[(&str, Color32
                 continue;
             }
             // Preserve the height of the day's total even when many agents contributed.
-            let height = *v as f32 / top as f32 * plot.height();
+            let height = *v as f32 / top as f32 * plot.height() * grown;
             let r = Rect::from_min_max(pos2(cx - bw / 2.0, y - height), pos2(cx + bw / 2.0, y));
             // Only the data end is rounded; it stays square on the baseline.
             let cr = if last == Some(k) { CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 } } else { CornerRadius::ZERO };

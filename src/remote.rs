@@ -265,9 +265,11 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => return respond(&mut sock, "200 OK", "text/html; charset=utf-8", APP.as_bytes()),
         ("GET", "/manifest.json") => {
-            let m = json!({"name":"Tandem","short_name":"Tandem","display":"standalone","background_color":"#14151b","theme_color":"#14151b","start_url":"/","icons":[{"src":"/icon.png","sizes":"180x180","type":"image/png"}]});
+            let m = json!({"name":"Tandem","short_name":"Tandem","display":"standalone","background_color":"#000000","theme_color":"#000000","start_url":"/","icons":[{"src":"/icon.png","sizes":"180x180","type":"image/png"}]});
             return respond(&mut sock, "200 OK", "application/manifest+json", m.to_string().as_bytes());
         }
+        ("GET", "/fonts/inter.ttf") => return respond(&mut sock, "200 OK", "font/ttf", include_bytes!("../assets/fonts/Inter.ttf")),
+        ("GET", "/fonts/commit.ttf") => return respond(&mut sock, "200 OK", "font/ttf", include_bytes!("../assets/fonts/CommitMono.ttf")),
         ("GET", "/icon.png") | ("GET", "/apple-touch-icon.png") => return respond(&mut sock, "200 OK", "image/png", &icon_png(180)),
         ("POST", "/api/pair") => return pair(&mut sock, &r, eng),
         _ => {}

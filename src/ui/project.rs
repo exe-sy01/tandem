@@ -110,7 +110,7 @@ impl ProjectPanel {
             ui.painter().rect_filled(mark, t.r(), t.tint(t.accent, 0.16));
             ui.painter().text(mark.center(), Align2::CENTER_CENTER, super::guild::initials(&name), t.b(-1.), t.accent);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
+                ui.spacing_mut().item_spacing.y = 4.;
                 ui.add(Label::new(strong(&name, t, 1.)).truncate()).on_hover_text(&name);
                 let room = (ui.available_width() / (t.size * 0.53)).max(8.) as usize;
                 let location = match cwd.char_indices().rev().nth(room) {
@@ -120,7 +120,7 @@ impl ProjectPanel {
                 ui.add(Label::new(txt(location, t, -1.5, t.muted)).truncate()).on_hover_text(cwd);
             });
         });
-        ui.add_space(2.);
+        ui.add_space(4.);
         if s.cfg.game_development && !s.cfg.talk {
             ui.horizontal_wrapped(|ui| {
                 ui.label(strong("Game development", t, -0.5)).on_hover_text(crate::game_dev::DESCRIPTION);
@@ -188,7 +188,7 @@ impl ProjectPanel {
                             ui.add(Label::new(txt(format!("{}  {names}", a.name()), t, -1., t.agent(a))).truncate()).on_hover_text(names);
                         }
                     }
-                    if ui.add(TextEdit::singleline(&mut self.skill_query).hint_text("Search installed skills to add").desired_width(f32::INFINITY)).changed() {
+                    if ui.add(TextEdit::singleline(&mut self.skill_query).align(egui::Align2::LEFT_CENTER).hint_text("Search installed skills to add").desired_width(f32::INFINITY)).changed() {
                         self.skills_at = None;
                         ui.ctx().request_repaint();
                     }
@@ -207,7 +207,7 @@ impl ProjectPanel {
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if skill.choice.is_some() {
-                                            if ui.small_button("Reset").on_hover_text("Restore automatic selection").clicked() {
+                                            if ui.button("Reset").on_hover_text("Restore automatic selection").clicked() {
                                                 skill_change = Some((row.name.clone(), None));
                                             }
                                         } else {
@@ -247,7 +247,7 @@ impl ProjectPanel {
                 }
                 if !self.snapshots.iter().any(|(id, _)| *id == self.snapshot) { self.snapshot = self.snapshots[0].0.clone(); }
                 ComboBox::from_id_salt(("review-snapshot", &id)).width(ui.available_width()).selected_text(format!("Snapshot {}", short(&self.snapshot)))
-                    .show_ui(ui, |ui| for (id, files) in &self.snapshots { ui.selectable_value(&mut self.snapshot, id.clone(), format!("{} · {files} files", short(id))); });
+                    .show_choices(ui, |ui| for (id, files) in &self.snapshots { ui.selectable_value(&mut self.snapshot, id.clone(), format!("{} · {files} files", short(id))); });
                 if preset.checks.is_empty() { ui.label(txt("Add a verification command in the project preset.", t, -1.0, t.muted)); }
                 let running = s.work.checks.iter().any(|check| check.result.is_none());
                 for (n, check) in preset.checks.iter().enumerate() {
@@ -308,6 +308,7 @@ impl ProjectPanel {
             p.text(rect.min + vec2(30., 3.), Align2::LEFT_TOP, &a.title, t.f(-0.5), if active { t.accent } else { t.text });
             let info = format!("{} · {} · {} KB", a.author.map_or("You", Agent::name), ext.to_uppercase(), a.bytes.div_ceil(1024));
             p.text(rect.left_bottom() + vec2(30., -3.), Align2::LEFT_BOTTOM, info, t.f(-2.0), t.muted);
+            focus_ring(ui, t, &response);
             response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, &a.title));
             if response.on_hover_text(&a.title).clicked() { self.load_preview(ui.ctx(), a); }
             save = icon(ui, t, ic::DOWNLOAD_SIMPLE, "Save as…").clicked();
@@ -358,14 +359,14 @@ impl ProjectPanel {
         let Some((session, draft)) = self.editor.as_mut().filter(|entry| entry.0 == id) else { return };
         let mut open = true;
         let mut save = None;
-        Window::new("Project preset").id(Id::unique(("project-preset", &session))).default_width(550.0).resizable(true).open(&mut open).show(ctx, |ui| {
+        Window::new("Project preset").id(Id::unique(("project-preset", &session))).default_width(overlay_width(ctx, 552.)).resizable(true).open(&mut open).show(ctx, |ui| {
             ScrollArea::vertical().max_height((ctx.content_rect().height() - 156.).clamp(120., 540.)).show(ui, |ui| {
                 ui.label("Project name");
-                ui.add(TextEdit::singleline(&mut draft.title).desired_width(f32::INFINITY));
+                ui.add(TextEdit::singleline(&mut draft.title).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY));
                 ui.label("Build command");
-                ui.add(TextEdit::singleline(&mut draft.build).font(t.mono()).desired_width(f32::INFINITY));
+                ui.add(TextEdit::singleline(&mut draft.build).align(egui::Align2::LEFT_CENTER).font(t.mono()).desired_width(f32::INFINITY));
                 ui.label("Launch command");
-                ui.add(TextEdit::singleline(&mut draft.launch).font(t.mono()).desired_width(f32::INFINITY));
+                ui.add(TextEdit::singleline(&mut draft.launch).align(egui::Align2::LEFT_CENTER).font(t.mono()).desired_width(f32::INFINITY));
                 ui.label("Shared brief and approved decisions");
                 ui.add(TextEdit::multiline(&mut draft.brief).desired_width(f32::INFINITY).desired_rows(4));
                 section(ui, t, "Check commands");
@@ -375,10 +376,10 @@ impl ProjectPanel {
                 for (n, check) in draft.checks.iter_mut().enumerate() {
                     ui.push_id(n, |ui| {
                         ui.horizontal(|ui| {
-                            ui.add(TextEdit::singleline(&mut check.name).hint_text("Check name").desired_width((ui.available_width() - 40.).max(80.)));
+                            ui.add(TextEdit::singleline(&mut check.name).align(egui::Align2::LEFT_CENTER).hint_text("Check name").desired_width((ui.available_width() - 40.).max(80.)));
                             if icon(ui, t, ic::TRASH, "Remove check").clicked() { remove = Some(n); }
                         });
-                        ui.add(TextEdit::singleline(&mut check.program).hint_text("Program, for example cargo.exe").desired_width(f32::INFINITY));
+                        ui.add(TextEdit::singleline(&mut check.program).align(egui::Align2::LEFT_CENTER).hint_text("Program, for example cargo.exe").desired_width(f32::INFINITY));
                         ui.add(TextEdit::multiline(&mut check.arguments).hint_text("One argument per line").desired_rows(2).desired_width(f32::INFINITY));
                     });
                 }
@@ -474,7 +475,7 @@ pub fn plan_card(ui: &mut Ui, t: &Theme, s: &crate::engine::Session, drafts: &mu
     let pending = questions.iter().filter(|q| q.answer.is_none()).count();
     let mut act = None;
     let col = t.accent;
-    Frame::new().fill(t.tint(col, 0.045)).stroke(Stroke::new(1.0, t.tint(col, 0.25))).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+    Frame::new().fill(t.tint(col, 0.045)).stroke(Stroke::new(1.0, t.tint(col, 0.25))).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let head = if ready {
             format!("{}  Review the plan", ic::CHECK_CIRCLE)
@@ -485,13 +486,13 @@ pub fn plan_card(ui: &mut Ui, t: &Theme, s: &crate::engine::Session, drafts: &mu
         };
         ui.label(RichText::new(head).font(t.b(1.0)).color(col));
         answers(ui, t, flow, pending);
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         for q in questions.iter().filter(|q| q.answer.is_none()) {
             ui.push_id(&q.id, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.add_space((q.depth as f32 * 16.0).min(48.0));
                     ui.vertical(|ui| {
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(txt(q.agent.name(), t, -2.0, t.agent(q.agent)));
                         ui.add(Label::new(RichText::new(&q.question).font(t.b(1.0)).color(t.text)).wrap());
                         if let Some(parent) = q.parent.as_ref().and_then(|p| questions.iter().find(|x| &x.id == p)) {
@@ -521,7 +522,7 @@ pub fn plan_card(ui: &mut Ui, t: &Theme, s: &crate::engine::Session, drafts: &mu
                                 act = Some(PlanAct::Answer(q.id.clone(), "Use your judgment and record the assumption in the plan.".into()));
                             }
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                     });
                 });
             });

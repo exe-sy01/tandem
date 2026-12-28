@@ -9,7 +9,7 @@ pub fn sample(ui: &mut Ui, t: &Theme, view: &mut usize) {
             ComboBox::from_id_salt("sample-view")
                 .width(120.)
                 .selected_text(VIEWS[*view])
-                .show_ui(ui, |ui| {
+                .show_choices(ui, |ui| {
                     for (i, name) in VIEWS.iter().enumerate() {
                         ui.selectable_value(view, i, *name);
                     }
@@ -29,9 +29,9 @@ pub fn sample(ui: &mut Ui, t: &Theme, view: &mut usize) {
     };
     let radius = t.radius * 0.67;
     let text = |x, y, s: &str, size: f32, col, bold: bool| {
-        let size = size * k * (t.size / 14.5).clamp(0.88, 1.1);
+        let size = size * k * (t.size / 14.).clamp(0.88, 1.1);
         let font = if bold {
-            t.b(size - t.size)
+            FontId::new(size, theme::bold())
         } else {
             FontId::proportional(size)
         };
@@ -48,8 +48,13 @@ pub fn sample(ui: &mut Ui, t: &Theme, view: &mut usize) {
     );
     brand(ui, rect(11., 9., 21., 21.), t.accent);
     text(38., 19., "Tandem", 15., t.text, true);
-    fill(9., 43., 124., 26., radius, t.actions);
-    text(18., 56., "+   New chat", 12., t.on(t.actions), true);
+    let action_ink = if t.outlined { t.actions } else { t.on(t.actions) };
+    if t.outlined {
+        p.rect(rect(9., 43., 124., 26.), 6.*k, t.button, Stroke::new(1., t.line), StrokeKind::Inside);
+    } else {
+        fill(9., 43., 124., 26., radius, t.actions);
+    }
+    text(18., 56., "+   New chat", 12., action_ink, true);
     fill(9., 76., 124., 23., radius, t.field);
     text(18., 87., "Search chats", 11., t.muted, false);
     text(12., 122., "WORKSPACE", 9., t.muted, true);
@@ -146,8 +151,12 @@ pub fn sample(ui: &mut Ui, t: &Theme, view: &mut usize) {
                 t.text,
                 false,
             );
-            p.circle_filled(at(537., 330.), 11. * k, t.actions);
-            text(533., 330., "↑", 14., t.on(t.actions), true);
+            if t.outlined {
+                p.rect(rect(526.,319.,22.,22.), 6.*k, t.button, Stroke::new(1., t.line), StrokeKind::Inside);
+            } else {
+                p.circle_filled(at(537., 330.), 11. * k, t.actions);
+            }
+            text(533., 330., "↑", 14., action_ink, true);
         }
         1 => {
             text(

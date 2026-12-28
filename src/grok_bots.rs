@@ -11,20 +11,20 @@ use crate::{
     util,
 };
 use anyhow::{Result, anyhow, ensure};
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 use api::vault;
 pub use delegation::{Mode, Policy};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::{sync::mpsc::Sender, time::Duration};
 use uuid::Uuid;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 mod vault {
     pub fn read(_: &str) -> Option<String> {
         None
     }
     pub fn write(_: &str, _: &str) -> Result<(), String> {
-        Err("Windows Credential Manager required".into())
+        Err("Saving bot keys requires Windows or Linux".into())
     }
     pub fn remove(_: &str) -> Result<(), String> {
         Ok(())

@@ -46,7 +46,7 @@ pub fn txt(s: impl Into<String>, t: &Theme, d: f32, c: Color32) -> RichText {
     RichText::new(s).font(t.f(d)).color(c)
 }
 pub fn strong(s: impl Into<String>, t: &Theme, d: f32) -> RichText {
-    RichText::new(s).font(t.b(d)).color(t.text)
+    RichText::new(s).font(t.b(d)).color(if t.outlined && d >= 1. { t.accent } else { t.text })
 }
 
 /// Square icon button with a tooltip that doubles as its accessible name.
@@ -60,14 +60,20 @@ pub fn icon_on(ui: &mut Ui, t: &Theme, glyph: &str, tip: &str, on: bool) -> Resp
         let down = anim(ui, t, resp.id.with("pressed"), resp.is_pointer_button_down_on());
         let active = anim(ui, t, resp.id.with("active"), on);
         let fill = mix(t.hover(), t.accent, active).gamma_multiply(h.max(active));
-        ui.painter().rect_filled(rect.shrink(1.4 * down), t.r_small(), fill);
+        let face = rect.shrink(if t.anim { 1.4 * down } else { 0. });
+        ui.painter().rect_filled(face, t.r_small(), fill);
+        if h > 0. && !resp.has_focus() {
+            ui.painter().rect_stroke(face, t.r_small(), Stroke::new(1., t.line.gamma_multiply(h)), StrokeKind::Inside);
+        }
         if resp.has_focus() {
-            ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(1.0, t.accent), StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(2.0, t.focus), StrokeKind::Inside);
         }
         let col = if !ui.is_enabled() { t.muted.gamma_multiply(0.5) } else { mix(mix(t.muted, t.text, h), t.on(t.accent), active) };
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0 - down), col);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(if t.anim { 17.0 + h - 2. * down } else { 17.0 }), col);
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), tip));
+    #[cfg(all(test, feature = "harness"))]
+    record_target(&resp, tip);
     resp.on_hover_text(tip)
 }
 
@@ -94,15 +100,29 @@ fn action(ui: &mut Ui, t: &Theme, label: &str, fill: Option<Color32>) -> Respons
     let down = previous.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
     let h = anim(ui, t, id, hot);
     let k = anim(ui, t, id.with("down"), down);
-    let (font, ink, face, line) = if let Some(color) = fill {
+    let (font, ink, face, line) = if let Some(color) = fill.filter(|_| t.outlined) {
+        (t.b(0.), color, mix(mix(t.button, t.hover(), h), t.text, 0.12 * k), Stroke::new(1., mix(t.line, t.muted, h)))
+    } else if let Some(color) = fill {
         let face = mix(mix(color, Color32::WHITE, 0.13*h), t.bg, 0.14*k);
-        (t.b(-0.5), t.on(color), face, Stroke::NONE)
+        (t.b(-0.5), t.on(face), face, Stroke::NONE)
     } else {
         let face = mix(t.button, t.hover(), h);
         (t.f(-0.5), t.text, mix(face,t.panel,k*0.32), Stroke::new(1., mix(t.line,t.muted,0.44*h)))
     };
-    let line = if previous.as_ref().is_some_and(|r| r.has_focus()) {Stroke::new(1.3, t.text)} else {line};
-    ui.add(Button::new(RichText::new(label).font(font).color(ink)).fill(face).stroke(line).corner_radius(t.r_small()))
+    let line = if previous.as_ref().is_some_and(|r| r.has_focus()) {Stroke::new(2., if fill.is_some() { ink } else { t.focus })} else {line};
+    let response = ui.add(Button::new(RichText::new(label).font(font).color(ink)).fill(face).stroke(line).corner_radius(t.r_small()));
+    #[cfg(all(test, feature = "harness"))]
+    record_target(&response, label);
+    response
+}
+
+// Exercise the actual pointer targets even when font metrics or density move a control.
+#[cfg(all(test, feature = "harness"))]
+pub(crate) fn record_target(response: &Response, label: &str) {
+    let rect = response.interact_rect;
+    if rect.is_positive() && response.enabled() {
+        response.ctx.data_mut(|data| data.insert_temp(Id::unique(("test-target", label)), rect.center()));
+    }
 }
 
 pub fn primary(ui: &mut Ui, t: &Theme, label: &str) -> Response {
@@ -117,30 +137,38 @@ pub fn plain(ui: &mut Ui, t: &Theme, label: &str) -> Response {
 
 /// A row of exclusive choices sharing one track.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, t: &Theme, id: &str, cur: &mut T, opts: &[(T, &str, Color32)]) -> bool {
+    if opts.is_empty() { return false; }
     let mut changed = false;
     let font = t.f(-1.0);
-    let widths: Vec<f32> = opts.iter().map(|o| ui.painter().layout_no_wrap(o.1.into(), font.clone(), t.text).size().x + 22.0).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 6.0;
+    let widths: Vec<f32> = opts.iter().map(|o| ui.painter().layout_no_wrap(o.1.into(), font.clone(), t.text).size().x + 24.0).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 8.0;
+    if total > ui.available_width() || t.size > 17. {
+        return ui.push_id(id, |ui| ui.horizontal_wrapped(|ui| {
+            for (value, name, _) in opts {
+                changed |= ui.selectable_value(cur, *value, *name).changed();
+            }
+            changed
+        }).inner).inner;
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(total, 28.0), Sense::hover());
     ui.painter().rect_filled(rect, t.r_small(), t.panel);
-    let mut x = rect.left() + 3.0;
+    let mut x = rect.left() + 4.0;
     let sel = opts.iter().position(|o| o.0 == *cur).unwrap_or(0);
     let sx = x + widths[..sel].iter().sum::<f32>();
     let base = ui.scope_id().with(id);
-    let time = if t.anim { 0.16 } else { 0.0 };
     // Animated relative to the track, so moving the whole control does not drag the pill behind.
-    let ax = rect.left() + ui.ctx().animate_value_with_time(base.with("x"), sx - rect.left(), time);
-    let aw = ui.ctx().animate_value_with_time(base.with("w"), widths[sel], time);
-    let pill = Rect::from_min_size(pos2(ax, rect.top() + 3.0), vec2(aw, 22.0));
+    let ax = rect.left() + super::motion::spring(ui, t, base.with("x"), sx - rect.left());
+    let aw = super::motion::spring(ui, t, base.with("w"), widths[sel]);
+    let pill = Rect::from_min_size(pos2(ax, rect.top() + 4.0), vec2(aw, 20.0));
     ui.painter().rect_filled(pill.intersect(rect), CornerRadius::same((t.radius * 0.55) as u8), t.hover());
     for (i, o) in opts.iter().enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[i], 28.0));
         let resp = ui.interact(r, base.with(i), Sense::click());
-        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, i == sel, o.1));
+        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), i == sel, o.1));
         let k = anim(ui,t,resp.id,resp.hovered() || resp.has_focus());
-        let col = if i == sel { o.2 } else { mix(t.muted, t.text, k) };
+        let col = if i == sel { super::theme::readable(o.2, t.hover()) } else { mix(t.muted, t.text, k) };
         if resp.has_focus() {
-            ui.painter().rect_stroke(r, t.r_small(), Stroke::new(1., t.accent), StrokeKind::Inside);
+            ui.painter().rect_stroke(r, t.r_small(), Stroke::new(2., t.focus), StrokeKind::Inside);
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, o.1, font.clone(), col);
         if resp.clicked() && i != sel {
@@ -153,34 +181,38 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, t: &Theme, id: &str, cur: &mu
 }
 
 pub fn toggle(ui: &mut Ui, t: &Theme, on: &mut bool, name: &str) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let (hit, mut resp) = ui.allocate_exact_size(vec2(40., 28.), Sense::click());
+    let rect = hit.shrink2(vec2(0., 4.));
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, name));
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *on, name));
     let k = anim(ui, t, resp.id, *on);
     ui.painter().rect_filled(rect, CornerRadius::same(10), mix(t.line, t.accent, k));
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, k);
     ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, if k > 0.5 { t.on(t.accent) } else { t.text });
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(12), Stroke::new(1.0, t.accent), StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(12), Stroke::new(2.0, t.focus), StrokeKind::Outside);
     }
     resp
 }
 
 pub fn bar(ui: &mut Ui, t: &Theme, frac: f32, col: Color32, w: f32, h: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let r = CornerRadius::same((h / 2.0) as u8);
     ui.painter().rect_filled(rect, r, t.line);
     let col = if frac >= 0.9 { t.bad } else if frac >= 0.75 { t.warn } else { col };
     let mut f = rect;
-    f.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { h } else { 0.0 }));
+    let grown = super::motion::enter(ui, t, resp.id.with("grow"), 0);
+    f.set_width((rect.width() * frac.clamp(0.0, 1.0) * grown).max(if frac > 0.0 { h } else { 0.0 }));
     ui.painter().rect_filled(f, r, col);
 }
 
 pub fn card<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new().fill(t.raised).stroke(Stroke::new(1.,t.line)).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 13)).show(ui, add).inner
+    let r = Frame::new().fill(t.raised).stroke(Stroke::new(1.,t.line)).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 12)).show(ui, add);
+    super::motion::catch(ui, t, r.response.rect, t.radius);
+    r.inner
 }
 
 /// Two-part settings row: what it is on the left, its control on the right.
@@ -192,60 +224,131 @@ pub fn row<R>(ui: &mut Ui, t: &Theme, title: &str, hint: &str, add: impl FnOnce(
         }
     };
     let w = ui.available_width();
-    let r = if w < 600. {
+    let r = if w < super::theme::MEDIUM.max(t.size * 40.) {
         lead(ui);
         ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), add).inner).inner
     } else {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(w * 0.48);
+                ui.set_width((w - ui.spacing().item_spacing.x) * 0.5);
                 lead(ui);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), add).inner
         }).inner
     };
-    ui.add_space(6.0);
+    // A hairline under every setting ties the control on the right to its label.
+    ui.add_space(4.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().left()..=ui.max_rect().left() + w, y, Stroke::new(1., t.line.gamma_multiply(0.6)));
+    ui.add_space(8.0);
     r
+}
+
+/// Keep the screen edge clear of the frame, including at high interface zoom.
+pub fn overlay_width(ctx: &Context, preferred: f32) -> f32 {
+    preferred.min((ctx.content_rect().width() - 64.).max(1.))
+}
+
+pub fn dialog_body(ui: &mut Ui, preferred: f32, add: impl FnOnce(&mut Ui)) {
+    let width = overlay_width(ui.ctx(), preferred);
+    let height = (ui.ctx().content_rect().height() - 64.).max(1.);
+    ui.set_width(width);
+    ui.set_max_height(height);
+    ScrollArea::vertical().id_salt("dialog-body").max_height(height)
+        .auto_shrink([false, true]).show(ui, |ui| {
+            ui.set_width(width);
+            add(ui);
+        });
+}
+
+fn list_style(ui: &mut Ui) {
+    // egui overrides button padding for menus and forces Extend in combo lists.
+    ui.spacing_mut().button_padding = vec2(8., 4.);
+    ui.spacing_mut().item_spacing = vec2(8., 4.);
+    ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+    let focus = ui.visuals().selection.stroke.color;
+    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(2., focus);
+}
+
+/// Shared by pointer menus, toolbar popovers and their keyboard equivalents.
+pub fn menu_body(ui: &mut Ui, preferred: f32, add: impl FnOnce(&mut Ui)) {
+    list_style(ui);
+    dialog_body(ui, preferred, add);
+}
+
+pub trait Dropdown {
+    fn show_choices<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<Option<R>>;
+}
+
+impl Dropdown for ComboBox<'_> {
+    fn show_choices<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<Option<R>> {
+        let height = (ui.ctx().content_rect().height() - 64.).clamp(1., 384.);
+        self.truncate().height(height).show_ui(ui, |ui| {
+            list_style(ui);
+            let width = overlay_width(ui.ctx(), ui.available_width().max(224.));
+            ui.set_width(width);
+            add(ui)
+        })
+    }
+}
+
+pub fn focus_ring(ui: &Ui, t: &Theme, response: &Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(response.rect, t.r_small(), Stroke::new(2., t.focus), StrokeKind::Inside);
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+    }
 }
 
 pub fn menu_item(ui: &mut Ui, t: &Theme, glyph: &str, label: &str) -> bool {
     menu_item_c(ui, t, glyph, label, t.text)
 }
 pub fn menu_item_c(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, col: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(150.0), 28.0), Sense::click());
+    let clicked = menu_row(ui, t, glyph, label, col);
+    if clicked { ui.close(); }
+    clicked
+}
+/// A menu command that leaves the menu open, for moving to another page inside it.
+pub fn menu_row(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, col: Color32) -> bool {
+    let width = ui.available_width();
+    let ink = super::theme::readable(col, ui.visuals().window_fill());
+    let text = ui.painter().layout(label.into(), t.f(0.), ink, (width - 44.).max(1.));
+    let height = (text.size().y + 8.).max(ui.spacing().interact_size.y);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
-    if h > 0. {
-        ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
-    }
-    ui.painter().text(rect.left_center() + vec2(16.0, 0.0), Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), if col == t.text { t.muted } else { col });
-    ui.painter().text(rect.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, label, t.f(-0.5), col);
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    if resp.clicked() {
-        ui.close();
-        return true;
-    }
-    false
+    ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
+    focus_ring(ui, t, &resp);
+    let center = rect.left_center();
+    ui.painter().text(center + vec2(16. + if t.anim { 2. * h } else { 0. }, 0.), Align2::CENTER_CENTER, glyph,
+        FontId::proportional(16.), if col == t.text { mix(t.muted, ink, h) } else { ink });
+    ui.painter().galley(center + vec2(32., -text.size().y * 0.5), text, ink);
+    #[cfg(all(test, feature = "harness"))]
+    record_target(&resp, label);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    resp.clicked()
 }
 
 /// Selectable choice with a description, for popups.
 pub fn choice(ui: &mut Ui, t: &Theme, on: bool, title: &str, hint: &str, col: Color32) -> bool {
     let w = ui.available_width();
-    let tg = ui.painter().layout_no_wrap(title.into(), t.f(-0.5), t.text);
-    let hg = ui.painter().layout(hint.into(), t.f(-2.5), t.muted, w - 40.0);
-    let h = 12.0 + tg.size().y + if hint.is_empty() { 0.0 } else { hg.size().y + 1.0 };
+    let tg = ui.painter().layout(title.into(), t.f(-0.5), t.text, (w - 40.).max(1.));
+    let hg = ui.painter().layout(hint.into(), t.f(-2.5), t.muted, (w - 40.).max(1.));
+    let h = 16.0 + tg.size().y + if hint.is_empty() { 0.0 } else { hg.size().y + 4.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
     if h > 0. {
         ui.painter().rect_filled(rect, t.r_small(), t.hover().gamma_multiply(h));
     }
+    focus_ring(ui, t, &resp);
     if on {
         ui.painter().text(rect.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, ic::CHECK, FontId::proportional(14.0), col);
     }
-    ui.painter().galley(rect.min + vec2(30.0, 6.0), tg.clone(), t.text);
+    ui.painter().galley(rect.min + vec2(32.0, 8.0), tg.clone(), t.text);
     if !hint.is_empty() {
-        ui.painter().galley(rect.min + vec2(30.0, 7.0 + tg.size().y), hg, t.muted);
+        ui.painter().galley(rect.min + vec2(32.0, 12.0 + tg.size().y), hg, t.muted);
     }
-    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, title));
+    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, title));
     resp.clicked()
 }
 
@@ -255,16 +358,16 @@ pub fn answer_option(ui: &mut Ui, t: &Theme, n: usize, on: bool, multi: bool, ti
     let text_w = (w - 64.0).max(80.0);
     let tg = ui.painter().layout(title.into(), t.f(0.5), t.text, text_w);
     let hg = (!hint.is_empty()).then(|| ui.painter().layout(hint.into(), t.f(-1.5), t.muted, text_w));
-    let h = (22.0 + tg.size().y + hg.as_ref().map_or(0.0, |g| g.size().y + 3.0)).max(48.0);
+    let h = (24.0 + tg.size().y + hg.as_ref().map_or(0.0, |g| g.size().y + 4.0)).max(48.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let lit = resp.hovered() || resp.has_focus();
     let h = anim(ui, t, resp.id, lit);
     let k = anim(ui, t, resp.id.with("picked"), on);
     let fill = mix(mix(t.raised, t.hover(), h), mix(t.raised, col, 0.14), k);
     let edge = mix(t.line, col, k.max(h * 0.45));
-    ui.painter().rect(rect, t.r_small(), fill, Stroke::new(if on { 1.5 } else { 1.0 }, edge), StrokeKind::Inside);
+    ui.painter().rect(rect, t.r_small(), fill, Stroke::new(if resp.has_focus() { 2. } else if on { 1.5 } else { 1.0 }, if resp.has_focus() { t.focus } else { edge }), StrokeKind::Inside);
     // The number badge, or a tick once picked.
-    let badge = rect.left_top() + vec2(26.0, 11.0 + tg.size().y.min(24.0) / 2.0 + 0.5);
+    let badge = rect.left_top() + vec2(24.0, 12.0 + tg.size().y.min(24.0) / 2.0 + 0.5);
     if multi {
         let b = Rect::from_center_size(badge, vec2(18.0, 18.0));
         ui.painter().rect(b, 4.0, if on { col } else { Color32::TRANSPARENT }, Stroke::new(1.2, if on { col } else { t.muted }), StrokeKind::Inside);
@@ -276,16 +379,16 @@ pub fn answer_option(ui: &mut Ui, t: &Theme, n: usize, on: bool, multi: bool, ti
         let mark = if on { ic::CHECK.to_string() } else { (n + 1).to_string() };
         ui.painter().text(badge, Align2::CENTER_CENTER, mark, FontId::proportional(12.0), if on { t.bg } else { t.muted });
     }
-    ui.painter().galley(rect.min + vec2(48.0, 11.0), tg.clone(), t.text);
+    ui.painter().galley(rect.min + vec2(48.0, 12.0), tg.clone(), t.text);
     if let Some(hg) = hg {
-        ui.painter().galley(rect.min + vec2(48.0, 14.0 + tg.size().y), hg, t.muted);
+        ui.painter().galley(rect.min + vec2(48.0, 16.0 + tg.size().y), hg, t.muted);
     }
-    resp.widget_info(|| WidgetInfo::selected(if multi { Role::CheckBox } else { Role::RadioButton }, true, on, title));
+    resp.widget_info(|| WidgetInfo::selected(if multi { Role::CheckBox } else { Role::RadioButton }, ui.is_enabled(), on, title));
     resp.clicked()
 }
 
 pub fn section(ui: &mut Ui, t: &Theme, title: &str) {
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     ui.label(RichText::new(title).font(t.b(1.0)).color(t.text));
     ui.add_space(4.0);
 }
@@ -310,4 +413,81 @@ pub fn empty(ui: &mut Ui, t: &Theme, glyph: &str, title: &str, hint: &str) {
         ui.label(strong(title, t, 0.0));
         ui.label(txt(hint, t, -1.0, t.muted));
     });
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn dropdown_can_select_a_wrapped_option_near_the_screen_edge() {
+        let ctx = Context::default();
+        let t = Theme::new(&Settings { font_size: 20., ..Default::default() });
+        t.apply(&ctx, 1.);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 300.));
+        let mut selected = false;
+        let mut draw = |events| {
+            let mut anchor = Rect::NOTHING;
+            let mut option = Rect::NOTHING;
+            let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.add_space(212.);
+                ui.horizontal(|ui| {
+                    ui.add_space(260.);
+                    anchor = ComboBox::from_id_salt("test-picker")
+                        .width(120.).selected_text("Model").show_choices(ui, |ui| {
+                            option = ui.selectable_value(&mut selected, true,
+                                "A model name long enough to require multiple lines").rect;
+                        }).response.rect;
+                });
+            });
+            output.textures_delta.clear();
+            (anchor, option)
+        };
+        let press = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        }];
+        let button = draw(vec![]).0.center();
+        draw(press(button, true));
+        draw(press(button, false));
+        for _ in 0..4 { draw(vec![]); }
+        let option = draw(vec![]).1;
+        assert!(option.height() > 28. && screen.expand(1.).contains_rect(option), "{option:?}");
+        draw(press(option.center(), true));
+        draw(press(option.center(), false));
+        assert!(selected);
+    }
+
+    #[test]
+    fn overlays_fit_and_wrap_at_large_text_sizes() {
+        for (width, height, size) in [(360., 320., 20.), (760., 480., 14.), (1280., 720., 18.)] {
+            let ctx = Context::default();
+            let t = Theme::new(&Settings { font_size: size, ..Default::default() });
+            t.apply(&ctx, 1.);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let mut bounds = Rect::NOTHING;
+            let mut row = Rect::NOTHING;
+            for _ in 0..4 {
+                let input = RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let button = ui.button("Actions");
+                    let menu = Popup::menu(&button).open(true).show(|ui| {
+                        menu_body(ui, 264., |ui| {
+                            assert_eq!(ui.spacing().button_padding, vec2(8., 4.));
+                            let start = ui.cursor().top();
+                            menu_item(ui, &t, ">", "Revert changes in a file with a very long project name");
+                            row = ui.min_rect();
+                            assert!(row.bottom() - start > 28.);
+                            for i in 0..32 { menu_item(ui, &t, ">", &format!("Agent {i}")); }
+                        });
+                    }).unwrap();
+                    bounds = menu.response.rect;
+                });
+                output.textures_delta.clear();
+            }
+            assert!(screen.expand(1.).contains_rect(bounds), "{bounds:?} outside {screen:?}");
+            assert!(row.width() <= 265., "{row:?}");
+        }
+    }
 }

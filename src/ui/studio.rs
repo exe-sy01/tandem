@@ -145,6 +145,8 @@ fn activity_row(
         t.f(-1.),
         t.muted,
     );
+    focus_ring(ui, t, &r);
+    r.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, format!("{name} · {detail}")));
     r.on_hover_text(detail).clicked()
 }
 impl Studio {
@@ -169,9 +171,9 @@ impl Studio {
         i: usize,
         answers: &mut HashMap<String, String>,
     ) {
-        let pad = if ui.available_width() > 740. { 26 } else { 9 };
+        let pad = theme::page_margin(ui.available_width());
         Frame::new()
-            .inner_margin(Margin::symmetric(pad, 10))
+            .inner_margin(Margin::symmetric(pad, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
@@ -189,6 +191,7 @@ impl Studio {
                             let line = Rect::from_center_size(rect.center_bottom(), vec2((width - 16.) * k, 2.));
                             ui.painter().rect_filled(line, 1., t.accent);
                         }
+                        focus_ring(ui, t, &r);
                         r.widget_info(|| WidgetInfo::selected(Role::Button, true, active, &label));
                         if r.clicked() {
                             self.tab = tab;
@@ -272,8 +275,8 @@ impl Studio {
                 s.work.queue.len()
             ),
         );
-        ui.add_space(15.);
-        let wide = ui.available_width() > 720.;
+        ui.add_space(16.);
+        let wide = ui.available_width() >= theme::EXPANDED;
         let width = ui.available_width();
         let body = |ui: &mut Ui, this: &mut Self| {
             for &a in &leads {
@@ -358,7 +361,7 @@ impl Studio {
         {
             ui.horizontal(|ui| {
                 let a = it.author.agent();
-                ui.spacing_mut().item_spacing.x = 14.;
+                ui.spacing_mut().item_spacing.x = 12.;
                 ui.label(txt(stamp(it.ts), t, -2., t.muted).monospace());
                 ui.label(txt(
                     a.map_or(
@@ -665,7 +668,7 @@ impl Studio {
             return;
         }
         let n = if list.len() > 1 { 2 } else { 1 };
-        let wide = ui.available_width() > 700. && n == 2;
+        let wide = ui.available_width() >= theme::EXPANDED && n == 2;
         let mut slot = |ui: &mut Ui, j: usize| {
             ui.push_id(j, |ui| {
                 let id = &mut self.compare[j];
@@ -680,7 +683,7 @@ impl Studio {
                     } else {
                         "Choose design B"
                     })
-                    .show_ui(ui, |ui| {
+                    .show_choices(ui, |ui| {
                         for (k, a) in list.iter().enumerate().rev() {
                             ui.selectable_value(
                                 id,

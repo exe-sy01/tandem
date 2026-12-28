@@ -40,7 +40,7 @@ impl Terms {
         let mut hide = false;
         let mut close = None;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             for (n, x) in self.tabs.iter().enumerate() {
                 let on = n == self.cur;
                 let dead = *x.dead.lock().unwrap();

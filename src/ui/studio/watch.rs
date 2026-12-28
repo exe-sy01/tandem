@@ -102,6 +102,11 @@ fn viewport(port: u16) -> Result<FrameData> {
     }
     Ok(FrameData::Image("Blender MCP".into(), preview(&path)?))
 }
+#[cfg(not(windows))]
+fn blender_exe() -> Result<PathBuf> {
+    util::which("blender").context("Install Blender and add it to PATH to inspect saved files")
+}
+#[cfg(windows)]
 fn blender_exe() -> Result<PathBuf> {
     let root = PathBuf::from(
         std::env::var_os("ProgramFiles").context("Blender needs a Windows installation")?,

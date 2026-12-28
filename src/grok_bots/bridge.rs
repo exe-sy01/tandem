@@ -287,9 +287,11 @@ fn binary() -> Result<std::path::PathBuf> {
     );
     Ok(path)
 }
+/// Linux uses the installed cloudflared, so the distribution keeps it verified and updated.
 #[cfg(not(windows))]
 fn binary() -> Result<std::path::PathBuf> {
-    Err(anyhow!("Automatic bridge requires Windows"))
+    util::which("cloudflared")
+        .ok_or_else(|| anyhow!("Install cloudflared and add it to PATH to use the automatic bridge"))
 }
 
 #[test]

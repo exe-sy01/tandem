@@ -250,7 +250,7 @@ impl Office {
                                 }
                             });
                             ui.horizontal(|ui|{
-                                ui.add(TextEdit::singleline(&mut p.topic).hint_text("What should the team plan?").desired_width((ui.available_width()-118.).max(56.)));
+                                ui.add(TextEdit::singleline(&mut p.topic).align(egui::Align2::LEFT_CENTER).hint_text("What should the team plan?").desired_width((ui.available_width()-118.).max(56.)));
                                 if primary(ui,t,"Start plan").on_hover_text("Send the topic to the invited agents in Shared Plan mode").clicked() {
                                     p.send(enabled,true);
                                     if p.action.is_some() { self.studio.focus("meeting"); }
@@ -379,7 +379,7 @@ impl Play {
                 .or_else(|| enabled.first().copied());
         }
         ui.add(
-            TextEdit::singleline(&mut self.note)
+            TextEdit::singleline(&mut self.note).align(egui::Align2::LEFT_CENTER)
                 .char_limit(2000)
                 .hint_text("Write a task or pin a note for later")
                 .desired_width(f32::INFINITY),
@@ -387,7 +387,7 @@ impl Play {
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("office-recipient")
                 .selected_text(self.recipient.map_or("Choose agent", Agent::name))
-                .show_ui(ui, |ui| {
+                .show_choices(ui, |ui| {
                     for &a in enabled {
                         ui.selectable_value(&mut self.recipient, Some(a), a.name());
                     }
@@ -479,7 +479,7 @@ impl Play {
             }
             ComboBox::from_id_salt("appearance")
                 .selected_text("Restyle agent")
-                .show_ui(ui, |ui| {
+                .show_choices(ui, |ui| {
                     for &a in team {
                         if ui.button(a.name()).clicked() {
                             data.looks.resize(N, 0);
@@ -533,7 +533,7 @@ impl Play {
                         self.moving
                             .map_or("Move…".to_owned(), |i| format!("Moving #{}", i + 1)),
                     )
-                    .show_ui(ui, |ui| {
+                    .show_choices(ui, |ui| {
                         for (i, item) in data.items.iter().enumerate() {
                             let kind = DECOR.get(item.kind as usize).unwrap_or(&"Item");
                             if ui

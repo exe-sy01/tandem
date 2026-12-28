@@ -41,7 +41,7 @@ Use **Replay**, drag the timeline, change speed from 0.25× to 16× or pin a sta
 Use **Pause recording** for this chat or **Recordings folder** to manage local snapshots. Recording stops at 2,000 stages per job or a 512 MiB storage budget per chat, checked when a job starts and as it writes. Simultaneous jobs can exceed the shared budget. Move old takes out of the folder before starting a new job if the budget is full. The manual sources below poll while visible and reset when changing chats.
 
 - **Watch MCP viewport** requests screenshots from the local Blender MCP add-on (default port 9876). Start its server in a Blender window with a 3D viewport and ask the agent to work in that instance. A separate background job has no visible viewport.
-- **Watch .blend file** inspects a trusted file on each save using a separate background Blender installation under Program Files with auto-execution disabled. **Watch render folder** follows the newest PNG, JPEG or WebP directly inside the selected folder, including updates to the same file.
+- **Watch .blend file** inspects a trusted file on each save using a separate background Blender installation (under Program Files on Windows, or `blender` on your `PATH` on Linux) with auto-execution disabled. **Watch render folder** follows the newest PNG, JPEG or WebP directly inside the selected folder, including updates to the same file.
 - **Headless checkpoints** creates a temporary mesh exporter. Copy the instructions into the local agent’s chat before it runs its modeling script. Each call publishes the latest mesh state. Stop watching to remove the helper. For jobs already running, follow their saved files or renders.
 
 For a manual connection without MCP, use the console bridge below.
@@ -216,7 +216,9 @@ Once installed, open **Tandem** from your application menu (the installed `.desk
   - `git` — required for Undo checkpoints, Build & Review, Separate Copies, and installing skills from GitHub
   - `xdg-desktop-portal` plus a compositor backend (e.g. `xdg-desktop-portal-hyprland`, `xdg-desktop-portal-wlr`, `xdg-desktop-portal-gtk`, or `xdg-desktop-portal-kde`) — native file pickers via `rfd`
   - `xdg-utils` (`xdg-open`) — opening links, files, and folders in default applications
-  - `libsecret` (`secret-tool`) plus a running Secret Service daemon (e.g. GNOME Keyring, KWallet, KeePassXC) — storing direct API keys outside environment variables
+  - `libsecret` (`secret-tool`) plus a running Secret Service daemon (e.g. GNOME Keyring, KWallet, KeePassXC) — storing direct API keys outside environment variables, and Grok Bot webhook keys
+  - `cloudflared` — automatic Grok Bot report callbacks
+  - `blender` — **Studio → Blender → Watch .blend file**
   - A native Chromium-based browser (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `brave-browser`, `brave`, `microsoft-edge`, or `microsoft-edge-stable`) — built-in browser panel, Team Office, and Audio/Video previews (native packages recommended; Flatpak/Snap sandboxes may block `--user-data-dir`/`DevToolsActivePort`)
   - Fonts such as Noto Sans, Noto Sans Mono, Noto Sans Symbols 2, Noto Sans CJK, or DejaVu Sans — fallback glyphs and symbols
   - **Optional local Whisper dictation (`--features voice`):** requires ALSA dev headers, CMake, and `libclang` (`libasound2-dev cmake clang libclang-dev` on Debian/Ubuntu, `alsa-lib-devel cmake clang clang-devel` on Fedora, `alsa-lib cmake clang` on Arch, `alsa-devel cmake clang` on openSUSE). Off by default on Linux; always enabled on Windows.
@@ -309,7 +311,7 @@ On Windows, chats and settings live in `%APPDATA%\Tandem`. On Linux, Tandem foll
 
 ### Workspace and notifications
 
-Choose **Standard** or **Compact** in **Settings → Appearance**. Use the chat header chevron to show or hide the toolbar. Very narrow chats put the tools in the three-dot menu.
+Choose **Standard** or **Compact** in **Settings → Appearance**. Use the three-dot menu in the chat header to show or hide the toolbar. Hidden tools stay in that menu, as they do in very narrow chats.
 
 Notifications fade out automatically after five seconds. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
 

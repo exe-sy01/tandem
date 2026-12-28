@@ -11,8 +11,8 @@ struct TandemRemoteApp: App {
     }
 }
 
-let tandemBackground = Color(red: 0x15 / 255, green: 0x15 / 255, blue: 0x15 / 255)
-let tandemAccent = Color(red: 0xD3 / 255, green: 0x70 / 255, blue: 0x3F / 255)
+let tandemBackground = Color.black
+let tandemAccent = Color.white
 
 /// "192.168.1.20" or "http://192.168.1.20:7878/" become "http://192.168.1.20:7878".
 func normalizedAddress(_ raw: String) -> String? {
@@ -54,45 +54,51 @@ struct ConnectView: View {
     @State var problem = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Spacer().frame(height: 30)
-            Image(systemName: "circle.circle.fill")
-                .font(.system(size: 44))
-                .foregroundStyle(tandemAccent)
-            Text("Connect to Tandem").font(.title.bold())
-            Text("On your PC, open Tandem's Settings, then Phone. Switch on \"Control Tandem from your phone\" and type the address it shows.")
-                .foregroundStyle(.secondary)
-            TextField("192.168.1.20:7878", text: $typed)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .padding(12)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                .onSubmit(connect)
-            if !problem.isEmpty {
-                Text(problem).foregroundStyle(.red).font(.callout)
-            }
-            Button(action: connect) {
-                HStack {
-                    if checking { ProgressView().tint(.white) }
-                    Text(checking ? "Connecting…" : "Connect").bold()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Spacer().frame(height: 32)
+                Image(systemName: "circle.circle.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(tandemAccent)
+                Text("Connect to Tandem").font(.title.bold())
+                Text("On your PC, open Tandem's Settings, then Phone. Switch on \"Control Tandem from your phone\" and type the address it shows.")
+                    .foregroundStyle(.secondary)
+                TextField("192.168.1.20:7878", text: $typed)
+                    .accessibilityLabel("Tandem computer address")
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                    .onSubmit(connect)
+                if !problem.isEmpty {
+                    Text(problem).foregroundStyle(.red).font(.callout)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(13)
-                .background(tandemAccent, in: RoundedRectangle(cornerRadius: 10))
-                .foregroundStyle(.white)
-            }
-            .disabled(checking)
-            if changing && !address.isEmpty {
-                Button("Cancel") { changing = false }
+                Button(action: connect) {
+                    HStack {
+                        if checking { ProgressView().tint(tandemAccent) }
+                        Text(checking ? "Connecting…" : "Connect").bold()
+                    }
                     .frame(maxWidth: .infinity)
+                    .padding(12)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary, lineWidth: 1))
+                    .foregroundStyle(tandemAccent)
+                }
+                .disabled(checking)
+                if changing && !address.isEmpty {
+                    Button { changing = false } label: {
+                        Text("Cancel").frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .tint(tandemAccent)
+                }
+                Text("Your phone and PC must be on the same network. The first time, iOS asks to let Tandem find devices on your local network: allow it.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer()
             }
-            Text("Your phone and PC must be on the same network. The first time, iOS asks to let Tandem find devices on your local network: allow it.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Spacer()
+            .padding(24)
+            .frame(maxWidth: 600)
         }
-        .padding(24)
         .onAppear { if typed.isEmpty { typed = address.replacingOccurrences(of: "http://", with: "") } }
     }
 
@@ -133,15 +139,21 @@ struct RemoteView: View {
             WebView(url: URL(string: address + "/")!, reload: reload, failed: $failed, change: change)
                 .ignoresSafeArea()
             if failed {
-                VStack(spacing: 14) {
-                    Image(systemName: "wifi.exclamationmark").font(.system(size: 40)).foregroundStyle(.secondary)
-                    Text("Can't reach Tandem").font(.title3.bold())
-                    Text(address).font(.callout.monospaced()).foregroundStyle(.secondary)
-                    Button("Try again") { failed = false; reload += 1 }
-                        .buttonStyle(.borderedProminent).tint(tandemAccent)
-                    Button("Change address", action: change)
+                ScrollView {
+                    VStack(spacing: 16) {
+                        Image(systemName: "wifi.exclamationmark").font(.system(size: 40)).foregroundStyle(.secondary)
+                        Text("Can't reach Tandem").font(.title3.bold())
+                        Text(address).font(.callout.monospaced()).foregroundStyle(.secondary)
+                        Button { failed = false; reload += 1 } label: {
+                            Text("Try again").frame(minHeight: 44)
+                        }
+                        .buttonStyle(.bordered).tint(tandemAccent).foregroundStyle(tandemAccent)
+                        Button(action: change) { Text("Change address").frame(minHeight: 44) }
+                            .tint(tandemAccent)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(30)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(tandemBackground)
             }
@@ -164,7 +176,7 @@ struct WebView: UIViewRepresentable {
         cfg.websiteDataStore = .default()
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.isOpaque = false
-        web.backgroundColor = UIColor(red: 0x15 / 255, green: 0x15 / 255, blue: 0x15 / 255, alpha: 1)
+        web.backgroundColor = .black
         web.scrollView.backgroundColor = web.backgroundColor
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.allowsBackForwardNavigationGestures = true

@@ -76,7 +76,7 @@ impl Notice {
         Frame::popup(ui.style())
             .fill(t.raised)
             .stroke(Stroke::new(1., t.tint(color, 0.4)))
-            .inner_margin(Margin::symmetric(12, 9))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 let mut close = false;
                 ui.set_width(ui.available_width());
@@ -188,14 +188,14 @@ impl Notices {
         Area::new(Id::unique("toasts"))
             .anchor(
                 Align2::RIGHT_TOP,
-                vec2(-14., if t.compact { 46. } else { 62. }),
+                vec2(-16., if t.compact { 48. } else { 64. }),
             )
             .order(Order::Foreground)
             .movable(false)
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 5.;
+                ui.spacing_mut().item_spacing.y = 4.;
                 ScrollArea::vertical()
                     .max_height((screen.height() * 0.55).max(120.))
                     .show(ui, |ui| {
@@ -240,11 +240,11 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow
         .area(Modal::default_area(id).fade_in(false))
         .frame(
             Frame::window(&ctx.global_style())
-                .inner_margin(18)
+                .inner_margin(16)
                 .corner_radius(t.r()),
         )
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 70.).clamp(200., 560.));
+            ui.set_width(crate::ui::widgets::overlay_width(ctx, 560.));
             ui.horizontal(|ui| {
                 ui.label(strong("Changelog", t, 5.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

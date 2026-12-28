@@ -11,7 +11,7 @@ Open **Settings → Connections → Grok Bot Bridge**. Automatic reporting is en
 1. Open a chat and select **Studio → Grok Bots → Copy setup request**.
 2. Paste the request into the personal Grok Bot you want to use. Review the proposed routine, confirm that it uses an unfiltered webhook trigger and enable it.
 3. In the [routine's Webhook section](https://docs.grok.com/grok-bot/routine-triggers), copy the POST URL and the key or full Authorization header into Tandem's masked fields. Keep these values out of chat. Use a trusted routine URL only.
-4. Give the connection a unique name and short role. Leave **Custom callback** empty to use the shared bridge. Select **Save bot**. The URL and key go into Windows Credential Manager.
+4. Give the connection a unique name and short role. Leave **Custom callback** empty to use the shared bridge. Select **Save bot**. The URL and key go into Windows Credential Manager, or your Secret Service keyring on Linux.
 5. After the bridge is online, send “Report working, then reply with your name and the word ready.” Check the intended bot's chat and the originating Tandem chat. Each dispatch uses plan allowance. Repeat with a distinct routine for each specialist.
 
 If the bot requests permission to send an HTTPS report, verify the destination in the routine's task and approve only the intended reporting action. A bot that cannot use network tools or ignores the reporting instructions can still reply in Grok Bot.
@@ -46,7 +46,7 @@ Closing tracking or disconnecting doesn't stop work in Grok Bot. Send a stop mes
 
 ## How the tunnel works
 
-On Windows, Tandem starts a hidden, checksum-verified copy of [cloudflared](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) when an automatic route is configured. It obtains a temporary [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) URL and verifies a round trip before including it in a new job. If local DNS fails, the check can resolve this temporary host using Cloudflare DNS over HTTPS. No system DNS changes are made.
+On Windows, Tandem starts a hidden, checksum-verified copy of [cloudflared](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) when an automatic route is configured. It obtains a temporary [Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) URL and verifies a round trip before including it in a new job. If local DNS fails, the check can resolve this temporary host using Cloudflare DNS over HTTPS. No system DNS changes are made. On Linux, install `cloudflared` and make sure it is on your `PATH`; Tandem runs that copy instead of downloading one.
 
 The dedicated listener accepts POST requests at `/tandem/grok-report` on 127.0.0.1:47863. It handles a challenge echo for health probes and job-specific authenticated reports. It has no command, file-reading or MCP endpoints. Cloudflare terminates HTTPS and can process report contents. Only send work appropriate for those services.
 

@@ -61,9 +61,9 @@ impl Panel {
                 e.bot_listener.start(&e.tx)?
             }
         }
-        ui.add_space(10.);
+        ui.add_space(8.);
         if bots.is_empty() || self.adding {
-            Frame::new().inner_margin(14).corner_radius(t.r_small()).fill(t.raised).show(ui,|ui|->anyhow::Result<()>{
+            Frame::new().inner_margin(12).corner_radius(t.r_small()).fill(t.raised).show(ui,|ui|->anyhow::Result<()>{
  ui.set_width(ui.available_width());
  ui.label(strong("Connect a routine",t,2.));
  hint(ui,t,"1   Open the individual bot in Grok Bot. Paste the setup request to create its own webhook.");
@@ -78,7 +78,7 @@ impl Panel {
  field(ui,&mut self.role,"Speciality or assignment (optional)",false);
  field(ui,&mut self.url,"HTTPS webhook URL",true);
  field(ui,&mut self.key,"Webhook key or Authorization header",true);
- hint(ui,t,"Saved in Windows Credential Manager. Leave the callback blank to follow Settings → Connections.");
+ hint(ui,t,if cfg!(windows) {"Saved in Windows Credential Manager. Leave the callback blank to follow Settings → Connections."} else {"Saved in your Secret Service keyring. Leave the callback blank to follow Settings → Connections."});
  ui.collapsing("Custom callback  ·  overrides Settings → Connections",|ui|{
  ui.label("Forward only POST /tandem/grok-report from an HTTPS address you control to 127.0.0.1:47863. Keep Tandem open. Each job accepts reports for 24 hours or until closed.");
  field(ui,&mut self.callback,"https://your-host/tandem/grok-report",false);

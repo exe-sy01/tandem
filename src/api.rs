@@ -85,7 +85,7 @@ pub(crate) mod vault {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-mod vault {
+pub(crate) mod vault {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
