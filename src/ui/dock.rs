@@ -68,7 +68,7 @@ fn show_diff(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32, wrap: b
         let rh = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
         let w = ui.available_width();
         ui.spacing_mut().item_spacing.y = 0.0;
-        let gutter = if wrap && w < 220. { 6. } else { 76. };
+        let gutter = if wrap && w < 220. { 8. } else { 76. };
         let expanded = (wrap && diff.contains('\t')).then(|| diff.replace('\t', "    "));
         let rows = ui.fonts_mut(|f| {
             let mut ascii = [None; 128];
@@ -103,7 +103,7 @@ fn show_diff(ui: &mut Ui, t: &Theme, diff: &str, salt: &str, max_h: f32, wrap: b
                 let nf = FontId::new(t.code_size - 2.0, FontFamily::Monospace);
                 for (n, dx) in [(x, 34.0), (y, 66.0)] {
                     if n > 0 && dx < gutter {
-                        p.text(pos2(rect.left() + dx, rect.center().y), Align2::RIGHT_CENTER, n, nf.clone(), t.muted.gamma_multiply(0.7));
+                        p.text(pos2(rect.left() + dx, rect.center().y), Align2::RIGHT_CENTER, n, nf.clone(), t.muted);
                     }
                 }
                 let text = if wrap { row.text.to_owned() } else { row.text.replace('\t', "    ").chars().take(400).collect() };
@@ -235,7 +235,7 @@ impl Files {
             return;
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().item_spacing.x = 4.;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if plain(ui,t,"Media").on_hover_text("View images and play local clips").clicked(){
                     super::gallery::request(ui.ctx(),None);
@@ -255,7 +255,7 @@ impl Files {
         ui.horizontal(|ui| {
             let clear = !self.filter.is_empty();
             let w = ui.available_width() - if clear { 28. + ui.spacing().item_spacing.x } else { 0. };
-            let edit = ui.add(TextEdit::singleline(&mut self.filter).hint_text("Find a file").desired_width(w.max(40.)));
+            let edit = ui.add(TextEdit::singleline(&mut self.filter).align(egui::Align2::LEFT_CENTER).hint_text("Find a file").desired_width(w.max(40.)));
             if edit.changed() { self.reset_search(); }
             if clear && icon(ui, t, ic::X, "Clear search").clicked() {
                 self.filter.clear();
@@ -324,14 +324,14 @@ impl Files {
     #[allow(clippy::too_many_arguments)]
     fn entry(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, p: &Path, label: &str, is_dir: bool, depth: usize) {
         let (name, dir) = label.rsplit_once('/').map_or((label, ""), |(dir, name)| (name, dir));
-        let height = if dir.is_empty() { t.size + 10. + t.gap * 0.5 } else { t.size * 2. + 15. };
+        let height = if dir.is_empty() { (t.size + 12.).max(28.) } else { t.size * 2. + 15. };
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let h = anim(ui, t, resp.id, resp.hovered() || resp.has_focus());
         ui.painter().rect_filled(rect, t.r_small(), t.raised.gamma_multiply(h));
-        let x = rect.left() + 5.0 + (depth as f32 * 14.0).min(rect.width() * 0.45);
+        let x = rect.left() + 4.0 + (depth as f32 * 16.0).min(rect.width() * 0.45);
         let open = self.open.contains(p);
         let dim = matches!(label, "node_modules" | "target" | "dist" | "build" | ".venv" | "__pycache__" | "obj" | "bin") || label.starts_with('.');
         let col = if dim { t.muted } else { t.text };
@@ -351,6 +351,7 @@ impl Files {
         if !dir.is_empty() {
             p_label.text(pos2(x + 32.0, rect.center().y + t.size * 0.6), Align2::LEFT_CENTER, dir, t.f(-2.0), t.muted);
         }
+        focus_ring(ui, t, &resp);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
         if resp.clicked() {
             if is_dir {
@@ -361,7 +362,7 @@ impl Files {
                 self.open_path("", &p.to_string_lossy());
             }
         }
-        resp.on_hover_text(label).context_menu(|ui| {
+        resp.on_hover_text(label).context_menu(|ui| menu_body(ui, 256., |ui| {
             let ps = p.to_string_lossy().to_string();
             if menu_item(ui, t, ic::AT, "Mention in chat") {
                 let s = &mut e.sessions[si];
@@ -380,7 +381,7 @@ impl Files {
             if menu_item(ui, t, ic::FOLDER_OPEN, "Show in Explorer") {
                 let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{ps}")).spawn();
             }
-        });
+        }));
     }
 
     fn viewer(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
@@ -427,7 +428,7 @@ impl Files {
         if !f.note.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(txt(&f.note, t, -1.0, t.warn));
-                if dirty && ui.small_button("Keep my version").clicked() {
+                if dirty && ui.button("Keep my version").clicked() {
                     f.note.clear();
                     f.mtime = std::fs::metadata(&f.path).and_then(|m| m.modified()).ok();
                 }
@@ -589,7 +590,7 @@ impl Changes {
         ui.separator();
         let mut revert: Option<String> = None;
         ScrollArea::vertical().id_salt(("changes", &s.id, self.git)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.;
+            ui.spacing_mut().item_spacing.y = 4.;
             for (p, Change { who, kind, diff, counts: c }) in files.iter() {
                 let open = self.sel.as_deref() == Some(p);
                 let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
@@ -617,12 +618,13 @@ impl Changes {
                 let offset = if dir.is_empty() { 0. } else { t.size * 0.6 };
                 labels.text(pos2(rect.left() + 28., y - offset), Align2::LEFT_CENTER, name, t.f(-0.5), if open { t.accent } else { t.text });
                 if !dir.is_empty() { labels.text(pos2(rect.left() + 28., y + offset), Align2::LEFT_CENTER, dir, t.f(-2.), t.muted); }
-                resp.widget_info(|| WidgetInfo::labeled(Role::DisclosureTriangle, true, p));
+                focus_ring(ui, t, &resp);
+                resp.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, open, p));
                 ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(open));
                 if resp.clicked() {
                     self.sel = if open { None } else { Some(p.clone()) };
                 }
-                resp.on_hover_text(p).context_menu(|ui| {
+                resp.on_hover_text(p).context_menu(|ui| menu_body(ui, 264., |ui| {
                     if menu_item(ui, t, ic::FILE_TEXT, "Open file") {
                         *open_file = Some(p.clone());
                     }
@@ -632,7 +634,7 @@ impl Changes {
                     if !who.is_empty() && menu_item(ui, t, ic::ARROW_COUNTER_CLOCKWISE, "Revert to before this chat") {
                         revert = Some(p.clone());
                     }
-                });
+                }));
                 if open {
                     show_diff(ui, t, diff, p, 520.0, false);
                     ui.add_space(4.0);
@@ -737,7 +739,7 @@ impl BrowserUi {
         let mut restart = false;
         let compact = ui.available_width() < (t.size * 24.).max(340.);
         let mut address = |ui: &mut Ui, width: f32| {
-            let r = ui.add(TextEdit::singleline(&mut self.addr).id(Id::unique("addr")).hint_text("Search or enter a URL").desired_width(width));
+            let r = ui.add(TextEdit::singleline(&mut self.addr).align(egui::Align2::LEFT_CENTER).id(Id::unique("addr")).hint_text("Search or enter a URL").desired_width(width));
             if r.gained_focus() { self.focused = false; }
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 b.send(Cmd::Open(self.addr.clone()));
@@ -745,7 +747,7 @@ impl BrowserUi {
             }
         };
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             for (g, tip, c) in [(ic::ARROW_LEFT, "Back", Cmd::Back), (ic::ARROW_RIGHT, "Forward", Cmd::Forward), (if loading { ic::CIRCLE_NOTCH } else { ic::ARROW_CLOCKWISE }, "Reload", Cmd::Reload)] {
                 if icon(ui, t, g, tip).clicked() {
                     b.send(c);
@@ -765,7 +767,7 @@ impl BrowserUi {
         if tabs.len() > 1 {
             ScrollArea::horizontal().id_salt("btabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (id, title) in &tabs {
                         let on = *id == tab;
                         let name = if title.is_empty() { "New tab" } else { title };

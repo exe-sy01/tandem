@@ -213,7 +213,7 @@ impl Preview {
             ui.label(txt(&self.error, t, 0., t.warn));
         }
         if self.history.is_empty() {
-            ui.add_space(14.);
+            ui.add_space(12.);
             card(ui, t, |ui| {
                 ui.label(strong("Connect the scene", t, 2.));
                 ui.label("1. Copy the connection above and open the intended Blender scene.");
@@ -253,10 +253,10 @@ impl Preview {
             }
             self.camera.controls(ui, t);
         });
-        let wide = ui.available_width() > 700.;
-        let height = (ui.clip_rect().bottom() - ui.cursor().top() - 8.).clamp(210., 850.);
+        let wide = ui.available_width() >= crate::ui::theme::EXPANDED;
+        let height = (ui.clip_rect().bottom() - ui.cursor().top() - if wide { 8. } else { 56. }).clamp(160., 850.);
         ui.horizontal_top(|ui| {
-            let w = (ui.available_width() - if wide { 235. } else { 0. }).max(80.);
+            let w = (ui.available_width() - if wide { 232. + ui.spacing().item_spacing.x } else { 0. }).max(80.);
             let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::drag());
             self.camera.interact(ui, &resp);
             draw(ui, t, rect, scene, self.camera, self.selected.as_deref());
@@ -282,6 +282,17 @@ impl Preview {
                 });
             }
         });
+        if !wide {
+            ComboBox::from_id_salt("scene-object")
+                .width(ui.available_width())
+                .selected_text(self.selected.as_deref().unwrap_or("All scene objects"))
+                .show_choices(ui, |ui| {
+                    ui.selectable_value(&mut self.selected, None, "All scene objects");
+                    for obj in &scene.objects {
+                        ui.selectable_value(&mut self.selected, Some(obj.name.clone()), &obj.name);
+                    }
+                });
+        }
         hint(
             ui,
             t,

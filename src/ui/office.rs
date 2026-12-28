@@ -67,14 +67,13 @@ impl Office {
         }
         ui.ctx().request_repaint_after_secs((end - now) as f32);
         let top = ui.available_rect_before_wrap().right_top() + vec2(-12., 12.);
-        let width = (ui.max_rect().width() - 56.).clamp(216., 290.);
+        let width = (ui.max_rect().width() - 56.).clamp(216., 288.);
         Area::new(Id::unique("office-invite")).order(Order::Foreground).pivot(Align2::RIGHT_TOP).fixed_pos(top).show(ui.ctx(), |ui| {
-            Frame::popup(ui.style()).fill(t.raised).inner_margin(16).corner_radius(t.r()).show(ui, |ui| {
-                ui.set_width(width);
+            Frame::window(ui.style()).show(ui, |ui| dialog_body(ui, width, |ui| {
                 ui.label(strong("Want to watch your team work?", t, 1.));
-                ui.add_space(3.);
+                ui.add_space(4.);
                 ui.label(txt("Watch agents share an office, visit teammates and take breaks.", t, -0.5, t.muted));
-                ui.add_space(7.);
+                ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     if primary(ui, t, "Watch live").clicked() {
                         self.toggle(&s.id);
@@ -83,13 +82,13 @@ impl Office {
                         self.offer = None;
                     }
                 });
-                ui.add_space(3.);
+                ui.add_space(4.);
                 if ui.link(txt("Don’t ask again", t, -1., t.muted)).clicked() {
                     set.offer_office = false;
                     set.save();
                     self.offer = None;
                 }
-            });
+            }));
         });
     }
 
@@ -207,7 +206,7 @@ impl Office {
                 (a, mode, label)
             })
             .collect();
-        Frame::new().inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+        Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(strong("Team office", t, 2.));
@@ -244,7 +243,7 @@ impl Office {
                 if self.studio.due() {
                     self.studio.sync(s, studio::agents(s, &statuses));
                 }
-                ui.add_space(3.);
+                ui.add_space(4.);
                 ui.horizontal_wrapped(|ui| {
                     for (a, mode, action) in &statuses {
                         let col = match mode {

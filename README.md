@@ -221,7 +221,7 @@ Chats and settings live in `%APPDATA%\Tandem`.
 
 ### Workspace and notifications
 
-Choose **Standard** or **Compact** in **Settings → Appearance**. Use the chat header chevron to show or hide the toolbar. Very narrow chats put the tools in the three-dot menu.
+Choose **Standard** or **Compact** in **Settings → Appearance**. Use the three-dot menu in the chat header to show or hide the toolbar. Hidden tools stay in that menu, as they do in very narrow chats.
 
 Notifications fade out automatically after five seconds. Agent updates and add-on setup show a command preview with **Run command**, **Copy** and dismiss controls. Running a command opens a terminal tab.
 

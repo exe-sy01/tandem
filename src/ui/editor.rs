@@ -53,12 +53,27 @@ fn parse_hex(value: &str) -> Option<[u8; 3]> {
 fn swatch(ui: &mut Ui, t: &Theme, name: &str, value: &mut [u8; 3], changed: bool) -> bool {
     ui.push_id(name, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
+            ui.spacing_mut().item_spacing.x = 4.;
             if let Some(a) = Agent::named(name) {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(19.), Sense::hover());
                 super::marks::paint(ui, a, r.center(), 18., t.agent(a));
             }
-            ui.color_edit_button_srgb(value);
+            let mut color = Color32::from_rgb(value[0], value[1], value[2]);
+            let (rect, response) = ui.allocate_exact_size(vec2(40., 28.), Sense::click());
+            let border = if response.hovered() || response.has_focus() { t.focus } else { t.muted };
+            ui.painter().rect(rect, t.r_small(), color, Stroke::new(1., border), StrokeKind::Inside);
+            focus_ring(ui, t, &response);
+            let label = format!("Edit {name} colour · {}", hex(*value));
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &label));
+            let response = response.on_hover_text(label);
+            Popup::menu(&response).close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| menu_body(ui, 304., |ui| {
+                    ui.label(strong(name, t, 0.));
+                    ui.spacing_mut().slider_width = ui.available_width().min(288.);
+                    if color_picker::color_picker_color32(ui, &mut color, color_picker::Alpha::Opaque) {
+                        *value = rgb(color);
+                    }
+                }));
             let id = ui.make_persistent_id("hex");
             let mut text = ui
                 .data(|d| d.get_temp::<String>(id))
@@ -85,7 +100,7 @@ fn swatch(ui: &mut Ui, t: &Theme, name: &str, value: &mut [u8; 3], changed: bool
             });
             ui.add_space(4.);
             let w = (ui.available_width() - 36.).max(1.);
-            ui.allocate_ui_with_layout(vec2(w, 26.), Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(w, 28.), Layout::left_to_right(Align::Center), |ui| {
                 ui.add(Label::new(txt(name, t, -0.5, t.text)).truncate())
                     .on_hover_text(name);
             });
@@ -142,23 +157,21 @@ impl Editor {
             .frame(
                 Frame::new()
                     .fill(Color32::from_gray(28))
-                    .inner_margin(Margin::symmetric(12, 6)),
+                    .inner_margin(Margin::symmetric(12, 4)),
             )
             .show(root, |ui| {
                 ui.visuals_mut().clone_from(&Visuals::dark());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Live preview").strong().color(Color32::WHITE));
-                    ui.menu_button(format!("{} changes", self.changes.len()), |ui| {
-                        ScrollArea::vertical().max_height(300.).show(ui, |ui| {
-                            for change in &self.changes {
-                                ui.label(change);
-                            }
-                        });
-                    });
+                    ui.menu_button(format!("{} changes", self.changes.len()), |ui| menu_body(ui, 320., |ui| {
+                        for change in &self.changes {
+                            ui.label(change);
+                        }
+                    }));
                     if !editing && ui.button("Theme editor").clicked() {
                         back = true;
                     }
-                    ui.menu_button("View in app", |ui| {
+                    ui.menu_button("View in app", |ui| menu_body(ui, 200., |ui| {
                         for (i, label) in preview::VIEWS.iter().enumerate() {
                             if i == 2 {
                                 continue;
@@ -168,7 +181,7 @@ impl Editor {
                                 ui.close();
                             }
                         }
-                    });
+                    }));
                     if ui.button("Discard").clicked() {
                         close = true;
                     }
@@ -213,7 +226,7 @@ impl Editor {
     #[cfg(feature = "harness")]
     pub fn demo(&mut self, s: &Settings, scheme: usize, view: usize) {
         let mut look = Look::from_settings(s);
-        look.palette = schemes::palette(scheme.min(10), 0, 0);
+        look.palette = schemes::palette(scheme.min(schemes::HALO), 0, 0);
         self.view = view.min(preview::VIEWS.len() - 1);
         self.stage(look, s);
     }
@@ -251,7 +264,7 @@ impl Editor {
 
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, s: &mut Settings) {
         let available = ui.available_size();
-        if available.x >= 940. {
+        if available.x >= theme::EXPANDED.max(t.size * 60.) {
             Panel::right("preview-pane").exact_size(available.x*0.50).resizable(false)
                 .frame(Frame::new().fill(t.panel).inner_margin(16)).show(ui,|ui|{
                     preview::sample(ui,t,&mut self.view);
@@ -313,10 +326,10 @@ impl Editor {
             }
         });
         schemes::chooser(ui, t, &mut look, s);
-        ui.add_space(5.);
+        ui.add_space(4.);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            ui.spacing_mut().button_padding.x = 6.;
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().button_padding.x = 4.;
             for (i, label) in [
                 "Colors",
                 "Agents",
@@ -342,9 +355,9 @@ impl Editor {
                 let p = &mut look.palette;
                 match self.tab {
                     0 => {
-                        let defaults = Palette::default();
+                        let defaults = if p.halo { Palette::halo() } else if p.outlined { Palette::resend() } else { Palette::default() };
                         section(ui, t, "Workspace");
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             solid(&mut cols[0 % n], t, "Canvas", &mut p.bg, defaults.bg);
                             solid(&mut cols[1 % n], t, "Sidebar", &mut p.panel, defaults.panel);
@@ -368,7 +381,7 @@ impl Editor {
                             );
                         });
                         section(ui, t, "Text and status");
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             solid(&mut cols[0 % n], t, "Text", &mut p.text, defaults.text);
                             solid(
@@ -392,7 +405,7 @@ impl Editor {
                             solid(&mut cols[7 % n], t, "Borders", &mut p.line, defaults.line);
                         });
                         section(ui, t, "Conversation");
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             solid(
                                 &mut cols[0 % n],
@@ -454,7 +467,7 @@ impl Editor {
                             );
                         });
                         section(ui, t, "Controls");
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             optional(
                                 &mut cols[0 % n],
@@ -490,7 +503,7 @@ impl Editor {
                             );
                         });
                         section(ui, t, "Code and terminal");
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             optional(
                                 &mut cols[0 % n],
@@ -518,7 +531,7 @@ impl Editor {
                     }
                     1 => {
                         section(ui, t, "Agent colors");
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             for a in Agent::ALL {
                                 optional(
@@ -540,17 +553,22 @@ impl Editor {
                             "Use a shorter header and tighter controls.",
                             |ui| toggle(ui, t, &mut look.compact, "Compact layout"),
                         );
+                        row(ui, t, "Outlined actions", "Draw a border around primary actions and use the action colour for text.",
+                            |ui| toggle(ui, t, &mut p.outlined, "Outlined actions"));
+                        row(ui, t, "Living light", "Edges catch light from the pointer, and the message box glows while agents work.",
+                            |ui| toggle(ui, t, &mut p.halo, "Living light"));
                         for (label, v, range) in [
                             ("Corner radius", &mut p.radius, 0..=24),
                             ("Scrollbar width", &mut p.scroll_width, 4..=18),
                             ("Shadow blur", &mut p.shadow, 0..=48),
                             ("Border width", &mut p.border, 0..=3),
-                            ("Conversation spacing", &mut p.spacing, 2..=18),
-                            ("Chat list row height", &mut p.row_height, 30..=52),
+                            ("Conversation spacing", &mut p.spacing, 4..=16),
+                            ("Chat list row height", &mut p.row_height, 32..=52),
                             ("Gap below selection", &mut p.nav_gap, 0..=20),
                         ] {
                             row(ui, t, label, "", |ui| {
-                                ui.add(Slider::new(v, range).suffix(" pt"))
+                                let step = if matches!(label, "Conversation spacing" | "Chat list row height" | "Gap below selection") { 4. } else { 1. };
+                                ui.add(Slider::new(v, range).step_by(step).suffix(" pt"))
                             });
                         }
                         row(
@@ -581,7 +599,7 @@ impl Editor {
                                 ComboBox::from_id_salt(label)
                                     .selected_text(&*font)
                                     .width(205.)
-                                    .show_ui(ui, |ui| {
+                                    .show_choices(ui, |ui| {
                                         for (family, _) in &self.fonts {
                                             ui.selectable_value(font, family.clone(), family);
                                         }
@@ -621,7 +639,7 @@ impl Editor {
                                 ui.selectable_value(&mut p.background, i as u8, *label);
                             }
                         });
-                        ui.add_space(10.);
+                        ui.add_space(8.);
                         optional(ui, t, "Pattern tint", &mut p.pattern_color, t.pattern_color);
                         row(ui, t, "Intensity", "", |ui| {
                             ui.add(Slider::new(&mut p.intensity, 0..=25).suffix("%"))
@@ -630,7 +648,11 @@ impl Editor {
                     6 => {
                         section(ui, t, "Syntax highlighting");
                         let names: Vec<_> = md::syntax_names().collect();
-                        let title = if p.syntax == 255 {
+                        let title = if p.syntax == 254 {
+                            "Resend"
+                        } else if p.syntax == 253 {
+                            "Halo"
+                        } else if p.syntax == 255 {
                             "Plain text"
                         } else if p.syntax == 0 {
                             "Default"
@@ -641,8 +663,10 @@ impl Editor {
                         };
                         ComboBox::from_id_salt("syntax")
                             .selected_text(title)
-                            .show_ui(ui, |ui| {
+                            .show_choices(ui, |ui| {
                                 ui.selectable_value(&mut p.syntax, 0, "Default");
+                                ui.selectable_value(&mut p.syntax, 253, "Halo");
+                                ui.selectable_value(&mut p.syntax, 254, "Resend");
                                 ui.selectable_value(&mut p.syntax, 255, "Plain text");
                                 for (i, name) in names.iter().enumerate() {
                                     ui.selectable_value(
@@ -658,7 +682,7 @@ impl Editor {
                         let labels = [
                             "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
                         ];
-                        ui.columns(if ui.available_width() > 640. { 2 } else { 1 }, |cols| {
+                        ui.columns(if ui.available_width() >= theme::MEDIUM.max(t.size * 40.) { 2 } else { 1 }, |cols| {
                             let n = cols.len();
                             for i in 0..8 {
                                 for j in 0..2 {
@@ -685,7 +709,7 @@ impl Editor {
                         section(ui, t, "Local themes");
                         ui.horizontal_wrapped(|ui| {
                             ui.add(
-                                TextEdit::singleline(&mut self.name)
+                                TextEdit::singleline(&mut self.name).align(egui::Align2::LEFT_CENTER)
                                     .hint_text("Name this theme")
                                     .char_limit(60)
                                     .desired_width(175.),

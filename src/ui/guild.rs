@@ -68,12 +68,12 @@ impl App {
                     None => {
                         ui.label(strong("Start a shared plan", &t, 0.5));
                         ui.label(txt("Your team will ask questions in chat and draft a plan for you to approve.", &t, -0.5, t.muted));
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         start_plan = primary(ui, &t, &format!("{}  Plan together", ic::LIST_CHECKS)).clicked();
                     }
                 },
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             for a in Agent::ALL.into_iter().filter(|a| s.busy(*a) && !s.todos[a.i()].is_empty()) {
                 let list = &s.todos[a.i()];
                 let done = list.iter().filter(|x| x.1 == "completed").count();
@@ -92,7 +92,7 @@ impl App {
                     };
                     ui.add(Label::new(txt(format!("{g}  {x}"), &t, -1.0, col)).wrap());
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
             }
             ui.separator();
             let team = s.cfg.target.agents();

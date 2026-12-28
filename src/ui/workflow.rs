@@ -106,9 +106,9 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.add(Label::new(strong(&s.title, &t, 0.)).truncate()).on_hover_text(&s.title);
                     ui.add(Label::new(txt(util::place(&s.cwd), &t, -1., t.muted)).truncate()).on_hover_text(&s.cwd);
-                    ui.add_space(2.);
+                    ui.add_space(4.);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.;
+                        ui.spacing_mut().item_spacing.x = 4.;
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), Sense::hover());
                         dot(ui, &t, r.center(), color, s.any_busy());
                         ui.label(txt(status, &t, -1., color));
@@ -117,9 +117,9 @@ impl App {
                         }
                     });
                 });
-                ui.add_space(5.);
+                ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.;
+                    ui.spacing_mut().item_spacing.x = 4.;
                     if primary(ui, &t, "Resume chat").clicked() {
                         self.workflow = false;
                         self.page = Page::Chat;
@@ -163,6 +163,7 @@ impl App {
                     t.f(-2.),
                     t.muted,
                 );
+                focus_ring(ui, &t, &resp);
                 resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &s.title));
                 if resp.on_hover_text(&s.cwd).clicked() {
                     pick = Some(s.id.clone());

@@ -93,7 +93,7 @@ impl Player {
         }
         let length = self.state["length"].as_f64().unwrap_or_default();
         let mut pos = self.state["time"].as_f64().unwrap_or_default();
-        ui.add_space(6.);
+        ui.add_space(4.);
         ui.horizontal(|ui| {
             toggle |= primary(ui, t, if playing { "Pause" } else { "Play" }).clicked();
             if plain(ui, t, "Stop").clicked() {

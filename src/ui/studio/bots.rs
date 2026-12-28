@@ -61,9 +61,9 @@ impl Panel {
                 e.bot_listener.start(&e.tx)?
             }
         }
-        ui.add_space(10.);
+        ui.add_space(8.);
         if bots.is_empty() || self.adding {
-            Frame::new().inner_margin(14).corner_radius(t.r_small()).fill(t.raised).show(ui,|ui|->anyhow::Result<()>{
+            Frame::new().inner_margin(12).corner_radius(t.r_small()).fill(t.raised).show(ui,|ui|->anyhow::Result<()>{
  ui.set_width(ui.available_width());
  ui.label(strong("Connect a routine",t,2.));
  hint(ui,t,"1   Open the individual bot in Grok Bot. Paste the setup request to create its own webhook.");

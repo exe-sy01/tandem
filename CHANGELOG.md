@@ -1,3 +1,25 @@
+## 27 December 2026
+
+- New default theme, Halo. A graphite shell surrounds one lifted sheet, everything is neutral grey and light is the only accent. Edges catch light from the pointer, a light travels round the message box while agents work and the sheet brightens with them. People on Resend move to Halo once. Their look stays in Saved themes, and customised themes are left alone.
+
+- Fixed icons showing as stray letters and symbols with Inter and other fonts that carry their own private symbols.
+
+- Replies now appear word by word at an even pace, however unevenly the provider sends them. New messages, pages and usage charts ease into place, and the selection glides between chats and settings pages. The Animations switch turns all of it off.
+
+- Smooth scrolling now gives a mouse wheel momentum. It gathers speed, coasts, settles and reverses at once. Touchpads keep their own movement.
+
+- Tidied the chat view. The header keeps Studio, Find, Terminal, Inspector and Plan, and one menu names the rest: Team office, Sessions, Save states and Images and videos. Your messages show recipients and time underneath, and the sidebar shows a symbol only when a chat needs attention.
+
+- New chats offer starting points that fill the message box without sending. Settings rows have dividers, sliders have a visible track and messages stay lined up with the message box when the scrollbar appears.
+
+- Smoothed the typing caret and incoming reply text. Navigation, menus, icons and send controls now give clearer hover and press feedback. Interface animations can still be switched off.
+
+- Resend is the new default, with a black canvas, graphite outlines, violet code highlights and bundled Inter and Commit Mono fonts. Existing Monochrome users can restore their previous look from Saved themes.
+
+- Standardised dropdowns, popups, dialogs and right-click menus. Long labels wrap, tall menus scroll and controls show keyboard focus at larger text sizes.
+
+- Monochrome now sets the layout and typography for all ten colour themes. Updated spacing, responsive margins, keyboard focus and text contrast across Tandem and refreshed the phone interface.
+
 ## 25 December 2026
 
 - Autonomous Grok Bot tasks wait for a verified bridge and send once when ready. Studio shows queued work and lets you cancel it.

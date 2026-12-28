@@ -92,8 +92,54 @@ pub struct Palette {
     pub nav_gap: u8,
     pub border: u8,
     pub agents: [Option<[u8; 3]>; N],
+    pub outlined: bool,
+    /// Lit edges, a travelling work light and gliding selections.
+    pub halo: bool,
     pub radius: u8,
     pub spacing: u8,
+}
+
+impl Palette {
+    /// A graphite shell around one lifted sheet. Light is the only accent, so every
+    /// colour here is a neutral grey and depth comes from the steps between them.
+    pub fn halo() -> Self {
+        let grey = |v: u8| Some([v; 3]);
+        Self {
+            bg: [18; 3], panel: [9; 3], raised: [27; 3],
+            line: [43; 3], text: [236; 3], muted: [152; 3],
+            accent: [255; 3], actions: grey(255),
+            good: [206; 3], bad: [255; 3], warn: [232; 3],
+            bubble: [36; 3], thinking: [18; 3], command: [18; 3], peer: [23; 3],
+            composer: grey(27), field: grey(24), button: grey(31), popup: grey(26),
+            inspector: grey(9), hover_fill: grey(40), active_nav: grey(33), selection: grey(74),
+            terminal: grey(9), code_block: grey(12), inline_code: grey(36), code_ink: grey(228),
+            agent_text: grey(222), user_text: grey(242), rail: grey(18),
+            thinking_ink: grey(160), command_ink: grey(206), peer_ink: grey(176),
+            link: grey(255), scrollbar: grey(118), pattern_color: grey(255),
+            // Neighbouring agents sit far apart in lightness so charts stay readable.
+            agents: std::array::from_fn(|i| grey([246, 152, 204, 134, 180, 226, 142][i % 7])),
+            halo: true, syntax: 253, radius: 14, shadow: 40, background: 11, intensity: 5,
+            duration: 210, nav_gap: 0, scroll_width: 6,
+            ..Self::default()
+        }
+    }
+
+    /// Resend keeps the shared metrics and changes only paint, corners and motion.
+    pub fn resend() -> Self {
+        let iris = [0x92, 0x81, 0xf7];
+        Self {
+            bg: [0; 3], panel: [0; 3], raised: [0; 3],
+            line: [0x29, 0x2d, 0x30], text: [0xf0; 3], muted: [0xa1, 0xa4, 0xa5],
+            accent: [255; 3], actions: Some([255; 3]),
+            good: [0x3a, 0xd3, 0x89], bad: [0xff, 0x95, 0x92], warn: [255, 196, 112],
+            bubble: [0; 3], thinking: [0; 3], command: [0; 3], peer: [0; 3],
+            code_ink: Some(iris), command_ink: Some(iris), link: Some([0xba,0xa7,0xff]),
+            hover_fill: Some([24; 3]), active_nav: Some([24; 3]), selection: Some([58; 3]),
+            agents: [Some([240; 3]); N], syntax: 254, outlined: true,
+            radius: 16, shadow: 0, duration: 150, intensity: 0,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Palette {
@@ -101,11 +147,11 @@ impl Default for Palette {
         Self {
             bg: [21; 3],
             panel: [13; 3],
-            raised: [34; 3],
-            line: [54; 3],
+            raised: [38; 3],
+            line: [64; 3],
             text: [243; 3],
-            muted: [171; 3],
-            accent: [234; 3],
+            muted: [184; 3],
+            accent: [248; 3],
             good: [215; 3],
             bad: [255; 3],
             warn: [230; 3],
@@ -139,9 +185,11 @@ impl Default for Palette {
             actions: None,
             ansi: [None;16], syntax: 0, code_block: None, scroll_width: 8, shadow: 20,
             background: 0, intensity: 8, pattern_color: None,
-            duration: 175, row_height: 36, bubble_width: 82, nav_gap: 7, border: 1,
+            duration: 175, row_height: 36, bubble_width: 82, nav_gap: 8, border: 1,
             agents: [None; N],
-            radius: 11,
+            outlined: false,
+            halo: false,
+            radius: 12,
             spacing: 8,
         }
     }
@@ -223,6 +271,8 @@ pub struct Settings {
     pub attention_sound: bool,
     pub completion_sound: bool,
     pub palette: Palette,
+    #[serde(default)]
+    pub default_theme_revision: u8,
     pub themes: std::collections::BTreeMap<String, Look>,
     pub reading: std::collections::HashMap<String, ReadingState>,
     pub collapsed_projects: std::collections::HashSet<String>,
@@ -308,9 +358,9 @@ impl Default for Settings {
             scale: 1.0,
             check_updates: true,
             install_updates: false,
-            ui_font: "Segoe UI".into(),
-            code_font: "Cascadia Mono".into(),
-            font_size: 14.5,
+            ui_font: "Inter".into(),
+            code_font: "Commit Mono".into(),
+            font_size: 14.0,
             code_size: 13.0,
             chat_width: 820.0,
             compact: false,
@@ -323,7 +373,8 @@ impl Default for Settings {
             mute_sounds: false, sound_choices: Default::default(),
             attention_sound: true,
             completion_sound: false,
-            palette: Palette::default(),
+            palette: Palette::resend(),
+            default_theme_revision: 2,
             themes: Default::default(),
             reading: Default::default(),
             collapsed_projects: Default::default(),

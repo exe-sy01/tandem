@@ -2,6 +2,7 @@ pub mod chat;
 pub mod dock;
 mod design;
 mod guild;
+mod motion;
 mod navigation;
 mod scroll;
 mod editor;
@@ -79,6 +80,7 @@ pub struct App {
     prefs: prefs::Prefs,
     notices: notifications::Notices,
     closing: bool,
+    momentum: scroll::Momentum,
     shot: Option<Shot>,
     chat_w: f32,
     showing_inspector: bool,
@@ -103,6 +105,8 @@ impl App {
         let c2 = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c2.request_repaint());
         let (tx, rx) = std::sync::mpsc::channel();
+        let mut set = set;
+        schemes::upgrade_settings(&mut set);
         let t = Theme::new(&set);
         let font_pair = (set.ui_font.clone(), set.code_font.clone());
         theme::load_fonts(&ctx, &set.ui_font, &set.code_font, "");
@@ -140,7 +144,7 @@ impl App {
             eng, t, font_pair, style_dims: (0.,0.), last_view: None, entered: None, styled: false, cur, page: Page::Chat, search: String::new(), hits: vec![], search_focus: false,
             rename: None, confirm: None, new_open: false, new_q: String::new(), show_archived: false, chat: Default::default(), gallery: Default::default(),
             files: Default::default(), project: Default::default(), changes: Default::default(), browser: Default::default(), terms: Default::default(),
-            prefs: Default::default(), notices: Default::default(), closing: false, shot, chat_w: 0.0, showing_inspector: false, workflow: false,
+            prefs: Default::default(), notices: Default::default(), closing: false, momentum: Default::default(), shot, chat_w: 0.0, showing_inspector: false, workflow: false,
             index: Default::default(), picker: Default::default(),
             workflow_order: Default::default(),
             server: None,
@@ -158,6 +162,7 @@ impl App {
             }
             "workflow" => app.workflow = true,
             "usage" => app.page = Page::Usage,
+            "empty" => app.cur = Some(app.eng.lock().unwrap().create_talk()),
             "new" => app.new_open = true,
             "top" => app.chat.top = true,
             v if v.starts_with("prefs") => {
@@ -277,7 +282,7 @@ impl App {
             self.chat.find.open = true;
             self.chat.find.focus = true;
         }
-        let narrow = ctx.content_rect().width() < 1050.;
+        let narrow = ctx.content_rect().width() < theme::THREE_PANES;
         if hit(Key::K) {
             if narrow { e.set.dock_open=false; e.set.plan_open=false; }
             self.reveal_chats(e,true);
@@ -328,7 +333,7 @@ impl App {
                 if icon(ui,&t,ic::X,"Close inspector (Ctrl+E)").clicked(){e.set.dock_open=false;}
             });
         });
-        ui.add_space(5.);
+        ui.add_space(4.);
         let tools = [("Files",ic::FOLDER_SIMPLE),("Changes",ic::GIT_BRANCH),("Browser",ic::GLOBE),("Project",ic::BOOK_OPEN)];
         let short = ui.available_width() < 6. + tools.iter().map(|(name,_)| ui.painter().layout_no_wrap((*name).into(),t.f(-1.),t.text).size().x + 22.).sum::<f32>();
         if short {
@@ -341,7 +346,7 @@ impl App {
         } else {
             segmented(ui, &t, "dock", &mut d, &[(0, "Files", t.accent), (1, "Changes", t.accent), (2, "Browser", t.accent), (3, "Project", t.accent)]);
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let tool = ["files", "changes", "browser", "project"][d];
         if e.set.dock != tool { e.set.dock = tool.into(); }
         let mut open = None;
@@ -372,9 +377,8 @@ impl App {
         let t = self.t;
         let mut go: Option<String> = None;
         let mut talk = false;
-        let style = Frame::window(&ctx.global_style()).inner_margin(20).corner_radius(17);
-        let m = Modal::new(Id::unique("new-chat")).frame(style).backdrop_color(Color32::from_black_alpha(148)).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width()-80.).clamp(280.,490.));
+        let style = Frame::window(&ctx.global_style());
+        let m = Modal::new(Id::unique("new-chat")).frame(style).backdrop_color(Color32::from_black_alpha(148)).show(ctx, |ui| dialog_body(ui, 488., |ui| {
             ui.horizontal(|ui| {
                 ui.label(strong("New chat", &t, 6.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -383,39 +387,41 @@ impl App {
             });
             ui.add_space(8.);
             (go, talk) = navigation::start_actions(ui,&t);
-            ui.add_space(10.);
+            ui.add_space(8.);
             ui.label(strong("Projects",&t,0.));
-            let r=ui.add(TextEdit::singleline(&mut self.new_q).hint_text("Find a project or paste a folder path")
-                .desired_width(f32::INFINITY).margin(Margin::symmetric(12,9)));
+            let r=ui.add(TextEdit::singleline(&mut self.new_q).align(egui::Align2::LEFT_CENTER).hint_text("Find a project or paste a folder path")
+                .desired_width(f32::INFINITY).margin(Margin::symmetric(12,8)));
             if self.picker.update(ui, &e.set, &self.new_q) { r.request_focus(); }
             let list = &self.picker;
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !list.matches.is_empty() {
                 go=Some(list.entry(0).0.to_owned());
             }
-            let height = (ctx.content_rect().height()-294.).clamp(56.,330.);
+            let row_height = theme::snap(2. * t.size + 24.);
+            let height = (ctx.content_rect().height()-296.).clamp(row_height,328.);
             if list.matches.is_empty() {
                 let msg = if list.scanning() { "Looking for projects…" }
                     else if self.new_q.trim().is_empty() { "Recent folders will appear here." }
                     else { "No matching folders" };
-                ui.add_space(6.);
+                ui.add_space(4.);
                 ui.label(txt(msg,&t,-1.,t.muted));
             } else {
-                ui.spacing_mut().item_spacing.y=2.;
-                ScrollArea::vertical().max_height(height).auto_shrink([false,true]).show_rows(ui, 50., list.matches.len(), |ui,range| {
+                ui.spacing_mut().item_spacing.y=4.;
+                ScrollArea::vertical().max_height(height).auto_shrink([false,true]).show_rows(ui, row_height, list.matches.len(), |ui,range| {
                     for pos in range {
                         let (path, glyph) = list.entry(pos);
-                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(),50.),Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(),row_height),Sense::click());
                         let k = anim(ui,&t,response.id,response.hovered() || response.has_focus());
                         ui.painter().rect_filled(rect,t.r(),t.hover().gamma_multiply(k));
                         ui.painter().text(rect.left_center()+vec2(18.,0.),Align2::CENTER_CENTER,glyph,FontId::proportional(18.),theme::mix(t.muted,t.accent,k));
-                        navigation::clipped(ui,&util::base_name(path),rect.left_center()+vec2(39.,-10.),rect.width()-50.,t.b(-0.5),t.text);
-                        navigation::clipped(ui,path,rect.left_center()+vec2(39.,10.),rect.width()-50.,t.f(-2.),t.muted);
+                        navigation::clipped(ui,&util::base_name(path),rect.left_center()+vec2(40.,-row_height * 0.2),rect.width()-52.,t.b(-0.5),t.text);
+                        navigation::clipped(ui,path,rect.left_center()+vec2(40.,row_height * 0.2),rect.width()-52.,t.f(-2.),t.muted);
+                        focus_ring(ui, &t, &response);
                         response.widget_info(||WidgetInfo::labeled(Role::Button,true,path));
                         if response.on_hover_text(path).clicked() {go=Some(path.to_owned());}
                     }
                 });
             }
-        });
+        }));
         if talk || go.is_some() {
             if self.start_chat(e, go) {
                 self.new_open=false;
@@ -451,12 +457,11 @@ impl App {
         let mut done = false;
         match &self.confirm {
             Some(Confirm::Delete(id, title)) => {
-                let m = Modal::new(Id::unique("del")).show(ctx, |ui| {
-                    ui.set_width(380.0);
+                let m = Modal::new(Id::unique("del")).frame(Frame::window(&ctx.global_style())).show(ctx, |ui| dialog_body(ui, 380., |ui| {
                     ui.label(strong(format!("Delete “{}”?", util::clip(title, 60)), &t, 2.0));
                     ui.add(Label::new(txt("The chat is removed from Tandem for good. Files the agents changed stay as they are.", &t, -0.5, t.muted)).wrap());
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if danger(ui, &t, "Delete").clicked() {
                             e.delete(id);
                             if self.cur.as_deref() == Some(id) {
@@ -471,17 +476,16 @@ impl App {
                             done = true;
                         }
                     });
-                });
+                }));
                 done |= m.should_close();
             }
             Some(Confirm::Close) => {
                 let n = e.sessions.iter().filter(|s| s.any_busy()).count();
-                let m = Modal::new(Id::unique("quit")).show(ctx, |ui| {
-                    ui.set_width(380.0);
+                let m = Modal::new(Id::unique("quit")).frame(Frame::window(&ctx.global_style())).show(ctx, |ui| dialog_body(ui, 380., |ui| {
                     ui.label(strong("Agents are still working", &t, 2.0));
                     ui.add(Label::new(txt(format!("Closing stops {n} running {}. The chats are saved and can be continued later.", if n == 1 { "chat" } else { "chats" }), &t, -0.5, t.muted)).wrap());
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if danger(ui, &t, "Stop and close").clicked() {
                             self.closing = true;
                             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -491,7 +495,7 @@ impl App {
                             done = true;
                         }
                     });
-                });
+                }));
                 done |= m.should_close();
             }
             None => {}
@@ -541,8 +545,13 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
-        if !self.t.smooth { scroll::direct(input); }
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        if !self.t.smooth {
+            scroll::direct(input);
+        } else {
+            let now = input.time.unwrap_or_else(|| ctx.input(|i| i.time));
+            if self.momentum.apply(input, now) { ctx.request_repaint(); }
+        }
     }
 
     fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
@@ -777,22 +786,22 @@ fn workspace_interactions() {
     let ctx = Context::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = App::new(&cc, Settings::default()).unwrap();
-    let mut frame = eframe::Frame::_new_kittest();
-    let mut time = 0.;
-    let mut draw = |app: &mut App, events| {
-        time += 1. / 60.;
+    let frame = std::cell::RefCell::new(eframe::Frame::_new_kittest());
+    let time = std::cell::Cell::new(0.);
+    let draw = |app: &mut App, events| {
+        time.set(time.get() + 1. / 60.);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 720.))),
-            time: Some(time),
+            time: Some(time.get()),
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame.borrow_mut()));
         // There is no GPU in this interaction test.
         output.textures_delta.clear();
     };
     for _ in 0..3 { draw(&mut app, vec![]); }
-    let mut click = |app: &mut App, x, y| {
+    let click = |app: &mut App, x, y| {
         let pos = pos2(x,y);
         draw(app,vec![Event::PointerMoved(pos)]);
         for pressed in [true,false] {
@@ -830,6 +839,20 @@ fn workspace_interactions() {
     assert_ne!(app.cur.as_deref(), Some(first.as_str()));
     click(&mut app, 96., 245.);
     assert_eq!(app.cur.as_deref(), Some(first.as_str()));
+    // The chat row opens the same action menu at the pointer in either density.
+    let pos = pos2(96., 245.);
+    for pressed in [true, false] {
+        draw(&mut app, vec![Event::PointerButton {
+            pos, pressed, button: PointerButton::Secondary, modifiers: Modifiers::NONE,
+        }]);
+    }
+    for _ in 0..5 { draw(&mut app, vec![]); }
+    let pin = ctx.data(|d| d.get_temp::<Pos2>(Id::unique(("test-target", "Pin")))).expect("chat context menu");
+    click(&mut app, pin.x, pin.y);
+    {
+        let e = app.eng.lock().unwrap();
+        assert!(e.sessions[e.idx(&first).unwrap()].pinned);
+    }
     // An offer opens the office without changing the run, and the toolbar can reopen it.
     {
         let mut e = app.eng.lock().unwrap();
@@ -846,18 +869,28 @@ fn workspace_interactions() {
         s.cfg.target = old;
     }
     click(&mut app, 400., 40.);
-    click(&mut app, 775., 180.);
+    let target = |label: &str| ctx.data(|d| d.get_temp::<Pos2>(Id::unique(("test-target", label))))
+        .unwrap_or_else(|| panic!("Missing control: {label}"));
+    let activate = |app: &mut App, label: &str| {
+        // Layout can change between clicks when a preference changes.
+        for _ in 0..3 { draw(app, vec![]); }
+        let pos = target(label);
+        click(app, pos.x, pos.y);
+    };
+    activate(&mut app, "Watch live");
     assert!(app.chat.office.open, "Watch live opens the office");
-    click(&mut app, 978., 80.);
+    activate(&mut app, "Back to chat");
     assert!(!app.chat.office.open);
-    click(&mut app, 888., 28.);
+    activate(&mut app, "More chat tools");
+    activate(&mut app, "Team office");
     assert!(app.chat.office.open);
-    click(&mut app, 888., 28.);
+    activate(&mut app, "More chat tools");
+    activate(&mut app, "Close team office");
     assert!(!app.chat.office.open);
-    click(&mut app, 830., 28.);
+    activate(&mut app, "Studio");
     assert!(app.chat.studio.open);
     assert!(!app.chat.office.open);
-    click(&mut app, 830., 28.);
+    activate(&mut app, "Studio");
     assert!(!app.chat.studio.open);
     {
         let mut e = app.eng.lock().unwrap();
@@ -870,16 +903,21 @@ fn workspace_interactions() {
         e.set.compact = true;
         e.set.tools_collapsed = true;
     }
-    click(&mut app, 1027., 20.);
+    activate(&mut app, "More chat tools");
+    activate(&mut app, "Save states");
+    assert!(app.chat.more == chat::More::Saves, "pages open inside the same menu");
+    activate(&mut app, "Chat tools");
+    activate(&mut app, "Show toolbar");
     assert!(!app.eng.lock().unwrap().set.tools_collapsed);
-    click(&mut app, 854., 20.);
+    activate(&mut app, "More chat tools");
+    activate(&mut app, "Hide toolbar");
     assert!(app.eng.lock().unwrap().set.tools_collapsed);
     {
         let mut e = app.eng.lock().unwrap();
         e.set.compact = false;
         e.set.tools_collapsed = false;
     }
-    click(&mut app, 1016., 28.);
+    activate(&mut app, "Plan and team");
     assert!(app.eng.lock().unwrap().set.plan_open);
     assert!(app.chat_w < 500.);
     click(&mut app, 81., 690.);
@@ -948,7 +986,7 @@ fn workspace_interactions() {
             vec!["/d".into(), "/c".into(), "echo".into(), "tandem-toast".into()]));
         for _ in 0..5 { draw(&mut app, vec![]); }
         assert!(app.terms.tabs.is_empty());
-        let pos = pos2(708., 162.);
+        let pos = target("Run command");
         draw(&mut app, vec![Event::PointerMoved(pos)]);
         for pressed in [true,false] {
             draw(&mut app, vec![Event::PointerButton { pos, pressed, button:PointerButton::Primary, modifiers:Modifiers::NONE }]);

@@ -226,15 +226,103 @@ fn text(ui: &mut Ui, spans: &[Span], j: LayoutJob, click: &mut Option<Click>) {
     }
 }
 
+// Track a bounded suffix, never a second copy of a streaming response.
+#[derive(Clone, Default)]
+struct Reveal {
+    len: usize,
+    suffix: Vec<u8>,
+    /// Where each batch starts, when it began and how long its wave takes to cross it.
+    batches: std::collections::VecDeque<(usize, f64, f64)>,
+}
+
+impl Reveal {
+    /// With `wave`, words appear one after another at reading rhythm, however unevenly
+    /// the provider sends them. Without it each batch brightens as a whole.
+    fn apply(&mut self, job: &mut LayoutJob, now: f64, duration: f64, wave: bool) -> bool {
+        let text = &job.text;
+        if self.len != text.len() {
+            let fresh = wave && self.len == 0 && text.len() <= 160;
+            if (self.len > 0 || fresh) && text.len() > self.len && text.is_char_boundary(self.len)
+                && text.as_bytes()[..self.len].ends_with(&self.suffix) {
+                let (begin, span) = if wave {
+                    // Queue behind the previous batch, but never fall far behind the reply.
+                    let queued = self.batches.back().map_or(now, |&(_, start, span)| (start + span).clamp(now, now + 0.35));
+                    (queued, ((text.len() - self.len) as f64 * 0.007).min(0.55))
+                } else { (now, 0.) };
+                self.batches.push_back((self.len, begin, span));
+                if self.batches.len() > 24 { self.batches.pop_front(); }
+            } else {
+                self.batches.clear();
+            }
+            self.len = text.len();
+            self.suffix = text.as_bytes()[self.len.saturating_sub(32)..].to_vec();
+        }
+        while self.batches.front().is_some_and(|&(_, start, span)| now - start - span >= duration) {
+            self.batches.pop_front();
+        }
+        if self.batches.is_empty() { return false; }
+        // Keep the entire message selectable. Only the newest runs change ink.
+        let mut pieces = vec![];
+        for (i, &(start, begin, span)) in self.batches.iter().enumerate() {
+            pieces.push((start, begin));
+            if span > 0. {
+                let end = self.batches.get(i + 1).map_or(self.len, |b| b.0);
+                let mut gap = false;
+                for (at, c) in job.text[start..end].char_indices() {
+                    if gap && !c.is_whitespace() { pieces.push((start + at, begin + span * at as f64 / (end - start) as f64)); }
+                    gap = c.is_whitespace();
+                }
+            }
+        }
+        let floor = if wave { 0. } else { 0.65 };
+        for (i, &(start, time)) in pieces.iter().enumerate().rev() {
+            if now - time >= duration { continue; }
+            let amount = emath::easing::cubic_out(((now - time) / duration).clamp(0.,1.) as f32);
+            let start = egui::text::ByteIndex(start);
+            let at = job.sections.partition_point(|s| s.byte_range.end <= start);
+            if at < job.sections.len() && job.sections[at].byte_range.start < start {
+                let mut tail = job.sections[at].clone();
+                tail.leading_space = 0.;
+                tail.byte_range.start = start;
+                job.sections[at].byte_range.end = start;
+                job.sections.insert(at + 1, tail);
+            }
+            let end = egui::text::ByteIndex(pieces.get(i + 1).map_or(self.len, |b| b.0));
+            for section in job.sections[at..].iter_mut().take_while(|s| s.byte_range.start < end) {
+                if section.byte_range.start >= start {
+                    section.format.color = section.format.color.gamma_multiply(floor + (1. - floor) * amount);
+                }
+            }
+        }
+        true
+    }
+}
+
 pub fn show(ui: &mut Ui, t: &Theme, bl: &[Block], col: Color32) -> Option<Click> {
+    show_reply(ui, t, bl, col, false)
+}
+
+pub(super) fn show_reply(ui: &mut Ui, t: &Theme, bl: &[Block], col: Color32, streaming: bool) -> Option<Click> {
     let mut click = None;
     ui.spacing_mut().item_spacing.y = 8.0;
     for (n, b) in bl.iter().enumerate() {
         match b {
-            Block::Para(s) => text(ui, s, job(s, t, 0.0, false, col), &mut click),
+            Block::Para(s) => {
+                let mut j = job(s, t, 0.0, false, col);
+                let id = ui.scope_id().with(("reveal", n));
+                // A paragraph that is no longer the last one still finishes its wave.
+                let unfinished = || t.anim && ui.data(|d| d.get_temp::<Reveal>(id)).is_some_and(|r| !r.batches.is_empty());
+                if ui.cursor().top() <= ui.clip_rect().bottom() && (streaming && n + 1 == bl.len() || unfinished()) {
+                    let now = ui.input(|i| i.time);
+                    if ui.data_mut(|d| d.get_temp_mut_or_default::<Reveal>(id).apply(&mut j, now, t.duration as f64 * 1.7, true)) {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                text(ui, s, j, &mut click);
+            }
             Block::Head(l, s) => {
                 if n > 0 {
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
                 let d = [5.0, 3.5, 2.0, 0.5][(*l as usize - 1).min(3)];
                 text(ui, s, job(s, t, d, true, col), &mut click);
@@ -260,11 +348,11 @@ pub fn show(ui: &mut Ui, t: &Theme, bl: &[Block], col: Color32) -> Option<Click>
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(if *depth > 0 { 4.0 } else { 2.0 });
-                    let (r, _) = ui.allocate_exact_size(vec2(22.0, t.size * 1.5), Sense::hover());
+                    ui.add_space(if *depth > 0 { 4. } else { 0. });
+                    let (r, _) = ui.allocate_exact_size(vec2(24.0, t.size * 1.5), Sense::hover());
                     ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, marker, t.f(-0.5), t.muted);
                     ui.vertical(|ui| {
-                        if let Some(c) = show(ui, t, blocks, col) {
+                        if let Some(c) = show_reply(ui, t, blocks, col, streaming && n + 1 == bl.len()) {
                             click = Some(c);
                         }
                     });
@@ -277,9 +365,9 @@ pub fn show(ui: &mut Ui, t: &Theme, bl: &[Block], col: Color32) -> Option<Click>
             Block::Quote(q) => {
                 let r = ui
                     .horizontal_top(|ui| {
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
                         ui.vertical(|ui| {
-                            if let Some(c) = show(ui, t, q, t.muted) {
+                            if let Some(c) = show_reply(ui, t, q, t.muted, streaming && n + 1 == bl.len()) {
                                 click = Some(c);
                             }
                         });
@@ -326,7 +414,7 @@ fn table(ui: &mut Ui, t: &Theme, rows: &[Vec<Vec<Span>>], col: Color32, click: &
         }
     }
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(gap, 5.0);
+        ui.spacing_mut().item_spacing = vec2(gap, 4.0);
         for (i, row) in rows.iter().enumerate() {
             if stacked && i == 0 && rows.len() > 1 {
                 continue;
@@ -359,11 +447,11 @@ fn table(ui: &mut Ui, t: &Theme, rows: &[Vec<Vec<Span>>], col: Color32, click: &
             ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, line));
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 }
 
 pub fn code(ui: &mut Ui, t: &Theme, lang: &str, c: &str) {
-    Frame::new().fill(t.code_block).stroke(Stroke::new(t.border, t.line)).corner_radius(t.r()).inner_margin(Margin { left: 12, right: 6, top: 4, bottom: 10 }).show(ui, |ui| {
+    Frame::new().fill(t.code_block).stroke(Stroke::new(t.border, t.line)).corner_radius(t.r()).inner_margin(Margin { left: 12, right: 4, top: 4, bottom: 8 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
             if icon(ui, t, ic::COPY, "Copy code").clicked() {
@@ -412,7 +500,25 @@ impl egui::cache::ComputerMut<(&str, &str, u64), LayoutJob> for Hl {
                 Some(Ok(parts)) => {
                     for (s, p) in parts {
                         let f = s.foreground;
-                        j.append(p, 0.0, TextFormat::simple(font.clone(), Color32::from_rgb(f.r, f.g, f.b)));
+                        let ink = if key >> 16 == 254 {
+                            // Map base16 Ocean literals, functions and comments to Resend.
+                            match [f.r, f.g, f.b] {
+                                [163,190,140] | [208,135,112] | [143,161,179] => Color32::from_rgb(146,129,247),
+                                [101,115,126] => Color32::from_rgb(161,164,165),
+                                _ => Color32::from_gray(240),
+                            }
+                        } else if key >> 16 == 253 {
+                            // Halo reads code by brightness: names shine, comments step back.
+                            Color32::from_gray(match [f.r, f.g, f.b] {
+                                [101,115,126] => 126,
+                                [180,142,173] => 158,
+                                [163,190,140] => 184,
+                                [143,161,179] => 255,
+                                [235,203,139] | [208,135,112] => 236,
+                                _ => 212,
+                            })
+                        } else { Color32::from_rgb(f.r, f.g, f.b) };
+                        j.append(p, 0.0, TextFormat::simple(font.clone(), ink));
                     }
                 }
                 _ => j.append(line, 0.0, TextFormat::simple(font.clone(), base)),
@@ -504,4 +610,38 @@ fn svg_picture(ui: &Ui, src: &str) -> Option<TextureHandle> {
     let tex = crate::svg::render(src.as_bytes(), 1600.0).ok().map(|c| ui.ctx().load_texture(format!("svg {}", h.finish()), c, TextureOptions::LINEAR));
     ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
     tex
+}
+
+#[test]
+fn streaming_changes_ink_only_until_the_last_batch_settles() {
+    let mut reveal = Reveal::default();
+    let job = |s: &str| LayoutJob::simple(s.into(), FontId::default(), Color32::WHITE, 200.);
+    assert!(!reveal.apply(&mut job("hi"), 0., 0.15, false));
+    assert!(reveal.apply(&mut job("hi ✨"), 0.1, 0.15, false));
+    let mut j = job("hi ✨ there");
+    assert!(reveal.apply(&mut j, 0.15, 0.15, false));
+    assert_eq!(j.sections.len(), 3);
+    assert_eq!(j.sections[0].format.color, Color32::WHITE);
+    assert_eq!(&j.text[j.sections[1].byte_range.start.0..j.sections[1].byte_range.end.0], " ✨");
+    assert!(j.sections[1].format.color.a() > j.sections[2].format.color.a());
+    assert!(!reveal.apply(&mut job("hi ✨ there"), 0.31, 0.15, false));
+    assert!(!reveal.apply(&mut job("new"), 0.32, 0.15, false));
+}
+
+#[test]
+fn a_burst_of_text_appears_word_by_word_and_settles() {
+    let mut reveal = Reveal::default();
+    let line = "one two three four five six";
+    let job = |s: &str| LayoutJob::simple(s.into(), FontId::default(), Color32::WHITE, 200.);
+    assert!(reveal.apply(&mut job("one"), 0., 0.2, true));
+    let mut j = job(line);
+    assert!(reveal.apply(&mut j, 0.1, 0.2, true));
+    assert_eq!(j.text, line);
+    let mut j = job(line);
+    assert!(reveal.apply(&mut j, 0.25, 0.2, true));
+    let ink: Vec<u8> = j.sections.iter().map(|s| s.format.color.a()).collect();
+    assert!(ink.len() > 4 && ink.windows(2).all(|w| w[0] >= w[1]) && ink[0] > ink[ink.len() - 1], "{ink:?}");
+    let mut j = job(line);
+    assert!(!reveal.apply(&mut j, 0.7, 0.2, true));
+    assert_eq!(j.sections.len(), 1);
 }

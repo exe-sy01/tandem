@@ -208,13 +208,17 @@ fn nav_button(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, hint: &str, sele
     let (rect, r) = ui.allocate_exact_size(vec2(width, if primary || slim { 38. } else { 34. }), Sense::click());
     let hover = anim(ui, t, r.id, r.hovered() || r.has_focus());
     let pressed = anim(ui, t, r.id.with("press"), r.is_pointer_button_down_on());
-    let fill = if primary {
+    let fill = if primary && t.outlined {
+        theme::mix(t.button, t.hover(), hover)
+    } else if primary {
         theme::mix(t.actions, Color32::WHITE, hover * 0.14)
     } else {
         let active = anim(ui, t, r.id.with("selected"), selected);
-        theme::mix(theme::mix(t.panel, t.raised, hover), t.hover(), active)
+        theme::mix(theme::mix(t.panel, t.hover(), hover), t.active_nav, active)
     };
-    let ink = if primary {
+    let ink = if primary && t.outlined {
+        t.actions
+    } else if primary {
         t.on(fill)
     } else if selected {
         t.accent
@@ -223,11 +227,16 @@ fn nav_button(ui: &mut Ui, t: &Theme, glyph: &str, label: &str, hint: &str, sele
     };
     let p = ui.painter();
     let center = rect.center();
-    p.rect_filled(rect.shrink(pressed * 1.35), t.r(), fill);
-    if r.has_focus() {
-        p.rect_stroke(rect.expand(1.5), t.r(), Stroke::new(1., t.accent), StrokeKind::Outside);
+    let face = rect.shrink(pressed * 1.35);
+    if primary && t.outlined {
+        p.rect(face, t.r_small(), fill, Stroke::new(1., theme::mix(t.line, t.muted, hover)), StrokeKind::Inside);
+    } else {
+        p.rect_filled(face, t.r(), fill);
     }
-    let x = if slim { center.x } else { rect.left() + 19. };
+    if r.has_focus() {
+        p.rect_stroke(rect.expand(1.5), t.r(), Stroke::new(2., t.focus), StrokeKind::Outside);
+    }
+    let x = if slim { center.x } else { rect.left() + 19. + if t.anim { 2. * (hover - pressed) } else { 0. } };
     p.text(pos2(x, center.y), Align2::CENTER_CENTER, glyph, FontId::proportional(18. - pressed), ink);
     if !slim {
         p.text(rect.left_center() + vec2(38., 0.), Align2::LEFT_CENTER, label, if primary { t.b(0.) } else { t.f(-0.5) }, ink);
@@ -247,7 +256,7 @@ impl App {
 
     pub(super) fn navigation(&mut self, ui: &mut Ui, e: &mut Engine, expanded: bool, narrow: bool) {
         let t = self.t;
-        ui.spacing_mut().item_spacing.y = if t.compact { 1. } else { 3. };
+        ui.spacing_mut().item_spacing.y = 4.;
         let reveal = |e: &mut Engine| {
             if narrow {
                 e.set.dock_open = false;
@@ -256,7 +265,7 @@ impl App {
         };
         if expanded {
             ui.horizontal(|ui| {
-                ui.add_space(3.);
+                ui.add_space(4.);
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(29.), Sense::hover());
                 brand(ui, r, t.accent);
                 ui.label(strong("Tandem", &t, if t.compact { 1. } else { 4. }));
@@ -276,7 +285,7 @@ impl App {
                     self.page = Page::Chat;
                 }
             });
-            ui.add_space(10.);
+            ui.add_space(8.);
         }
         if nav_button(ui, &t, ic::PLUS, "New chat", "Ctrl+N", false, true).clicked() {
             self.new_open = true;
@@ -297,10 +306,10 @@ impl App {
             |ui| {
                 ui.separator();
                 if tools_heading {
-                    ui.add_space(5.);
+                    ui.add_space(4.);
                     ui.label(RichText::new("   TOOLS").font(t.b(-3.)).color(t.muted));
                 }
-                ui.add_space(3.);
+                ui.add_space(4.);
                 if nav_button(ui, &t, ic::STACK, "Workflow", "", self.workflow && expanded, false).clicked() {
                     self.workflow = !(self.workflow && expanded);
                     self.page = Page::Chat;
@@ -345,7 +354,7 @@ impl App {
             },
         );
         if expanded {
-            ui.add_space(6.);
+            ui.add_space(4.);
             if self.workflow {
                 self.workflow_sidebar(ui, e);
             } else {
@@ -364,10 +373,10 @@ impl App {
             .fill(theme::mix(t.panel, t.raised, 0.47 + k * 0.46))
             .stroke(Stroke::new(1., theme::mix(t.line, t.accent, k * 0.8)))
             .corner_radius(t.r())
-            .inner_margin(Margin::symmetric(9, 3))
+            .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.spacing_mut().item_spacing.x = 4.;
                     ui.label(txt(ic::MAGNIFYING_GLASS, &t, 2., theme::mix(t.muted, t.accent, k)));
                     let w = (ui.available_width() - (t.size * 3.6).max(46.)).max(30.);
                     let r = ui.add(
@@ -376,6 +385,8 @@ impl App {
                             .hint_text("Search chats")
                             .font(t.f(-0.5))
                             .frame(Frame::NONE)
+                            .align(Align2::LEFT_CENTER)
+                            .min_size(vec2(0., ui.spacing().interact_size.y))
                             .desired_width(w),
                     );
                     if std::mem::take(&mut self.search_focus) {
@@ -400,47 +411,47 @@ impl App {
             self.server = None;
             self.index.update(e, &self.search, &self.hits, &None, self.show_archived);
         }
-        ui.add_space(11.);
+        ui.add_space(12.);
         let searching = !self.search.trim().is_empty();
         let mut pick = None;
         let mut act: Option<(usize, &str)> = None;
         if searching || self.index.projects.len() > 1 || self.server.is_some() {
             ui.horizontal(|ui| {
-                ui.add_space(3.);
+                ui.add_space(4.);
                 ui.label(strong(if searching { "Search results" } else { "Chats" }, &t, 0.));
                 if !searching {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let r = icon_on(ui, &t, ic::FUNNEL, "Filter by project", self.server.is_some());
-                        Popup::menu(&r).show(|ui| {
-                            ui.set_width(245.);
+                        Popup::menu(&r).show(|ui| menu_body(ui, 288., |ui| {
                             if menu_item(ui, &t, ic::CHATS, "All projects") {
                                 self.server = None;
                             }
                             ui.separator();
-                            ScrollArea::vertical().max_height(330.).show(ui, |ui| {
-                                for (key, i) in &self.index.projects {
-                                    let s = &e.sessions[*i];
-                                    if choice(ui, &t, self.server.as_ref() == Some(key), &util::place(&s.cwd), &s.cwd, t.accent) {
-                                        self.server = Some(key.clone());
-                                        if !self
-                                            .cur
-                                            .as_ref()
-                                            .and_then(|id| e.idx(id))
-                                            .is_some_and(|n| guild::server_of(&e.sessions[n].cwd) == *key)
-                                        {
-                                            pick = Some(s.id.clone());
-                                        }
-                                        ui.close();
+                            for (key, i) in &self.index.projects {
+                                let s = &e.sessions[*i];
+                                if choice(ui, &t, self.server.as_ref() == Some(key), &util::place(&s.cwd), &s.cwd, t.accent) {
+                                    self.server = Some(key.clone());
+                                    if !self
+                                        .cur
+                                        .as_ref()
+                                        .and_then(|id| e.idx(id))
+                                        .is_some_and(|n| guild::server_of(&e.sessions[n].cwd) == *key)
+                                    {
+                                        pick = Some(s.id.clone());
                                     }
+                                    ui.close();
                                 }
-                            });
-                        });
+                            }
+                        }));
                     });
                 }
             });
         }
         ScrollArea::vertical().id_salt("sessions").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.;
+            ui.spacing_mut().item_spacing.y = if t.halo { 2. } else { 4. };
+            let origin = ui.cursor().top();
+            let highlight = ui.painter().add(Shape::Noop);
+            let mut selected = None;
             if self.index.groups.is_empty() && (!e.sessions.is_empty() || searching) {
                 let (a, b) = if searching {
                     ("No matches", "Try a title, folder or message")
@@ -464,7 +475,7 @@ impl App {
                         e.set.save();
                     }
                 }
-                if selected_group && !state.is_open() { ui.add_space(6.); }
+                if selected_group && !state.is_open() { ui.add_space(4.); }
                 let open = state.openness(ui.ctx());
                 if ui.is_rect_visible(rect) {
                     let ink = theme::mix(t.muted, t.text, anim(ui, &t, key, r.hovered() || r.has_focus()));
@@ -475,6 +486,7 @@ impl App {
                     let c = rect.right_center() - vec2(14., 0.);
                     let rot = emath::Rot2::from_angle(open * std::f32::consts::FRAC_PI_2);
                     p.line(vec![c + rot * vec2(-2., -4.), c + rot * vec2(2., 0.), c + rot * vec2(-2., 4.)], Stroke::new(1.3, ink));
+                    focus_ring(ui, &t, &r);
                     r.widget_info(|| WidgetInfo::selected(Role::Button, true, state.is_open(), &group.title));
                     if group.key.starts_with("folder:") {
                         r.on_hover_text(&e.sessions[group.rows[0]].cwd);
@@ -498,12 +510,16 @@ impl App {
                         let on = self.cur.as_deref() == Some(&s.id) && self.page == Page::Chat;
                         let (rect, _) =
                             ui.allocate_exact_size(vec2(ui.available_width(), if t.compact { (t.row_height - 6.).max(26.) } else { t.row_height }), Sense::hover());
-                        if on { ui.add_space(t.nav_gap * if t.compact { 0.6 } else { 1. }); }
+                        if on {
+                            selected = Some((rect, Id::unique(("chat-row", &s.id))));
+                            if t.nav_gap > 0. { ui.add_space(t.nav_gap); }
+                        }
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
                         let r = ui.interact(rect, key.with(&s.id), Sense::click());
                         chat_row(ui, &t, s, &r, on);
+                        focus_ring(ui, &t, &r);
                         r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &s.title));
                         if r.clicked() {
                             pick = Some(s.id.clone());
@@ -519,7 +535,7 @@ impl App {
                                 ui.add(Label::new(txt(&s.preview, &t, -1., t.text)).wrap());
                             }
                         })
-                        .context_menu(|ui| {
+                        .context_menu(|ui| menu_body(ui, 240., |ui| {
                             for (g, l, k) in [
                                 (ic::PENCIL_SIMPLE, "Rename", "rename"),
                                 (ic::PUSH_PIN, if s.pinned { "Unpin" } else { "Pin" }, "pin"),
@@ -533,13 +549,17 @@ impl App {
                             if menu_item_c(ui, &t, ic::TRASH, "Delete", t.bad) {
                                 act = Some((i, "delete"));
                             }
-                        });
+                        }));
                     }
                 });
             }
+            if let Some((row, key)) = selected {
+                let row = motion::glide(ui, &t, ui.scope_id().with("highlight"), key, row, origin);
+                ui.painter().set(highlight, Shape::rect_filled(row, t.r_small(), t.active_nav));
+            }
             let n = self.index.archived;
             if n > 0 && !searching {
-                ui.add_space(10.);
+                ui.add_space(8.);
                 let l = if self.show_archived { "Hide archived".to_owned() } else { format!("Show archived ({n})") };
                 if ui.add(Button::new(txt(l, &t, -2., t.muted)).fill(Color32::TRANSPARENT)).clicked() {
                     self.show_archived ^= true;
@@ -597,32 +617,26 @@ fn chat_row(ui: &Ui, t: &Theme, s: &Session, r: &Response, on: bool) {
     let p = ui.painter();
     let hover = anim(ui, t, r.id, r.hovered() || r.has_focus());
     let selected = anim(ui, t, r.id.with("active"), on);
-    let bg = theme::mix(t.panel, t.raised, hover * 0.85);
-    p.rect_filled(rect, t.r_small(), theme::mix(bg, t.active_nav, selected));
+    p.rect_filled(rect, t.r_small(), t.hover().gamma_multiply(hover * 0.85 * (1. - selected)));
+    // The gutter only speaks up when a chat needs attention, so quiet chats stay plain text.
     let mark = rect.left_center() + vec2(17., 0.);
-    p.text(mark, Align2::CENTER_CENTER, ic::CHAT_CIRCLE, t.f(0.), theme::mix(t.muted, t.text, selected));
-    if selected > 0.0 {
-        p.circle_filled(mark, 2.0 * selected, t.accent);
+    if selected > 0. && !t.halo {
+        let rail = Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(2., rect.height() * 0.5 * selected));
+        p.rect_filled(rail, 1., t.accent.gamma_multiply(selected));
     }
     let c = rect.right_center() - vec2(11., 0.);
-    let mut right = c.x;
+    let busy = Agent::ALL.into_iter().filter(|a| s.busy(*a)).count();
     if !s.approvals.is_empty() || !s.work.session_proposals.is_empty() {
-        p.text(c, Align2::RIGHT_CENTER, ic::HAND_PALM, FontId::proportional(16.), t.warn);
-        right -= 18.;
-    } else if s.any_busy() {
-        for a in Agent::ALL.into_iter().filter(|a| s.busy(*a)).take(3) {
-            dot(ui, t, pos2(right - 4., c.y), t.agent(a), true);
-            right -= 12.;
-        }
+        p.text(mark, Align2::CENTER_CENTER, ic::HAND_PALM, FontId::proportional(15.), t.warn);
+    } else if let Some(a) = Agent::ALL.into_iter().find(|a| s.busy(*a)) {
+        dot(ui, t, mark, t.agent(a), true);
     } else if s.unread && !on {
-        p.circle_filled(c - vec2(4., 0.), 3.5, t.accent);
-        right -= 12.;
+        p.circle_filled(mark, 3.5, t.accent);
     } else if !s.draft.trim().is_empty() && !on {
-        p.text(c, Align2::RIGHT_CENTER, ic::PENCIL_SIMPLE, FontId::proportional(14.), t.muted);
-        right -= 16.;
-    } else {
-        right = p.text(c, Align2::RIGHT_CENTER, util::ago(s.updated), t.f(-3.), t.muted).left();
+        p.text(mark, Align2::CENTER_CENTER, ic::PENCIL_SIMPLE, FontId::proportional(13.), t.muted);
     }
+    let note = if busy > 1 { format!("{busy} agents") } else { util::ago(s.updated) };
+    let right = p.text(c, Align2::RIGHT_CENTER, note, t.f(-3.), t.muted).left();
     let x = rect.left() + 33.;
     let ink = if on || s.unread { t.text } else { theme::mix(t.muted, t.text, 0.56 + hover * 0.44) };
     clipped(ui, &s.title, pos2(x, c.y), right - x - 7., if on || s.unread { t.b(-0.5) } else { t.f(-0.5) }, ink);
@@ -651,11 +665,13 @@ pub(super) fn start_actions(ui: &mut Ui, t: &Theme) -> (Option<String>, bool) {
                 FontId::proportional(21. + k),
                 ink,
             );
+            motion::catch(ui, t, rect, t.radius);
             let x = if small { 36. } else { 49. };
             clipped(ui, title, rect.left_center() + vec2(x, if small { 0. } else { -10. }), w - x - 6., t.b(0.), ink);
             if !small {
                 clipped(ui, hint, rect.left_center() + vec2(x, 10.), w - x - 6., t.f(-1.5), t.muted);
             }
+            focus_ring(ui, t, &r);
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, title));
             if r.clicked() {
                 if project {

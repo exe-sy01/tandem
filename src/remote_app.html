@@ -7,164 +7,172 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tandem">
-<meta name="theme-color" content="#14151b">
+<meta name="theme-color" content="#000000">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:">
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Tandem</title>
 <style>
-:root{--bg:#14151b;--panel:#101116;--raised:#202129;--line:#33353f;--text:#f1f1f6;--muted:#a1a4b5;--accent:#b4a6ff;--good:#77d6aa;--bad:#ff8f98;--r:14px;
+@font-face{font-family:Inter;src:url(/fonts/inter.ttf);font-weight:100 900;font-display:swap}
+@font-face{font-family:"Commit Mono";src:url(/fonts/commit.ttf);font-display:swap}
+:root{--bg:#000000;--panel:#000000;--raised:#181818;--line:#292d30;--text:#f0f0f0;--muted:#a1a4a5;--accent:#ffffff;--good:#d7d7d7;--bad:#ff8f98;--r:6px;
 --top:env(safe-area-inset-top);--bot:env(safe-area-inset-bottom)}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;color-scheme:dark;height:100%;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-text-size-adjust:100%}
-button{font:inherit;color:inherit;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:9px 14px;cursor:pointer}
-button.primary{background:var(--accent);border-color:var(--accent);color:var(--panel);font-weight:600}
+html,body{margin:0;color-scheme:dark;height:100%;background:var(--bg);color:var(--text);font:16px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-text-size-adjust:100%}
+button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:8px 12px;cursor:pointer}
+button.primary{color:var(--accent);font-weight:600}
+button:enabled:active{background:var(--raised)}
+@media(hover:hover) and (pointer:fine){
+  button:enabled:hover{border-color:var(--muted)}
+  button.ghost:enabled:hover,button.primary:enabled:hover,.chat:hover,.sheet button.opt:hover,.member:hover{background:var(--raised)}
+}
 button.ghost{background:none;border-color:transparent}
 button:disabled{opacity:.45}
-input,textarea{font:inherit;color:var(--text);background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:10px 12px;width:100%;outline:none}
+input,textarea{min-height:44px;font:inherit;color:var(--text);background:var(--raised);border:1px solid var(--line);border-radius:var(--r);padding:8px 12px;width:100%;outline:none}
 input:focus,textarea:focus{border-color:var(--accent)}
 .screen{position:fixed;inset:0;display:flex;flex-direction:column;min-width:0}
 .screen *,.sheet *{min-width:0;overflow-wrap:anywhere}
 .screen>*,.sheet .in{width:100%}
 .screen>.fab{width:auto}
-.screen>header,.screen>footer{padding-left:max(14px,env(safe-area-inset-left));padding-right:max(14px,env(safe-area-inset-right))}
+.screen>header,.screen>footer{padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right))}
 svg{display:block;flex:none}
-button{touch-action:manipulation}
-button.square{width:42px;height:42px;display:grid;place-items:center;padding:0;flex:none;border-radius:14px}
+.screen button,.sheet button,button{min-width:44px;min-height:44px;touch-action:manipulation}
+button.square{width:44px;height:44px;display:grid;place-items:center;padding:0;flex:none;border-radius:var(--r)}
 header h1,.m .who{letter-spacing:-.015em}
-header .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;letter-spacing:0}
-#list h1{display:flex;align-items:center;gap:10px;font-size:20px}
+header .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px;letter-spacing:0}
+#list h1{display:flex;align-items:center;gap:8px;font-size:20px}
 #list h1 img{width:30px;height:30px;border-radius:9px}
 #searchbox{padding:12px 16px 4px;max-width:760px;align-self:center}
-#search{border-radius:14px;background:var(--panel)}
+#search{border-radius:var(--r);background:var(--panel)}
 #chats,.msgs,footer .compose,.status{max-width:760px;margin-inline:auto}
-.group{display:flex;align-items:center;gap:7px}
+.group{display:flex;align-items:center;gap:8px}
 .group:before{content:"";width:12px;height:9px;flex:none;border:1.5px solid var(--muted);border-radius:3px}
 .chat .t{font-weight:550}
 .chat .p{margin-top:4px}
 .chat small{flex:none}
 #stop{color:var(--bad);font-size:14px;padding:8px 12px}
 #tscroll{position:relative;scrollbar-gutter:stable;overscroll-behavior-y:contain}
-#jump{position:absolute;bottom:calc(100% + 12px);left:50%;transform:translateX(-50%);border-radius:30px;padding:8px 14px;box-shadow:0 3px 14px #0005;display:flex;align-items:center;gap:7px;font-size:13px}
+#jump{position:absolute;bottom:calc(100% + 12px);left:50%;transform:translateX(-50%);border-radius:30px;padding:8px 12px;display:flex;align-items:center;gap:8px;font-size:13px}
 #jump:active{transform:translateX(-50%) scale(.96)}
 .hidden{display:none!important}
-header{padding:calc(var(--top) + 10px) 14px 10px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
+header{padding:calc(var(--top) + 8px) 12px 8px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
 header h1{font-size:17px;margin:0;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 header .sub{font-size:12px;color:var(--muted);font-weight:400;display:block}
-.back{font-size:22px;padding:2px 10px 4px;border:none;background:none}
+.back{font-size:22px;padding:4px 8px 4px;border:none;background:none}
 .scroll{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
 /* pairing */
+#pair{overflow-y:auto}
 .pair{padding:calc(var(--top) + 48px) 24px 24px;max-width:420px;margin:0 auto;width:100%}
-.pair h2{margin:18px 0 6px;font-size:24px}
+.pair h2{margin:16px 0 4px;font-size:24px}
 .pair p{color:var(--muted);margin:0 0 20px}
 .pair input{font-size:28px;letter-spacing:8px;text-align:center;margin-bottom:12px}
 .pair .err{color:var(--bad);min-height:1.4em;margin-bottom:8px}
 .logo{width:64px;height:64px;border-radius:16px}
 /* chat list */
-.group{padding:16px 16px 6px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
-.chat{display:flex;gap:12px;align-items:center;padding:11px 16px;border-bottom:1px solid var(--raised)}
+.group{padding:16px 16px 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.chat{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--raised)}
 #chats{padding-bottom:calc(var(--bot) + 96px)}
 .chat:active{background:var(--raised)}
 .chat .main{flex:1;min-width:0}
 .chat .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .chat.unread .t{font-weight:700}
 .chat .p{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.badge{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--accent);color:var(--panel);flex:none}
+.badge{font-size:12px;padding:4px 8px;border-radius:99px;background:var(--accent);color:var(--panel);flex:none}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--good);flex:none;}
 @keyframes pulse{50%{opacity:.35}}
-.fab{position:fixed;right:18px;bottom:calc(var(--bot) + 18px);border-radius:99px;padding:13px 20px;box-shadow:0 6px 20px #0008}
-.offline{background:#442530;color:#ffdce0;text-align:center;font-size:13px;padding:5px;flex:none}
+.fab{position:fixed;right:16px;bottom:calc(var(--bot) + 16px);border-radius:99px;padding:12px 20px}
+.offline{background:#442530;color:#ffdce0;text-align:center;font-size:13px;padding:4px;flex:none}
 /* transcript */
-.msgs{padding:18px max(16px,env(safe-area-inset-right)) 4px max(16px,env(safe-area-inset-left));line-height:1.55}
+.msgs{padding:16px max(16px,env(safe-area-inset-right)) 4px max(16px,env(safe-area-inset-left));line-height:1.55}
 .person{color:var(--c);display:flex;align-items:center;gap:8px}
-.avatar{width:28px;height:28px;border-radius:10px;background:var(--raised);background:color-mix(in srgb,var(--c) 14%,var(--panel));display:inline-grid;place-items:center;color:var(--c);flex:none;font-weight:650;font-size:14px}
-.who time{color:var(--muted);margin-left:auto;font-weight:400;font-size:11px;flex:none}
+.avatar{width:28px;height:28px;border-radius:var(--r);background:var(--raised);background:color-mix(in srgb,var(--c) 14%,var(--panel));display:inline-grid;place-items:center;color:var(--c);flex:none;font-weight:650;font-size:14px}
+.who time{color:var(--muted);margin-left:auto;font-weight:400;font-size:12px;flex:none}
 .who small{font-size:12px;max-width:100%}
 .skills{margin-top:8px;font-size:12px;color:var(--muted)}
-.picture{display:block;width:100%;background:var(--panel);padding:0;border-radius:14px;text-align:left;overflow:hidden;margin-top:8px;position:relative}
+.picture{display:block;width:100%;background:var(--panel);padding:0;border-radius:var(--r);text-align:left;overflow:hidden;margin-top:8px;position:relative}
 .picture img{display:block;width:100%;height:auto;max-height:50vh;object-fit:contain;aspect-ratio:auto 16/9}
-.picture .caption{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;font-size:13px;font-weight:550}
+.picture .caption{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;font-size:13px;font-weight:550}
 .picture .caption svg{color:var(--accent)}
 .picture:disabled{opacity:.8}
 .picture:disabled .caption:after{content:"Loading…";color:var(--muted)}
-.viewer{position:fixed;inset:0;margin:0;background:#08090d;color:var(--text);border:0;max-width:none;max-height:none;width:100%;height:100%;padding:0}
+.viewer{position:fixed;inset:0;margin:0;background:#080808;color:var(--text);border:0;max-width:none;max-height:none;width:100%;height:100%;padding:0}
 .viewer[open]{display:flex;flex-direction:column}
 .viewer header{padding-inline:max(12px,env(safe-area-inset-left)) max(12px,env(safe-area-inset-right))}
 #canvas{flex:1;min-height:0;display:flex;overflow:auto;padding-bottom:var(--bot)}
 #canvas img{margin:auto;max-height:100%;max-width:100%;object-fit:contain;flex:none;cursor:zoom-in}
 #canvas.zoom img{max-width:none;max-height:none;cursor:zoom-out}
 #large{display:block}
-.viewer::backdrop{background:#08090d}
+.viewer::backdrop{background:#080808}
 .m{margin:0 0 20px;max-width:100%}
-.m .who{font-size:14px;font-weight:600;margin:0 0 6px 2px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.m .who{font-size:14px;font-weight:600;margin:0 0 4px 4px;display:flex;gap:4px;align-items:center;flex-wrap:wrap}
 .m .who small{color:var(--muted);font-weight:400}
-.m .body{border-radius:var(--r);padding:2px;overflow-wrap:anywhere}
+.m .body{border-radius:var(--r);padding:4px;overflow-wrap:anywhere}
 .m.user{margin-left:10%}
 .m.user .who{justify-content:flex-end}
-.m.user .body{background:#28263a;padding:12px 14px;border-radius:18px 5px 18px 18px}
+.m.user .body{background:var(--panel);border:1px solid var(--line);padding:12px;border-radius:16px}
 .m.live .who:after{content:"";width:7px;height:7px;border-radius:50%;background:var(--c)}
 .body p{margin:0 0 .6em}.body p:last-child{margin:0}
-.body pre{background:var(--panel);border-radius:8px;padding:9px;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;font-size:13px;margin:.5em 0}
-.body table{border-collapse:collapse;table-layout:fixed;width:100%;font-size:14px;margin:10px 0}
-.body :is(td,th){border:1px solid var(--line);padding:6px;text-align:left;vertical-align:top}
+.body pre{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;font-size:13px;margin:.5em 0}
+.body table{border-collapse:collapse;table-layout:fixed;width:100%;font-size:14px;margin:8px 0}
+.body :is(td,th){border:1px solid var(--line);padding:4px;text-align:left;vertical-align:top}
 .body th{background:var(--raised)}
-.body dl{border:1px solid var(--line);border-radius:12px;padding:10px;margin:10px 0;font-size:14px}
+.body dl{border:1px solid var(--line);border-radius:12px;padding:8px;margin:8px 0;font-size:14px}
 .body dt{font-weight:600;color:var(--muted);font-size:12px}
-.body dd{margin:0 0 5px}
-.body code{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.body :not(pre)>code{background:var(--panel);padding:1px 5px;border-radius:5px}
+.body dd{margin:0 0 4px}
+.body code{font:13px/1.4 "Commit Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.body :not(pre)>code{color:#9281f7;background:var(--panel);padding:4px 4px;border-radius:5px}
 .body ul,.body ol{margin:.3em 0 .6em;padding-left:1.3em}
 .body h1,.body h2,.body h3{font-size:1.05em;margin:.6em 0 .3em}
 .body a{color:var(--accent)}
-.body blockquote{margin:.4em 0;padding-left:10px;border-left:3px solid var(--line);color:var(--muted)}
-.tool{font-size:13px;color:var(--muted);padding:3px 4px 3px 10px;display:flex;gap:8px;align-items:baseline}
+.body blockquote{margin:.4em 0;padding-left:8px;border-left:3px solid var(--line);color:var(--muted)}
+.tool{font-size:13px;color:var(--muted);padding:4px 4px 4px 8px;display:flex;gap:8px;align-items:baseline}
 .tool>span:last-child{flex:1}
 .tool .s{flex:none;width:14px;text-align:center}
 .tool .s.running{color:var(--good)}.tool .s.failed{color:var(--bad)}
 .tool .d{color:var(--good)}.tool .r{color:var(--bad)}
-.tools{margin:0 0 10px}
-.tools summary{list-style:none;font-size:13px;color:var(--muted);padding:3px 4px 3px 10px;cursor:pointer}
+.tools{margin:0 0 8px}
+.tools summary{list-style:none;font-size:13px;color:var(--muted);padding:4px 4px 4px 8px;cursor:pointer}
 .tools summary::-webkit-details-marker{display:none}
-.notice{font-size:13px;color:var(--muted);text-align:center;margin:8px 10px 14px}
+.notice{font-size:13px;color:var(--muted);text-align:center;margin:8px 8px 12px}
 .notice.err{color:var(--bad)}
-.card{border:1px solid var(--accent);background:#201f2d;border-radius:var(--r);padding:12px;margin:0 0 12px}
-.card h3{margin:0 0 6px;font-size:15px}
-.card .q{margin:10px 0 6px}
-.card .opts{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
-.card .opts button{border-radius:99px;padding:6px 12px;font-size:14px}
+.card{border:1px solid var(--line);background:var(--panel);border-radius:16px;padding:12px;margin:0 0 12px}
+.card h3{margin:0 0 4px;font-size:15px}
+.card .q{margin:8px 0 4px}
+.card .opts{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0}
+.card .opts button{border-radius:99px;padding:4px 12px;font-size:14px}
 .card .opts button.on{background:var(--accent);border-color:var(--accent);color:var(--panel)}
 .card.ask{padding:16px}
-.ask .nav{display:flex;align-items:center;gap:8px;margin:10px 0 12px}
-.ask .dots{display:flex;gap:5px;flex:1;flex-wrap:wrap}
+.ask .nav{display:flex;align-items:center;gap:8px;margin:8px 0 12px}
+.ask .dots{display:flex;gap:4px;flex:1;flex-wrap:wrap}
 .ask .dots i{width:7px;height:7px;border-radius:4px;background:var(--line)}
-.ask .dots i.done{background:#756aa6}
+.ask .dots i.done{background:#a1a4a5}
 .ask .dots i.at{width:20px;background:var(--accent)}
 .ask .nav span{color:var(--muted);font-size:13px}
-.ask .nav button{width:36px;height:36px;padding:0;font-size:18px;line-height:1}
+.ask .nav button{width:44px;height:44px;padding:0;font-size:18px;line-height:1}
 .ask .nav button:disabled{opacity:.3}
-.ask .qt{font-size:17px;font-weight:600;margin:4px 0 2px;line-height:1.3}
+.ask .qt{font-size:17px;font-weight:600;margin:4px 0 4px;line-height:1.3}
 .ask .sub{color:var(--muted);font-size:13px}
-.ask .list{display:flex;flex-direction:column;gap:8px;margin:12px 0 10px}
-.ask .opt{display:flex;gap:12px;align-items:flex-start;text-align:left;padding:12px 14px;border-radius:10px;width:100%}
-.ask .opt .n{flex:none;width:24px;height:24px;border-radius:12px;background:#ffffff14;color:var(--muted);font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:1px}
+.ask .list{display:flex;flex-direction:column;gap:8px;margin:12px 0 8px}
+.ask .opt{display:flex;gap:12px;align-items:flex-start;text-align:left;padding:12px;border-radius:var(--r);width:100%}
+.ask .opt .n{flex:none;width:24px;height:24px;border-radius:12px;background:#ffffff14;color:var(--muted);font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:4px}
 .ask .opt.multi .n{border-radius:5px}
-.ask .opt.on{border-color:var(--accent);background:#302d47}
+.ask .opt.on{border-color:var(--accent);background:#393939}
 .ask .opt.on .n{background:var(--accent);color:var(--panel)}
 .ask .opt b{display:block;font-weight:500;font-size:15px}
-.ask .opt small{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.ask .opt small{display:block;color:var(--muted);font-size:13px;margin-top:4px}
 .ask .row .hint{color:var(--muted);font-size:13px;align-self:center}
 .card .row{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
-.card pre{white-space:pre-wrap;max-height:180px;overflow:auto;background:var(--panel);padding:8px;border-radius:8px;font-size:12px}
-.card .draft{max-height:45vh;overflow:auto;background:var(--bg);border-radius:8px;padding:8px 10px;margin:6px 0}
-.status{font-size:13px;color:var(--muted);padding:0 6px 7px;display:flex;gap:8px;align-items:center}
-footer{position:relative;flex:none;background:var(--bg);padding:8px 10px calc(var(--bot) + 10px)}
-.compose{border:1px solid #40414f;border-radius:21px;background:var(--raised);padding:6px}
-.compose:focus-within{border-color:#766ca9}
-.compose textarea{display:block;resize:none;max-height:24vh;min-height:42px;line-height:1.4;border:0;background:transparent;padding:8px 9px}
-.controls{display:flex;align-items:center;gap:6px}
+.card pre{white-space:pre-wrap;max-height:180px;overflow:auto;background:var(--panel);padding:12px;border:1px solid var(--line);border-radius:16px;font:13px/1.5 "Commit Mono",monospace}
+.card .draft{max-height:45vh;overflow:auto;background:var(--bg);border-radius:8px;padding:8px;margin:4px 0}
+.status{font-size:13px;color:var(--muted);padding:0 4px 8px;display:flex;gap:8px;align-items:center}
+footer{position:relative;flex:none;background:var(--bg);padding:8px calc(var(--bot) + 8px)}
+.compose{border:1px solid #848484;border-radius:16px;background:var(--panel);padding:4px}
+.compose:focus-within{border-color:#ffffff}
+.compose textarea{display:block;resize:none;max-height:24vh;min-height:44px;line-height:1.4;border:0;background:transparent;padding:8px}
+.controls{display:flex;align-items:center;gap:4px}
 #attach{color:var(--accent)}
 #send{margin-left:auto;border-radius:50%}
-#team{display:flex;gap:8px;align-items:center;min-height:40px;border-radius:14px;background:var(--bg);padding:6px 10px;font-size:14px}
+#team{display:flex;gap:8px;align-items:center;min-height:44px;border-radius:var(--r);background:var(--bg);padding:4px 8px;font-size:14px}
 #team span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 #team svg{color:var(--muted)}
 #tray{display:flex;gap:8px;flex-wrap:wrap;max-height:124px;overflow-y:auto}
@@ -176,38 +184,54 @@ footer{position:relative;flex:none;background:var(--bg);padding:8px 10px calc(va
 .sheet .teamtitle{position:sticky;top:0;background:var(--panel);padding:8px 16px;display:flex;align-items:center;justify-content:space-between}
 .teamtitle h3{margin:0!important}
 .teamtitle small{color:var(--muted)}
-.member{width:calc(100% - 24px);margin:4px 12px;text-align:left;display:flex;align-items:flex-start;gap:10px;background:var(--panel);padding:12px;border-radius:14px}
+.member{width:calc(100% - 24px);margin:4px 12px;text-align:left;display:flex;align-items:flex-start;gap:8px;background:var(--panel);padding:12px;border-radius:var(--r)}
 .member[aria-pressed=true]{background:var(--raised);border-color:var(--c)}
 .member strong{font-size:15px;color:var(--c)}
-.member small{display:block;color:var(--muted);margin-top:3px;font-size:13px}
+.member small{display:block;color:var(--muted);margin-top:4px;font-size:13px}
 .member .select{flex:none;margin-left:auto;width:22px;height:22px;border:1px solid var(--line);border-radius:50%;text-align:center;font-size:14px}
 .member[aria-pressed=true] .select{background:var(--c);color:var(--panel)}
 .member .busy{font-size:12px;color:var(--good)}
 @media(max-height:500px){
-header{padding-block:calc(var(--top) + 2px) 2px}
-footer{padding-block:2px calc(var(--bot) + 2px)}
-.compose{display:flex;align-items:center;gap:4px;padding:3px}
+header{padding-block:calc(var(--top) + 4px) 4px}
+footer{padding-block:4px calc(var(--bot) + 4px)}
+.compose{display:flex;align-items:center;gap:4px;padding:4px}
 .compose textarea{flex:1}
 #team{max-width:94px}
 #tray{max-width:78px;max-height:54px;overflow-y:auto}
 }
-.sheet{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-end;z-index:5}
-.sheet .in{background:var(--panel);margin-inline:auto;max-width:640px;border-radius:22px 22px 0 0;padding:12px 0 calc(var(--bot) + 10px);max-height:80vh;overflow-y:auto}
+.sheet{position:fixed;inset:0;margin:0;padding:0;width:100%;height:100%;max-width:none;max-height:none;background:transparent;border:0;color:var(--text)}
+.sheet[open]{display:flex;align-items:flex-end}
+.sheet::backdrop{background:#000a}
+.sheet .teamtitle h3{margin:0}
+.sheet .teamtitle{gap:12px;z-index:1}
+.sheet .in{width:100%;background:var(--panel);margin-inline:auto;max-width:640px;border-radius:var(--r) var(--r) 0 0;padding:12px 0 calc(var(--bot) + 8px);max-height:80vh;overflow-y:auto;overscroll-behavior:contain;scroll-padding-top:64px}
 .sheet .in h3{margin:0 16px 8px}
-.sheet .opt{padding:13px 16px;border-top:1px solid var(--raised)}
+.sheet button.opt{display:block;text-align:left;width:100%;border:0;border-radius:0;background:transparent}
+.sheet .opt{padding:12px 16px;border-top:1px solid var(--raised)}
 .sheet .opt small{display:block;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .empty{color:var(--muted);text-align:center;padding:40px 20px}
-.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--bot) + 90px);background:var(--raised);border:1px solid var(--line);padding:9px 14px;border-radius:10px;font-size:14px;z-index:9;max-width:90%}
-button:focus-visible,.chat:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--bot) + 88px);background:var(--raised);border:1px solid var(--line);padding:8px 12px;border-radius:var(--r);font-size:14px;z-index:9;max-width:90%}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sheet button:focus-visible,.chat:focus-visible{outline-offset:-4px}
+button.primary:focus-visible{box-shadow:0 0 0 2px var(--panel)}
 @media(prefers-reduced-motion:no-preference){
   .dot,.m.live .who:after{animation:pulse 1.5s infinite}
-  button,input,textarea{transition:transform 120ms ease-out,border-color 140ms ease-out,background-color 140ms ease-out}
+  button,input,textarea,.chat,.member{transition:transform 120ms ease-out,border-color 150ms ease,background-color 150ms ease}
   button:active:not(:disabled){transform:scale(.96)}
   .screen:not(.hidden){animation:enter .16s ease-out}
-  .sheet:not(.hidden) .in{animation:rise .2s cubic-bezier(.2,.7,.3,1)}
+  .sheet[open] .in{animation:rise .2s cubic-bezier(.2,.7,.3,1)}
   .ask .dots i{transition:width .16s ease-out}
   @keyframes enter{from{opacity:.45}}
   @keyframes rise{from{opacity:.5;transform:translateY(24px)}}
+}
+@media(min-width:600px){
+  #tscroll,.compose,#list .scroll{width:100%;max-width:820px;margin-inline:auto}
+}
+@media(min-width:840px){
+  #tscroll,#list .scroll{padding-inline:24px}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
 </style>
 </head>
@@ -218,9 +242,9 @@ button:focus-visible,.chat:focus-visible{outline:2px solid var(--accent);outline
     <img class="logo" src="/icon.png" alt="">
     <h2>Pair with Tandem</h2>
     <p>On your PC, open Tandem's Settings, then Phone, and choose <b>Show a pairing code</b>.</p>
-    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000">
-    <input id="dname" placeholder="Name for this phone" style="font-size:16px;letter-spacing:0;text-align:left;margin-bottom:12px">
-    <div class="err" id="perr"></div>
+    <input id="code" aria-label="Pairing code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000">
+    <input id="dname" aria-label="Name for this phone" placeholder="Name for this phone" style="font-size:16px;letter-spacing:0;text-align:left;margin-bottom:12px">
+    <div class="err" id="perr" role="alert"></div>
     <button class="primary" id="pairgo" style="width:100%">Pair</button>
   </div>
 </div>
@@ -261,13 +285,24 @@ button:focus-visible,.chat:focus-visible{outline:2px solid var(--accent);outline
   <header><h1 id="caption"></h1><button class="square" id="zoom" aria-label="Toggle zoom"></button><button class="square" id="dismiss" aria-label="Close image">✕</button></header>
   <div id="canvas"><img id="large" alt=""></div>
 </dialog>
-<div id="sheet" class="sheet hidden" role="dialog" aria-label="Options"><div class="in" id="sheetin"></div></div>
+<dialog id="sheet" class="sheet" aria-labelledby="sheet-title"><div class="in" id="sheetin"></div></dialog>
 
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const COLORS = {Claude:"#f4ae8a",ChatGPT:"#80dcc6",Grok:"#a4bfff",Cursor:"#eba5cf",Antigravity:"#86b4ff",Copilot:"#77d6aa",OpenCode:"#f1c478",Kiro:"#b4a6ff",Vibe:"#f4ae8a",Kimi:"#80dcc6","Gemini CLI":"#86b4ff",Tandem:"var(--muted)",You:"var(--accent)"};
-const color = n => COLORS[n] || "var(--accent)";
+function openSheet(){
+  const dialog=$("sheet"), body=$("sheetin"), title=body.querySelector("h3");
+  title.id="sheet-title";
+  if(!body.querySelector("#done")){
+    const header=document.createElement("div"), close=document.createElement("button");
+    header.className="teamtitle";
+    close.type="button";close.textContent="Close";
+    close.onclick=()=>dialog.close();
+    header.append(title,close);body.prepend(header);
+  }
+  if(!dialog.open){dialog.showModal();body.scrollTop=0}
+}
+const color = n => n === "Tandem" ? "var(--muted)" : "var(--accent)";
 const glyph = d => '<svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+d+'"/></svg>';
 const expand=glyph("M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5");
 $("back").innerHTML=glyph("M15 5l-7 7 7 7");
@@ -324,13 +359,13 @@ function md(src){
   return out.join("");
 }
 function ago(ts){const d=Date.now()/1000-ts;if(d<60)return"now";if(d<3600)return Math.floor(d/60)+"m";if(d<86400)return Math.floor(d/3600)+"h";return Math.floor(d/86400)+"d"}
-function toast(t){const d=document.createElement("div");d.className="toast";d.textContent=t;document.body.appendChild(d);setTimeout(()=>d.remove(),2600)}
+function toast(t){const d=document.createElement("div");d.className="toast";d.setAttribute("role","status");d.textContent=t;($("sheet").open?$("sheet"):document.body).appendChild(d);setTimeout(()=>d.remove(),2600)}
 
 async function api(path,body){
   const r=await fetch(path,{method:body?"POST":"GET",headers:{"Authorization":"Bearer "+token,...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined,cache:"no-store"});
   if(r.status==401){
     token="";localStorage.removeItem("tandem.token");cur=null;data=null;drafts.clear();
-    $("viewer").close();$("sheet").classList.add("hidden");clearPictures();
+    $("viewer").close();$("sheet").close();clearPictures();
     show("pair");throw new Error("pair");
   }
   const j=await r.json().catch(()=>({}));
@@ -415,12 +450,12 @@ function openChat(id,push=true){
   show("chat");restoreDraft();if(push)history.pushState({c:id},"");kick();
 }
 function closeChat(){
-  $("viewer").close();$("sheet").classList.add("hidden");clearPictures();
+  $("viewer").close();$("sheet").close();clearPictures();
   cur=null;show("list");renderList();kick()
 }
 $("back").onclick=()=>history.back();
 window.onpopstate=e=>{
-  $("sheet").classList.add("hidden");$("viewer").close();
+  $("sheet").close();$("viewer").close();
   if(e.state?.c)openChat(e.state.c,false);else if(cur)closeChat();
 };
 $("sessions").innerHTML=glyph("M6 4v12m0-6c0 5 12 5 12-3M3 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0M15 4a3 3 0 1 0 6 0 3 3 0 1 0-6 0");
@@ -431,11 +466,11 @@ $("sessions").onclick=()=>{
   $("sheetin").innerHTML='<h3>Project sessions</h3><div class="opt">Write a task in the composer to start a fresh chat in this project. Only your draft and attachments carry over.</div>'+
     '<div style="padding:8px 16px 16px"><button class="primary" id="separate">Send in new session</button></div>'+
     links.map((l,n)=>'<button class="member" data-linked="'+n+'"><span><strong>'+esc(l.title)+'</strong><small>'+(l.parent?"Parent chat":"Separate session")+(l.busy?" · Working":"")+'</small></span></button>').join("");
-  $("sheet").classList.remove("hidden");$("sheetin").scrollTop=0;
   $("separate").disabled=$("send").disabled;
-  $("separate").onclick=()=>{$("sheet").classList.add("hidden");sendDraft(true)};
+  openSheet();
+  $("separate").onclick=()=>{$("sheet").close();sendDraft(true)};
   $("sheetin").querySelectorAll("[data-linked]").forEach(b=>b.onclick=()=>{
-    $("sheet").classList.add("hidden");openChat(links[+b.dataset.linked].id);
+    $("sheet").close();openChat(links[+b.dataset.linked].id);
   });
 };
 $("refresh").onclick=kick;
@@ -445,16 +480,16 @@ if(native){$("changepc").classList.remove("hidden");$("changepc").onclick=()=>na
 
 $("newchat").onclick=()=>{
   const ps=(data&&data.projects)||[];
-  let h='<h3>New chat</h3><div class="opt" data-talk="1">Just talk<small>Chat without files</small></div>';
-  for(const p of ps)h+='<div class="opt" data-cwd="'+esc(p.cwd)+'">'+esc(p.name)+"<small>"+esc(p.cwd)+"</small></div>";
-  $("sheetin").innerHTML=h;$("sheet").classList.remove("hidden");$("sheetin").scrollTop=0;
+  let h='<h3>New chat</h3><button class="opt" data-talk="1">Just talk<small>Chat without files</small></button>';
+  for(const p of ps)h+='<button class="opt" data-cwd="'+esc(p.cwd)+'">'+esc(p.name)+"<small>"+esc(p.cwd)+"</small></button>";
+  $("sheetin").innerHTML=h;openSheet();
   $("sheetin").querySelectorAll(".opt").forEach(o=>o.onclick=async()=>{
-    $("sheet").classList.add("hidden");
+    $("sheet").close();
     try{const r=await api("/api/new",o.dataset.talk?{talk:true}:{cwd:o.dataset.cwd});openChat(r.id)}catch(e){toast(e.message)}
   });
 };
-$("sheet").onclick=e=>{if(e.target===$("sheet"))$("sheet").classList.add("hidden")};
-document.addEventListener("keydown",e=>{if(e.key==="Escape")$("sheet").classList.add("hidden")});
+$("sheet").onclick=e=>{if(e.target===$("sheet"))$("sheet").close()};
+
 
 // ---- one chat ----
 function renderChat(c){
@@ -639,7 +674,7 @@ function cards(c){
         +'<div class="row"><button class="ghost" data-judge>Let the team decide</button></div></div>';
     }
     if(c.plan.draft){
-      h+='<div class="card"><h3>The plan is ready</h3><div class="draft body">'+md(c.plan.draft)+'</div><div class="row"><button class="primary" data-build="1">Approve and build</button><button data-build="0">Approve the plan only</button></div><div style="color:var(--muted);font-size:13px;margin-top:6px">Or reply below to change it.</div></div>';
+      h+='<div class="card"><h3>The plan is ready</h3><div class="draft body">'+md(c.plan.draft)+'</div><div class="row"><button class="primary" data-build="1">Approve and build</button><button data-build="0">Approve the plan only</button></div><div style="color:var(--muted);font-size:13px;margin-top:4px">Or reply below to change it.</div></div>';
     }else if(c.plan.questions.length&&!open.length){
       h+='<div class="notice">Thanks, '+esc(c.plan.writer)+" is writing the plan.</div>";
     }
@@ -657,7 +692,7 @@ function askHTML(p){
   if(total>1)h+='<div class="nav"><div class="dots">'+p.questions.map((_,i)=>'<i class="'+(i==at?"at":done(ans(p,i))?"done":"")+'"></i>').join("")+'</div>'
     +'<button data-go="'+(at-1)+'"'+(at?"":" disabled")+' aria-label="Previous question">‹</button><span>'+(at+1)+" of "+total+'</span><button data-go="'+(at+1)+'"'+(at+1<total?"":" disabled")+' aria-label="Next question">›</button></div>';
   h+='<div class="qt">'+esc(q.text)+"</div>"+(q.multi?'<div class="sub">Pick any that apply</div>':"");
-  h+='<div class="list">'+q.options.map((o,oi)=>{const on=a.picked.includes(oi);return '<button class="opt'+(q.multi?" multi":"")+(on?" on":"")+'" data-o="'+oi+'"><span class="n">'+(on?"✓":q.multi?"":oi+1)+"</span><span><b>"+esc(o.label)+"</b>"+(o.hint?"<small>"+esc(o.hint)+"</small>":"")+"</span></button>"}).join("")+"</div>";
+  h+='<div class="list">'+q.options.map((o,oi)=>{const on=a.picked.includes(oi);return '<button class="opt'+(q.multi?" multi":"")+(on?" on":"")+'" aria-pressed="'+on+'" data-o="'+oi+'"><span class="n">'+(on?"✓":q.multi?"":oi+1)+"</span><span><b>"+esc(o.label)+"</b>"+(o.hint?"<small>"+esc(o.hint)+"</small>":"")+"</span></button>"}).join("")+"</div>";
   h+='<input data-other placeholder="Something else…" value="'+esc(a.other)+'">';
   const last=at+1>=total,all=p.questions.every((_,i)=>done(ans(p,i))),miss=p.questions.findIndex((_,i)=>!done(ans(p,i)));
   h+='<div class="row">'+(last?'<button class="primary" data-d="answers"'+(all?"":" disabled")+">"+(total>1?"Send answers":"Send answer")+"</button>"+(all?"":'<span class="hint">Question '+(miss+1)+" still needs an answer</span>")
@@ -677,7 +712,7 @@ function wireAsk(card,c,p){
   });
   const inp=card.querySelector("[data-other]");
   inp.oninput=()=>{a.other=inp.value;if(a.other.trim()&&!q.multi)a.picked=[];
-    card.querySelectorAll(".opt").forEach(x=>{x.classList.toggle("on",a.picked.includes(+x.dataset.o))});
+    card.querySelectorAll(".opt").forEach(x=>{const selected=a.picked.includes(+x.dataset.o);x.classList.toggle("on",selected);x.setAttribute("aria-pressed",String(selected))});
     const nx=card.querySelector('.row [data-go]');if(nx)nx.disabled=!done(a);
     const s=card.querySelector('[data-d="answers"]');if(s)s.disabled=!p.questions.every((_,i)=>done(ans(p,i)))};
   inp.onkeydown=e=>{if(e.key=="Enter"&&done(a)&&at+1<total)go(at+1)};
@@ -727,11 +762,12 @@ function renderTeam(c){
   $("team").innerHTML='<span>'+esc(label)+'</span>'+glyph("M6 14l6-6 6 6");
   $("team").setAttribute("aria-label","Choose agents · "+label);
   $("team").onclick=()=>showTeam(c);
-  if($("members")&&!$("sheet").classList.contains("hidden"))showTeam(c);
+  if($("members")&&$("sheet").open)showTeam(c);
   updateComposer();
 }
 function showTeam(c){
   const sheet=$("sheetin"),scroll=$("members")?sheet.scrollTop:0;
+  const previous=$("sheet").open?document.activeElement?.dataset.a:null;
   sheet.innerHTML='<div class="teamtitle"><div><h3>Message agents</h3><small>Select one or more recipients</small></div><button class="primary" id="done">Done</button></div><div id="members"></div>';
   $("members").innerHTML=c.agents.map(a=>{
     const on=picked.names.includes(a.name), ctx=a.context||[];
@@ -740,8 +776,11 @@ function showTeam(c){
     const skills=a.skills?.length?'<small>Skills · '+a.skills.map(esc).join(", ")+'</small>':"";
     return '<button class="member" aria-pressed="'+on+'" style="--c:'+color(a.name)+'" data-a="'+esc(a.name)+'">'+avatar(a.name)+'<span><strong>'+esc(a.name)+'</strong>'+(a.busy?' <span class="busy">● Working</span>':'')+'<small>'+esc(a.model||"Default model")+'</small><small>'+meta+'</small>'+skills+'</span><span class="select">'+(on?"✓":"")+'</span></button>';
   }).join("");
-  $("sheet").classList.remove("hidden");sheet.scrollTop=scroll;
-  $("done").onclick=()=>$("sheet").classList.add("hidden");
+  openSheet();
+  sheet.scrollTop=scroll;
+  if(previous!=null)Array.from(sheet.querySelectorAll("[data-a]")).find(b=>b.dataset.a===previous)?.focus({preventScroll:true});
+  else if(document.activeElement===document.body)$("done").focus({preventScroll:true});
+  $("done").onclick=()=>$("sheet").close();
   sheet.querySelectorAll(".member").forEach(b=>b.onclick=()=>{
     const n=b.dataset.a,l=picked.names;
     if(l.includes(n)&&l.length===1)return toast("Choose another agent first");

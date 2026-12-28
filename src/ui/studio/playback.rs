@@ -228,7 +228,7 @@ impl Player {
                     .map(title)
                     .unwrap_or_else(|| format!("Latest  ·  {}", title(&self.folder))),
             )
-            .show_ui(ui, |ui| {
+            .show_choices(ui, |ui| {
                 ui.selectable_value(&mut self.selection, None, "Follow latest job");
                 for path in self.takes.iter().rev() {
                     ui.selectable_value(&mut self.selection, Some(path.clone()), title(path));
@@ -281,7 +281,7 @@ impl Player {
             }
             ComboBox::from_id_salt("speed")
                 .selected_text(format!("{}×", speeds[self.speed]))
-                .show_ui(ui, |ui| {
+                .show_choices(ui, |ui| {
                     for (i, s) in speeds.iter().enumerate() {
                         if ui
                             .selectable_value(&mut self.speed, i, format!("{s}×"))
@@ -353,7 +353,7 @@ impl Player {
             ComboBox::from_id_salt("focus mesh")
                 .width(125.)
                 .selected_text(self.focus.as_deref().unwrap_or("Frame object"))
-                .show_ui(ui, |ui| {
+                .show_choices(ui, |ui| {
                     for obj in &scene.objects {
                         if ui
                             .selectable_label(self.focus.as_ref() == Some(&obj.name), &obj.name)

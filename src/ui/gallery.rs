@@ -253,7 +253,7 @@ impl Gallery {
         };
         let mut close = false;
         let mut export = None;
-        let response=Modal::new(Id::unique("tandem-media")).show(ctx,|ui|{
+        let response=Modal::new(Id::unique("tandem-media")).frame(Frame::window(&ctx.global_style())).show(ctx,|ui|{
             let size=(ctx.content_rect().size()-vec2(64.,76.)).max(vec2(220.,190.));
             ui.set_width(size.x);ui.set_height(size.y);
             let count=w.files.paths.len();
@@ -275,7 +275,7 @@ impl Gallery {
                     if let Some(index)=w.files.paths.iter().position(|v|*v==p){w.select(ctx,&e.set.chrome_path,index);}
                 }
                 ui.separator();
-                ComboBox::from_id_salt("copy scope").selected_text(if w.all{"All chats"}else{"This chat"}).show_ui(ui,|ui|{
+                ComboBox::from_id_salt("copy scope").selected_text(if w.all{"All chats"}else{"This chat"}).show_choices(ui,|ui|{
                     ui.selectable_value(&mut w.all,false,"This chat");
                     ui.selectable_value(&mut w.all,true,"All chats");
                 });
@@ -302,7 +302,7 @@ impl Gallery {
                     ui.add(Label::new(path.file_name().unwrap_or_default().to_string_lossy().as_ref()).truncate()).on_hover_text(path.display().to_string());
                 });
             }
-            ui.add_space(6.);w.draw(ui,t);
+            ui.add_space(4.);w.draw(ui,t);
         });
         if let Some(all) = export {
             self.export(ctx, e, i, all);

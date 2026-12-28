@@ -16,6 +16,62 @@ pub fn direct(input: &mut RawInput) {
     }
 }
 
+/// Carries a mouse wheel's notches as one continuous movement: it gathers speed, coasts and
+/// settles. Touchpads already do this themselves, so their events pass straight through.
+#[derive(Default)]
+pub struct Momentum {
+    left: Vec2,
+    speed: Vec2,
+    at: f64,
+    active: bool,
+    modifiers: Modifiers,
+}
+
+impl Momentum {
+    pub fn apply(&mut self, input: &mut RawInput, now: f64) -> bool {
+        let mut last = None;
+        input.events.retain(|e| {
+            let Event::MouseWheel { unit, delta, modifiers, phase: TouchPhase::Move, .. } = e else { return true };
+            let scale = match unit {
+                MouseWheelUnit::Line => 48.,
+                // Slow touchpad movement arrives in small steps.
+                MouseWheelUnit::Point if delta.length() >= 24. => 1.,
+                _ => return true,
+            };
+            if modifiers.command || modifiers.ctrl { return true; }
+            let delta = *delta * scale;
+            // Turning the wheel back takes effect at once.
+            if delta.dot(self.left) < 0. { (self.left, self.speed) = (Vec2::ZERO, Vec2::ZERO); }
+            self.left += delta;
+            last = Some(*modifiers);
+            false
+        });
+        let wheel = |delta, phase, modifiers| Event::MouseWheel {
+            unit: MouseWheelUnit::Point, delta, phase, modifiers, source: MouseWheelSource::Unknown,
+        };
+        if let Some(m) = last { self.modifiers = m; }
+        let modifiers = self.modifiers;
+        let gap = (now - self.at) as f32;
+        self.at = now;
+        if self.left == Vec2::ZERO {
+            if std::mem::take(&mut self.active) { input.events.push(wheel(Vec2::ZERO, TouchPhase::End, modifiers)); }
+            return false;
+        }
+        let dt = if gap > 0.1 { 1. / 60. } else { gap.max(0.) };
+        const RATE: f32 = 17.;
+        // The same critically damped step as the interface springs, with rest at zero.
+        let decay = (-RATE * dt).exp();
+        let pull = self.speed + RATE * self.left;
+        let mut next = (self.left + pull * dt) * decay;
+        self.speed = (self.speed - RATE * pull * dt) * decay;
+        if next.length() < 0.4 { next = Vec2::ZERO; self.speed = Vec2::ZERO; }
+        if !std::mem::replace(&mut self.active, true) { input.events.push(wheel(Vec2::ZERO, TouchPhase::Start, modifiers)); }
+        input.events.push(wheel(self.left - next, TouchPhase::Move, modifiers));
+        self.left = next;
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Anchor {
     origin: Pos2,
@@ -92,6 +148,33 @@ pub fn paint(ctx: &Context, t: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn momentum_covers_the_whole_distance_smoothly_and_reverses_at_once() {
+        let notch = |y| Event::MouseWheel {
+            unit: MouseWheelUnit::Line, delta: vec2(0., y), modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move, source: MouseWheelSource::Unknown,
+        };
+        let ctx = Context::default();
+        let mut m = Momentum::default();
+        let mut time = 0.;
+        let mut frame = |events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut input = RawInput { time: Some(time), events, ..Default::default() };
+            m.apply(&mut input, time);
+            let mut moved = 0.;
+            let mut o = ctx.run_ui(input, |ui| moved = ui.input(|i| i.smooth_scroll_delta().y));
+            o.textures_delta.clear();
+            moved
+        };
+        let steps: Vec<f32> = std::iter::once(frame(vec![notch(2.)])).chain((0..60).map(|_| frame(vec![]))).collect();
+        assert!((steps.iter().sum::<f32>() - 96.).abs() < 0.5, "{steps:?}");
+        let peak = steps.iter().copied().fold(0., f32::max);
+        assert!(steps[0] < peak && peak < 24., "speeds up, then coasts: {steps:?}");
+        assert_eq!(steps[60], 0.);
+        frame(vec![notch(3.)]);
+        assert!(frame(vec![notch(-1.)]) < 0.);
+    }
+
     #[test]
     fn direct_wheel_delivers_full_delta_in_one_pass() {
         let ctx = Context::default();

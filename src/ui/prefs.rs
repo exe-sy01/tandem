@@ -127,9 +127,9 @@ impl ServiceBrowser {
                 }
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let field = ui.add_enabled(self.pending.is_none(), TextEdit::singleline(&mut self.query)
+            let field = ui.add_enabled(self.pending.is_none(), TextEdit::singleline(&mut self.query).align(egui::Align2::LEFT_CENTER)
                 .hint_text("Try weather no key, maps or PostgreSQL").desired_width(300.0));
             if field.changed() { self.result = None; }
             if self.pending.is_some() {
@@ -207,15 +207,15 @@ fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
 impl Prefs {
     fn navigation(&mut self, ui: &mut Ui, t: &Theme) {
         let width = (t.size * 13.5).clamp(196.0, 248.0);
-        if ui.available_width() < width + 620.0 {
+        if ui.available_width() < width + theme::MEDIUM {
             Panel::top("settings-compact").show_separator_line(true)
-                .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
+                .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(strong("Settings", t, 2.0));
                         let (_, glyph, label) = TABS.iter().find(|x| x.0 == self.tab).unwrap();
                         ComboBox::from_id_salt("settings-menu").width((ui.available_width() - 4.0).min(width))
-                            .selected_text(format!("{glyph}  {label}")).show_ui(ui, |ui| {
-                                ui.add(TextEdit::singleline(&mut self.search).hint_text("Find settings"));
+                            .selected_text(format!("{glyph}  {label}")).show_choices(ui, |ui| {
+                                ui.add(TextEdit::singleline(&mut self.search).align(egui::Align2::LEFT_CENTER).hint_text("Find settings"));
                                 for (tab, g, label) in TABS {
                                     if !matches_page(tab,label,&self.search) { continue; }
                                     ui.selectable_value(&mut self.tab, tab, format!("{g}  {label}"));
@@ -225,13 +225,15 @@ impl Prefs {
                 });
             return;
         }
-        Panel::left("settings-nav").exact_size(width).resizable(false).show_separator_line(true)
-            .frame(Frame::new().fill(t.panel).inner_margin(Margin::symmetric(12, 26))).show(ui, |ui| {
+        Panel::left("settings-nav").exact_size(width).resizable(false).show_separator_line(!t.halo)
+            .frame(Frame::new().fill(if t.halo { Color32::TRANSPARENT } else { t.panel }).inner_margin(Margin::symmetric(12, 24))).show(ui, |ui| {
                 ScrollArea::vertical().id_salt("settings-sections").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let origin = ui.cursor().top();
+                    let highlight = ui.painter().add(Shape::Noop);
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(strong("  Settings", t, 6.0));
                     ui.add_space(8.);
-                    ui.add(TextEdit::singleline(&mut self.search).hint_text("Find settings").desired_width(f32::INFINITY));
+                    ui.add(TextEdit::singleline(&mut self.search).align(egui::Align2::LEFT_CENTER).hint_text("Find settings").desired_width(f32::INFINITY));
                     if !self.search.is_empty() {
                         if plain(ui, t, "Clear search").clicked() { self.search.clear(); }
                         if !TABS.iter().any(|(tab,_,name)| matches_page(*tab,name,&self.search)) {
@@ -258,14 +260,15 @@ impl Prefs {
                         let on = self.tab == tab;
                         let hot = anim(ui, t, r.id, r.hovered() || r.has_focus());
                         let active = anim(ui, t, r.id.with("selected"), on);
-                        let fill = mix(mix(t.panel, t.raised, hot), t.accent, 0.14 * active);
+                        if on {
+                            let row = super::motion::glide(ui, t, ui.scope_id().with("highlight"), Id::unique(("settings-page", label)), rect, origin);
+                            ui.painter().set(highlight, Shape::rect_filled(row, t.r_small(), if t.halo { t.active_nav } else { mix(t.panel, t.accent, 0.14) }));
+                        }
                         let ink = mix(mix(t.muted, t.text, hot), t.accent, active);
-                        ui.painter().rect_filled(rect, t.r_small(), fill);
+                        ui.painter().rect_filled(rect, t.r_small(), t.raised.gamma_multiply(hot * (1. - active)));
                         ui.painter().text(rect.left_center() + vec2(20.0, 0.0), Align2::CENTER_CENTER, g, t.f(2.0), ink);
                         ui.painter().text(rect.left_center() + vec2(39.0, 0.0), Align2::LEFT_CENTER, label, t.b(-0.5), ink);
-                        if r.has_focus() {
-                            ui.painter().rect_stroke(rect, t.r_small(), Stroke::new(1.0, t.accent), StrokeKind::Inside);
-                        }
+                        focus_ring(ui, t, &r);
                         r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
                     }
                 });
@@ -310,15 +313,15 @@ impl Prefs {
                 return;
             }
             ScrollArea::vertical().id_salt(("prefs", self.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-                let pad = if ui.available_width() < 620.0 { 16 } else { ((ui.available_width() - 820.) * 0.5).clamp(30., 127.) as i8 };
-                Frame::new().inner_margin(Margin::symmetric(pad, 26)).show(ui, |ui| {
+                let pad = theme::page_margin(ui.available_width()).max(theme::snap((ui.available_width() - 820.) * 0.5).clamp(0., 124.) as i8);
+                Frame::new().inner_margin(Margin::symmetric(pad, 24)).show(ui, |ui| {
                     ui.set_width(ui.available_width().min(820.0));
                     match self.tab {
                         Tab::Connections => {
                             title(ui,t,"Connections","Grok Bot Bridge");
                             if toggle(ui,t,&mut e.set.bot_tunnel,"Automatic Cloudflare Quick Tunnel").changed(){e.sync_bot_bridge();}
                             ui.label("Applies to all existing and new bots without a custom callback. Cloudflare relays reports to this PC while Tandem is open. Only the dedicated reporting endpoint is exposed.");
-                            ui.add_space(10.);
+                            ui.add_space(8.);
                             let state=e.bot_listener.bridge.state();
                             let label=if !e.set.bot_tunnel{"Off"}else if state.message.is_empty(){"Waiting for a bot"}else{&state.message};
                             ui.colored_label(if state.url.is_some(){t.good}else{t.muted},label);
@@ -366,9 +369,9 @@ impl Prefs {
         }
         for (extra, heading) in [(false, "Coding agents"), (true, "Additional connections")] {
             section(ui, t, heading);
-            Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+            Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for a in Agent::ALL.into_iter().filter(|a| a.api().is_none() && a.connection() == extra) {
                     ui.push_id(a, |ui| self.cli(ui, t, e, a));
                 }
@@ -417,6 +420,7 @@ impl Prefs {
             } else {
                 p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, &status, t.f(-1.0), color);
             }
+            focus_ring(ui, t, &r);
             r.widget_info(|| WidgetInfo::selected(Role::Button, true, expanded, format!("{} · {}", a.name(), if on { status.as_str() } else { "Off" })));
             if r.on_hover_text(hint).clicked() {
                 self.cli_details = (!expanded).then_some(a);
@@ -436,8 +440,8 @@ impl Prefs {
         let mut details = collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.scope_id().with("details"), false);
         details.set_open(self.cli_details == Some(a));
         details.show_body_unindented(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                 let exe = e.exe(a);
                 let clis = e.clis[a.i()].clone();
                 let used = clis.iter().find(|c| Some(&c.path) == exe.as_ref());
@@ -452,7 +456,7 @@ impl Prefs {
                     _ => format!("{} was not found on this PC", a.program()),
                 };
                 ui.label(txt(line, t, -1.0, t.text)).on_hover_text(exe.as_ref().map_or(String::new(), |p| p.to_string_lossy().to_string()));
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(x) = exe {
                         let login: &[&str] = match a {
@@ -478,7 +482,7 @@ impl Prefs {
                         e.start(a);
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if a.api_catalog() {
                     ui.label(txt("Connect an API provider, reconnect to refresh its models, then choose provider/model in the chat.", t, -1.0, t.muted));
                 } else if a == Agent::Vibe {
@@ -515,7 +519,7 @@ impl Prefs {
         section(ui, t, "Provider");
         card(ui, t, |ui| {
             ui.set_width(ui.available_width());
-            ComboBox::from_id_salt("api-provider").width(210.0).selected_text(selected.name()).show_ui(ui, |ui| {
+            ComboBox::from_id_salt("api-provider").width(210.0).selected_text(selected.name()).show_choices(ui, |ui| {
                 for p in crate::api::PROVIDERS {
                     let label = if e.set.enabled_connections.contains(&p.agent) { format!("{}  ·  On", p.name) } else { p.name.into() };
                     ui.horizontal(|ui| {
@@ -536,7 +540,7 @@ impl Prefs {
             }
             if let Some(slot) = p.slot() {
                 ui.label(strong("OpenAI-compatible base URL", t, 0.0));
-                ui.add(TextEdit::singleline(&mut self.api_url).desired_width(f32::INFINITY)
+                ui.add(TextEdit::singleline(&mut self.api_url).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY)
                     .hint_text("https://example.com/v1"));
                 ui.label(txt("Include the API prefix. Tandem adds /models and /chat/completions. Keys are separate for each URL.", t, -1.5, t.muted));
                 if self.api_url != p.base || p.base.is_empty() {
@@ -575,7 +579,7 @@ impl Prefs {
             } else {
                 ui.label(txt(p.base.as_ref(), t, -1.5, t.muted));
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let mut on = e.set.enabled_connections.contains(&selected);
             row(ui, t, "Available in chat", "", |ui| {
                 if toggle(ui, t, &mut on, "Available in chat").changed() {
@@ -620,7 +624,7 @@ impl Prefs {
                 if !demo && self.has_api_key { ui.label(txt(format!("{}  Key available", ic::CHECK_CIRCLE), t, -1.0, t.good)); }
                 if demo { ui.label(txt("Keys can be entered in your regular workspace.", t, -1.0, t.muted)); }
             });
-            ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).password(true)
+            ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).align(egui::Align2::LEFT_CENTER).password(true)
                 .hint_text(if p.slot().is_some() { "Paste a key for this URL".into() } else { format!("Paste an API key or set {}", p.env) }).desired_width(f32::INFINITY));
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(!demo && !self.api_key.trim().is_empty(), |ui| primary(ui, t, "Save key")).inner.clicked() {
@@ -636,7 +640,7 @@ impl Prefs {
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label(strong("Default model", t, 0.0));
@@ -647,17 +651,21 @@ impl Prefs {
                 let models = &e.models[selected.i()];
                 if !models.is_empty() {
                     ComboBox::from_id_salt(("api-model", selected)).width(ui.available_width().min(280.0)).truncate()
-                        .selected_text(if cfg.model.is_empty() { "Select a model" } else { &cfg.model }).show_ui(ui, |ui| {
+                        .selected_text(if cfg.model.is_empty() { "Select a model" } else { &cfg.model }).show_choices(ui, |ui| {
                         for m in models { ui.selectable_value(&mut cfg.model, m.id.clone(), &m.name); }
                     });
                 }
-                ui.add(TextEdit::singleline(&mut cfg.model).hint_text("Exact model ID").desired_width(195.0));
+                ui.add(TextEdit::singleline(&mut cfg.model).align(egui::Align2::LEFT_CENTER).hint_text("Exact model ID").desired_width(195.0));
             });
         });
     }
 
     fn fonts(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
-        title(ui, t, "Fonts", "Preview a typeface installed on this PC before applying it to text or code.");
+        title(ui, t, "Fonts", "Preview bundled and installed typefaces for text or code.");
+        ui.collapsing("Bundled font licences", |ui| {
+            ui.label(include_str!("../../assets/fonts/Inter-OFL.txt"));
+            ui.label(include_str!("../../assets/fonts/CommitMono-OFL.txt"));
+        });
         if self.fonts.lock().unwrap().is_none() {
             self.sample = "The quick brown fox jumps over 13 lazy dogs".into();
             let f = self.fonts.clone();
@@ -691,11 +699,11 @@ impl Prefs {
             }
             ui.add(Label::new(RichText::new("fn main() { let id = \"0O1lI\"; println!(\"{id}\"); } // => != <=").font(FontId::new(e.set.code_size, code)).color(t.accent)).wrap());
             ui.add_space(4.0);
-            ui.add(TextEdit::singleline(&mut self.sample).hint_text("Your own sample text").desired_width(f32::INFINITY));
+            ui.add(TextEdit::singleline(&mut self.sample).align(egui::Align2::LEFT_CENTER).hint_text("Your own sample text").desired_width(f32::INFINITY));
         });
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add(TextEdit::singleline(&mut self.font_q).hint_text("Find a font").desired_width(260.0));
+            ui.add(TextEdit::singleline(&mut self.font_q).align(egui::Align2::LEFT_CENTER).hint_text("Find a font").desired_width(260.0));
             ui.checkbox(&mut self.mono_only, "Monospaced only");
         });
         ui.add_space(4.0);
@@ -715,6 +723,7 @@ impl Prefs {
                 ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, f, font, t.text);
                 let used = [(f == e.set.ui_font, "text"), (f == e.set.code_font, "code")].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ");
                 ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, used, t.f(-2.0), t.accent);
+                focus_ring(ui, t, &resp);
                 resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, active, f));
                 if resp.clicked() {
                     self.preview = f.to_string();
@@ -764,16 +773,15 @@ impl Prefs {
                         });
                     });
                 });
-                ui.add_space(2.0);
+                ui.add_space(4.0);
             }
         }
         if let Some(r) = self.remove.clone() {
-            let m = Modal::new(Id::unique("rm-mcp")).show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
+            let m = Modal::new(Id::unique("rm-mcp")).frame(Frame::window(&ui.ctx().global_style())).show(ui.ctx(), |ui| dialog_body(ui, 380., |ui| {
                 ui.label(strong(format!("Remove {} from {}?", r.name, r.agent.name()), t, 2.0));
                 ui.add(Label::new(txt("This deletes its entry, including any keys saved with it, from the agent's own config. It can't be undone here.", t, -0.5, t.muted)).wrap());
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if danger(ui, t, "Remove").clicked() {
                         if r.agent == Agent::Cursor {
                             match crate::acp::cursor_mcp(&r.name, None) {
@@ -790,7 +798,7 @@ impl Prefs {
                         self.remove = None;
                     }
                 });
-            });
+            }));
             if m.should_close() {
                 self.remove = None;
             }
@@ -803,9 +811,9 @@ impl Prefs {
         let mut submit = false;
         card(ui, t, |ui| {
             ui.set_width(ui.available_width());
-            row(ui, t, "Name", "Letters, numbers, - and _", |ui| ui.add(TextEdit::singleline(&mut f.name).desired_width(280.0)));
+            row(ui, t, "Name", "Letters, numbers, - and _", |ui| ui.add(TextEdit::singleline(&mut f.name).align(egui::Align2::LEFT_CENTER).desired_width(280.0)));
             row(ui, t, "Connection", "", |ui| segmented(ui, t, "mcpk", &mut f.http, &[(false, "Local program", t.text), (true, "Web address", t.text)]));
-            row(ui, t, if f.http { "URL" } else { "Program" }, if f.http { "" } else { "For example npx or C:/tools/server.exe" }, |ui| ui.add(TextEdit::singleline(&mut f.target).desired_width(280.0)));
+            row(ui, t, if f.http { "URL" } else { "Program" }, if f.http { "" } else { "For example npx or C:/tools/server.exe" }, |ui| ui.add(TextEdit::singleline(&mut f.target).align(egui::Align2::LEFT_CENTER).desired_width(280.0)));
             if !f.http {
                 row(ui, t, "Arguments", "One per line", |ui| ui.add(TextEdit::multiline(&mut f.args).desired_rows(2).desired_width(280.0)));
                 row(ui, t, "Environment", "NAME=value, one per line", |ui| ui.add(TextEdit::multiline(&mut f.env).desired_rows(2).desired_width(280.0)));
@@ -887,11 +895,11 @@ impl Prefs {
         if self.addons.category != Category::General {
             ui.add(Label::new(txt("Browse opens skills from GitHub. Tandem guides install instructions only. Engines, libraries and MCP servers need separate setup.", t, -1.5, t.muted)).wrap());
         }
-        ui.add_space(6.0);
-        ui.add(TextEdit::singleline(&mut self.addons.search).hint_text("Search this category").desired_width(360.0));
+        ui.add_space(4.0);
+        ui.add(TextEdit::singleline(&mut self.addons.search).align(egui::Align2::LEFT_CENTER).hint_text("Search this category").desired_width(360.0));
         let mut start = None;
         ui.horizontal_wrapped(|ui| {
-            let r = ui.add(TextEdit::singleline(&mut self.addons.link).hint_text("Or paste a GitHub link to a skill or a collection").desired_width(360.0));
+            let r = ui.add(TextEdit::singleline(&mut self.addons.link).align(egui::Align2::LEFT_CENTER).hint_text("Or paste a GitHub link to a skill or a collection").desired_width(360.0));
             let go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if (plain(ui, t, "Look").clicked() || go) && !self.addons.link.trim().is_empty() {
                 start = Some(self.addons.link.trim().to_string());
@@ -959,7 +967,7 @@ impl Prefs {
                     });
                 });
             });
-            ui.add_space(2.0);
+            ui.add_space(4.0);
         }
         if let Some(link) = start.filter(|_| self.addons.job.is_none()) {
             let slot = Arc::new(Mutex::new(None));
@@ -1043,7 +1051,7 @@ impl Prefs {
                     });
                 });
             });
-            ui.add_space(2.0);
+            ui.add_space(4.0);
         }
 
     }
@@ -1085,11 +1093,10 @@ impl Prefs {
         if *sel >= found.len() {
             *sel = 0;
         }
-        let m = Modal::new(Id::unique("addon-browse")).show(ui.ctx(), |ui| {
-            ui.set_width(w);
-            ui.set_height(h);
+        let m = Modal::new(Id::unique("addon-browse")).frame(Frame::window(&ui.ctx().global_style())).show(ui.ctx(), |ui| dialog_body(ui, w, |ui| {
+            let wide = ui.available_width() >= theme::EXPANDED;
             // Header.
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(ic::LIGHTNING).size(20.0).color(t.accent));
                 ui.label(strong(link.trim_start_matches("https://github.com/"), t, 4.0));
                 ui.label(txt(format!("{} skill{}", found.len(), if found.len() == 1 { "" } else { "s" }), t, -0.5, t.muted));
@@ -1102,8 +1109,8 @@ impl Prefs {
             });
             ui.add_space(8.0);
             // Toolbar.
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(filter).hint_text(format!("{}  Filter skills", ic::MAGNIFYING_GLASS)).desired_width(300.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(TextEdit::singleline(filter).hint_text(format!("{}  Filter skills", ic::MAGNIFYING_GLASS)).desired_width(ui.available_width().min(300.)));
                 let all = !shown.is_empty() && shown.iter().all(|n| picked[*n]);
                 if plain(ui, t, if all { "Pick none" } else { "Pick all" }).clicked() {
                     for n in &shown {
@@ -1114,54 +1121,29 @@ impl Prefs {
                 ui.label(txt(format!("{n} picked"), t, -1.0, if n > 0 { t.text } else { t.muted }));
             });
             ui.add_space(8.0);
-            // The footer is placed first, from the bottom up, so the list and preview fill the rest.
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.label(txt("Skills are instructions the agents follow, and some include scripts they run. Read them, and install only from authors you trust.", t, -2.5, t.muted));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(txt("Install for", t, -0.5, t.muted));
-                    for x in skill_agents {
-                        let mut on = to.includes(*x);
-                        if toggle(ui, t, &mut on, &format!("Install for {}", x.name())).changed() {
-                            to.0 ^= x.target().0;
-                        }
-                        ui.label(txt(x.name(), t, -0.5, t.text));
-                        ui.add_space(6.0);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let n = picked.iter().filter(|p| **p).count();
-                        if installing.is_some() {
-                            ui.label(txt("Installing…", t, -0.5, t.muted));
-                            if t.anim { ui.spinner(); }
-                        } else {
-                            ui.add_enabled_ui(n > 0 && to.0 != 0, |ui| {
-                                install = primary(ui, t, &format!("Install {n} skill{}", if n == 1 { "" } else { "s" })).clicked();
-                            });
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.separator();
+            ui.vertical(|ui| {
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    let body_h = ui.available_height().max(200.0);
-                    let list_w = (ui.available_width() * 0.42).clamp(280.0, 480.0);
-                    ui.horizontal_top(|ui| {
+                    let body_h = if wide { (h - 240.).max(200.) } else { (h * 0.42).max(184.) };
+                    let list_w = if wide { (ui.available_width() - 16.) * 0.5 } else { ui.available_width() };
+                    ui.with_layout(if wide { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) }, |ui| {
                         // The list, laying out only the rows on screen.
-                        ui.allocate_ui_with_layout(vec2(list_w, body_h), Layout::top_down(Align::Min), |ui| {
-                            const ROW: f32 = 66.0;
-                            ScrollArea::vertical().id_salt("addon-list").auto_shrink([false, false]).max_height(body_h).show_rows(ui, ROW, shown.len(), |ui, range| {
+                        ui.allocate_ui_with_layout(vec2(list_w, if wide { body_h } else { body_h.min((shown.len().max(1) as f32) * (t.size * 2. + 48.)) }), Layout::top_down(Align::Min), |ui| {
+                            let row_height = theme::snap(t.size * 2. + 36.);
+                            ScrollArea::vertical().id_salt("addon-list").auto_shrink([false, !wide]).max_height(body_h).show_rows(ui, row_height, shown.len(), |ui, range| {
                                 for &n in &shown[range] {
                                     let f = &found[n];
-                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW - 4.0), Sense::click());
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
                                     let chosen = *sel == n;
                                     let fill = if chosen { mix(t.raised, t.accent, 0.12) } else if resp.hovered() { t.hover() } else { t.raised };
                                     ui.painter().rect(rect, t.r_small(), fill, Stroke::new(1.0, if chosen { mix(t.line, t.accent, 0.7) } else { t.line }), StrokeKind::Inside);
+                                    focus_ring(ui, t, &resp);
+                                    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, &f.name));
                                     if resp.clicked() {
                                         *sel = n;
                                     }
-                                    let mut c = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 8.0))).layout(Layout::left_to_right(Align::Center)));
+                                    let mut c = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 8.0))).layout(Layout::left_to_right(Align::Center)));
                                     toggle(&mut c, t, &mut picked[n], &format!("Install {}", f.name));
-                                    c.add_space(6.0);
+                                    c.add_space(4.0);
                                     c.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             ui.add(Label::new(strong(&f.name, t, -0.5)).truncate().selectable(false));
@@ -1175,12 +1157,11 @@ impl Prefs {
                                 }
                             });
                         });
-                        ui.separator();
                         // The selected skill in full.
                         ui.allocate_ui_with_layout(vec2(ui.available_width(), body_h), Layout::top_down(Align::Min), |ui| {
                             if let Some(f) = found.get(*sel) {
                                 ui.horizontal(|ui| {
-                                    ui.label(strong(&f.name, t, 3.0));
+                                    ui.add(Label::new(strong(&f.name, t, 3.0)).truncate()).on_hover_text(&f.name);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let mut on = picked[*sel];
                                         toggle(ui, t, &mut on, &format!("Install {}", f.name));
@@ -1198,18 +1179,44 @@ impl Prefs {
                                 if let Some((_, files)) = preview_files.as_ref() {
                                     ui.add(Label::new(txt(files, t, -2.0, t.muted)).truncate()).on_hover_text(files);
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
                                 Frame::new().fill(t.bg).corner_radius(t.r_small()).inner_margin(Margin::same(12)).show(ui, |ui| {
-                                    ScrollArea::vertical().id_salt(("addon-preview", *sel)).auto_shrink([false, false]).max_height(ui.available_height() - 8.0).show(ui, |ui| {
-                                        ui.add(Label::new(RichText::new(&f.body).font(FontId::monospace(12.5)).color(t.text)).wrap());
+                                    ScrollArea::vertical().id_salt(("addon-preview", *sel)).auto_shrink([false, false]).max_height((ui.available_height() - 8.).max(80.)).show(ui, |ui| {
+                                        ui.add(Label::new(RichText::new(&f.body).font(t.mono()).color(t.text)).wrap());
                                     });
                                 });
                             }
                         });
                     });
                 });
+                ui.label(txt("Skills are instructions the agents follow, and some include scripts they run. Read them, and install only from authors you trust.", t, -2.5, t.muted));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(txt("Install for", t, -0.5, t.muted));
+                    for x in skill_agents {
+                        let mut on = to.includes(*x);
+                        if toggle(ui, t, &mut on, &format!("Install for {}", x.name())).changed() {
+                            to.0 ^= x.target().0;
+                        }
+                        ui.label(txt(x.name(), t, -0.5, t.text));
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        let n = picked.iter().filter(|p| **p).count();
+                        if installing.is_some() {
+                            ui.label(txt("Installing…", t, -0.5, t.muted));
+                            if t.anim { ui.spinner(); }
+                        } else {
+                            ui.add_enabled_ui(n > 0 && to.0 != 0, |ui| {
+                                install = primary(ui, t, &format!("Install {n} skill{}", if n == 1 { "" } else { "s" })).clicked();
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
             });
-        });
+        }));
         if install && installing.is_none() {
             let jobs: Vec<_> = found.iter().zip(picked.iter()).filter(|(_, p)| **p).flat_map(|(f, _)| to.agents().into_iter().filter(|x| skill_agents.contains(x)).map(move |x| (x, f.name.clone(), f.dir.clone(), f.dir.is_none().then(|| f.body.clone())))).collect();
             let slot = Arc::new(Mutex::new(None));
@@ -1267,7 +1274,7 @@ impl Prefs {
         }
         title(ui, t, "Skills", "Claude switches apply in Tandem. ChatGPT switches also update Codex. Grok and Cursor skills stay on.");
         ui.horizontal_wrapped(|ui| {
-            ui.add(TextEdit::singleline(&mut self.skill_q).hint_text("Find a skill").desired_width(240.0));
+            ui.add(TextEdit::singleline(&mut self.skill_q).align(egui::Align2::LEFT_CENTER).hint_text("Find a skill").desired_width(240.0));
             if plain(ui, t, "Browse skills").clicked() {
                 self.addons.category = Category::General;
                 self.tab = Tab::Addons;
@@ -1285,7 +1292,7 @@ impl Prefs {
         if let Some((a, name, desc)) = &mut self.new_skill {
             let (mut make, mut cancel) = (false, false);
             let who: Vec<(Agent, &str, Color32)> = e.team().into_iter().filter(|a| a.i() < 4).map(|a| (a, a.name(), t.agent(a))).collect();
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             card(ui, t, |ui| {
                 ui.set_width(ui.available_width());
                 if !who.is_empty() {
@@ -1338,7 +1345,7 @@ impl Prefs {
                 let lack: Vec<Agent> = team.iter().copied().filter(|o| *o != a && o.i() < 4 && !names[o.i()].contains(&r.name)).collect();
                 let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(rect.min, vec2(rect.width(), row_height - 4.0))).layout(Layout::top_down(Align::Min)));
                 let ui = &mut child;
-                Frame::new().fill(t.raised).stroke(Stroke::new(1., t.line)).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                Frame::new().fill(t.raised).stroke(Stroke::new(1., t.line)).corner_radius(t.r()).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_height(row_height - 4.0 - 22.0);
                     ui.horizontal(|ui| {
@@ -1361,14 +1368,13 @@ impl Prefs {
                             if !lack.is_empty() {
                                 let b = icon(ui, t, ic::COPY_SIMPLE, "Copy to another agent");
                                 let mut to = None;
-                                Popup::menu(&b).width(180.0).show(|ui| {
-                                    ui.set_width(180.0);
+                                Popup::menu(&b).show(|ui| menu_body(ui, 256., |ui| {
                                     for o in &lack {
                                         if menu_item(ui, t, ic::COPY_SIMPLE, &format!("Copy to {}", o.name())) {
                                             to = Some(*o);
                                         }
                                     }
-                                });
+                                }));
                                 if let Some(o) = to {
                                     let dir = std::path::Path::new(&r.path).parent().map(|p| p.to_path_buf());
                                     match write_skill(o, &r.name, "", dir.as_deref()) {
@@ -1477,7 +1483,7 @@ fn title(ui: &mut Ui, t: &Theme, s: &str, hint: &str) {
     if !hint.is_empty() {
         ui.add(Label::new(txt(hint, t, -0.5, t.muted)).wrap());
     }
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 }
 
 fn pick<'a>(ui: &mut Ui, t: &Theme, id: impl std::hash::Hash + std::fmt::Debug, cur: &str, opts: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Option<String> {
@@ -1488,17 +1494,14 @@ fn pick<'a>(ui: &mut Ui, t: &Theme, id: impl std::hash::Hash + std::fmt::Debug, 
             .truncate().fill(t.raised).stroke(Stroke::new(1.0, t.line)))
     }).inner;
     let mut out = None;
-    Popup::menu(&r).width(300.0).show(|ui| {
-        ui.set_width(300.0);
-        ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-            for o in &opts {
-                if choice(ui, t, o.0 == cur, o.1, o.2, t.accent) {
-                    out = Some(o.0.to_string());
-                    ui.close();
-                }
+    Popup::menu(&r).show(|ui| menu_body(ui, 304., |ui| {
+        for o in &opts {
+            if choice(ui, t, o.0 == cur, o.1, o.2, t.accent) {
+                out = Some(o.0.to_string());
+                ui.close();
             }
-        });
-    });
+        }
+    }));
     out
 }
 
@@ -1508,7 +1511,7 @@ fn agent_picker(ui: &mut Ui, t: &Theme, e: &Engine, selected: &mut Option<Agent>
     let a = selected.get_or_insert_with(|| team.first().copied().unwrap_or(Agent::Claude));
     ui.horizontal(|ui| {
         ui.label(strong("Agent", t, 0.0));
-        ComboBox::from_id_salt("agent-preferences").width(210.0).selected_text(a.name()).show_ui(ui, |ui| {
+        ComboBox::from_id_salt("agent-preferences").width(210.0).selected_text(a.name()).show_choices(ui, |ui| {
             for (in_team, label) in [(true, "Your team"), (false, "Other agents")] {
                 let mut choices = Agent::ALL.into_iter().filter(|a| team.contains(a) == in_team).peekable();
                 if choices.peek().is_none() { continue; }
@@ -1519,7 +1522,7 @@ fn agent_picker(ui: &mut Ui, t: &Theme, e: &Engine, selected: &mut Option<Agent>
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     *a
 }
 
@@ -1563,14 +1566,14 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>
     let d = &mut e.set.defaults;
     row(ui, t, "Send to", "", |ui| super::chat::targets(ui, t, &team, &mut d.target));
     row(ui, t, "Workflow", d.flow.hint(), |ui| {
-        ComboBox::from_id_salt("default-workflow").selected_text(d.flow.label()).show_ui(ui, |ui| {
+        ComboBox::from_id_salt("default-workflow").selected_text(d.flow.label()).show_choices(ui, |ui| {
             for flow in Flow::ALL {
                 ui.selectable_value(&mut d.flow, flow, flow.label()).on_hover_text(flow.hint());
             }
         });
     });
     row(ui, t, "Goes first", "", |ui| {
-        ComboBox::from_id_salt("default-lead").selected_text(d.lead.name()).show_ui(ui, |ui| {
+        ComboBox::from_id_salt("default-lead").selected_text(d.lead.name()).show_choices(ui, |ui| {
             for a in team {
                 ui.selectable_value(&mut d.lead, a, a.name());
             }
@@ -1621,7 +1624,7 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine, editor: &mut super::editor
             s.tools_collapsed = s.compact;
         }
     });
-    row(ui,t,"Collapse chat toolbar","Use the chevron in any chat to show or hide tools.",|ui| toggle(ui,t,&mut s.tools_collapsed,"Collapse chat toolbar"));
+    row(ui,t,"Collapse chat toolbar","Keep only the chat menu. You can also change this from the menu itself.",|ui| toggle(ui,t,&mut s.tools_collapsed,"Collapse chat toolbar"));
     section(ui, t, "Size and spacing");
     row(ui, t, "Interface scale", "Resize text, icons and controls together.", |ui| {
         // Scaling while dragging would move the slider under the pointer.
@@ -1634,7 +1637,7 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine, editor: &mut super::editor
     });
     row(ui, t, "Chat width", "Limit the line length on wider screens.", |ui| ui.add(Slider::new(&mut s.chat_width, 560.0..=1400.0).step_by(20.0).suffix(" pt")));
     section(ui, t, "Team office");
-    row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The eye button always opens the office.", |ui| {
+    row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The chat menu always opens the office.", |ui| {
         toggle(ui, t, &mut s.offer_office, "Offer to watch agents work")
     });
     section(ui, t, "Motion and scrolling");
@@ -1649,7 +1652,7 @@ fn personality(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Age
     ui.push_id(a, |ui| {
         let p = e.set.persona_mut(a);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             for (n, d) in PERSONAS {
                 let on = p.preset == n;
                 let r = ui.add(Button::new(txt(n, t, -0.5, if on { t.accent } else { t.text })).fill(if on { t.tint(t.accent, 0.15) } else { t.raised }));
@@ -1712,7 +1715,7 @@ fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
         let hint = ["For example: writing and fixing code", "For example: ideas, planning, second opinions", "For example: fast answers, what people say on X", "For example: quick edits, other models"].get(a.i()).copied().unwrap_or("For example: what it does best");
         ui.add_space(4.0);
         ui.label(RichText::new(a.name()).font(t.b(-0.5)).color(t.agent(a)));
-        ui.add(TextEdit::singleline(&mut s.strengths[a.i()]).id_salt(("strength", a.i())).hint_text(hint).desired_width(f32::INFINITY));
+        ui.add(TextEdit::singleline(&mut s.strengths[a.i()]).align(egui::Align2::LEFT_CENTER).id_salt(("strength", a.i())).hint_text(hint).desired_width(f32::INFINITY));
     }
 }
 
@@ -1758,12 +1761,12 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
         {
             s.projects_root = p.to_string_lossy().to_string();
         }
-        ui.add(TextEdit::singleline(&mut s.projects_root).desired_width(240.0));
+        ui.add(TextEdit::singleline(&mut s.projects_root).align(egui::Align2::LEFT_CENTER).desired_width(240.0));
     });
-    row(ui, t, "Terminal program", "", |ui| ui.add(TextEdit::singleline(&mut s.shell).desired_width(240.0)));
+    row(ui, t, "Terminal program", "", |ui| ui.add(TextEdit::singleline(&mut s.shell).align(egui::Align2::LEFT_CENTER).desired_width(240.0)));
     section(ui, t, "Browser");
-    row(ui, t, "Home page", "", |ui| ui.add(TextEdit::singleline(&mut s.home_url).desired_width(240.0)));
-    row(ui, t, "Browser program", "Empty finds Chrome, Edge or Brave. Uses its own profile, separate from your usual one", |ui| ui.add(TextEdit::singleline(&mut s.chrome_path).desired_width(240.0)));
+    row(ui, t, "Home page", "", |ui| ui.add(TextEdit::singleline(&mut s.home_url).align(egui::Align2::LEFT_CENTER).desired_width(240.0)));
+    row(ui, t, "Browser program", "Empty finds Chrome, Edge or Brave. Uses its own profile, separate from your usual one", |ui| ui.add(TextEdit::singleline(&mut s.chrome_path).align(egui::Align2::LEFT_CENTER).desired_width(240.0)));
     section(ui, t, "Keyboard");
     for (k, d) in [("Ctrl N", "New chat"), ("Ctrl K", "Search chats"), ("Ctrl F", "Find in this chat"), ("Ctrl B", "Sidebar"), ("Ctrl J", "Terminal"), ("Ctrl E", "Side panel"), ("Ctrl 1 to 5", "Send to everyone, or to one agent"), ("Ctrl ,", "Settings"), ("Esc", "Stop the agents")] {
         row(ui, t, d, "", |ui| ui.label(RichText::new(k).font(t.mono()).color(t.muted)));
