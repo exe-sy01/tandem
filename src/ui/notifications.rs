@@ -184,20 +184,27 @@ impl Notices {
         }
         let screen = ctx.content_rect();
         let width = (screen.width() - 32.).clamp(140., 380.);
+        let top = if t.compact { 48. } else { 64. };
+        // A command may use the whole window, so its buttons stay in view.
+        let height = if self.0.iter().any(|n| n.command.is_some()) {
+            screen.height() - top - 16.
+        } else {
+            screen.height() * 0.55
+        }
+        .max(120.);
         let mut remove = None;
         Area::new(Id::unique("toasts"))
-            .anchor(
-                Align2::RIGHT_TOP,
-                vec2(-16., if t.compact { 48. } else { 64. }),
-            )
+            .anchor(Align2::RIGHT_TOP, vec2(-16., top))
             .order(Order::Foreground)
             .movable(false)
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_width(width);
+                // The area remembers its last size, which would keep it from growing.
+                ui.set_max_height(height);
                 ui.spacing_mut().item_spacing.y = 4.;
                 ScrollArea::vertical()
-                    .max_height((screen.height() * 0.55).max(120.))
+                    .max_height(height)
                     .show(ui, |ui| {
                         for (i, n) in self.0.iter_mut().enumerate() {
                             let left = engine::TOAST_LIFETIME.as_secs_f32()
@@ -265,19 +272,12 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(any(windows, ta
                                 "Installed update · restart pending"
                             },
                         );
-                        ui.add(
-                            Label::new(txt(
-                                if notes.is_empty() {
-                                    "No release notes were published for this update."
-                                } else {
-                                    notes
-                                },
-                                t,
-                                0.,
-                                t.text,
-                            ))
-                            .wrap(),
-                        );
+                        let notes = if notes.is_empty() {
+                            "No release notes were published for this update."
+                        } else {
+                            notes
+                        };
+                        ui.push_id("release-notes", |ui| md::show(ui, t, &md::parse(notes), t.text));
                         ui.separator();
                     }
                     #[cfg(any(windows, target_os = "linux"))]
@@ -319,6 +319,47 @@ mod tests {
         assert_eq!(opacity(0.2,0.4),0.5);
         assert_eq!(opacity(0.,0.4),0.);
         assert_eq!(opacity(0.2,0.),1.);
+    }
+
+    #[test]
+    fn command_buttons_are_visible_after_a_shorter_notice() {
+        let (mut e, _rx, _) = crate::engine::tests::engine();
+        let t = Theme::new(&e.set);
+        let ctx = Context::default();
+        theme::load_fonts(&ctx, "Inter", "Commit Mono", "");
+        t.apply(&ctx, 1.);
+        let (mut notices, mut prefs) = (Notices::default(), prefs::Prefs::default());
+        let mut draw = |notices: &mut Notices, height: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., height))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| notices.show(ui.ctx(), &t, &mut e, &mut prefs));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        for height in [900., 480.] {
+            notices.push("Saved".into(), false, None);
+            for _ in 0..4 { draw(&mut notices, height); }
+            let command = Command {
+                title: "Playwright setup".into(),
+                exe: "claude".into(),
+                args: "mcp add --scope user playwright -- npx -y @playwright/mcp@latest --browser chrome --user-data-dir /home/someone/.local/share/tandem/browser"
+                    .split(' ').map(Into::into).collect(),
+                cwd: String::new(),
+            };
+            notices.push("Playwright setup".into(), false, Some(command));
+            let mut shapes = vec![];
+            for _ in 0..4 { shapes = draw(&mut notices, height); }
+            for label in ["Run command", "Copy"] {
+                let (clip, text) = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(x) if x.galley.text() == label => Some((s.clip_rect, x.visual_bounding_rect())),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{label} is not drawn at height {height}"));
+                assert!(clip.contains_rect(text), "{label} is cut off at height {height}: {text:?} in {clip:?}");
+            }
+            notices.0.clear();
+        }
     }
 
     #[test]
