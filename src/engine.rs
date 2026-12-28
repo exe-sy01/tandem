@@ -60,6 +60,7 @@ pub struct Run {
     pub model_live: String,
     thread_open: bool,
     waiting_cli: bool,
+    waiting_skills: bool,
     /// What the thread was opened with, for its first turn.
     codex_cfg: Option<AgentCfg>,
     turn: String,
@@ -125,6 +126,7 @@ enum Sent {
 impl Run {
     fn begin_turn(&mut self, turn: u64) {
         self.turn_no = turn;
+        self.waiting_skills = false;
         self.used_skills.clear();
         self.api_usage = Default::default();
         self.skill_query = None;
@@ -246,6 +248,9 @@ impl FlowRun {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffKind { Message, Assignment, Result }
+
 pub struct Session {
     pub id: String,
     pub title: String,
@@ -261,9 +266,10 @@ pub struct Session {
     pub preview: String,
     pub items: Vec<Item>,
     pub grouping_revision: u64,
-    /// Short-lived, content-free events for the office. Never persisted.
-    pub handoffs: std::collections::VecDeque<(Instant, Agent, Agent)>,
+    /// Short-lived, content-free events for chat companions. Never persisted.
+    pub handoffs: std::collections::VecDeque<(Instant, Agent, Agent, HandoffKind)>,
     pub loaded: bool,
+    pub loading: bool,
     pub run: [Run; N],
     pub flow: Option<FlowRun>,
     pub work: WorkState,
@@ -304,9 +310,12 @@ pub struct MergeRun {
 
 impl Session {
     pub(crate) fn handoff(&mut self, from: Agent, to: Agent) {
+        self.record_handoff(from, to, HandoffKind::Message);
+    }
+    fn record_handoff(&mut self, from: Agent, to: Agent, kind: HandoffKind) {
         if from == to { return }
         if self.handoffs.len() >= 48 { self.handoffs.pop_front(); }
-        self.handoffs.push_back((Instant::now(), from, to));
+        self.handoffs.push_back((Instant::now(), from, to, kind));
     }
     pub fn saving_baseline(&self, a: Agent) -> bool {
         self.flow.as_ref().is_some_and(|f| f.lead == a && f.review.baseline_job.is_some())
@@ -340,13 +349,10 @@ impl Session {
         Self {
             id: r.id, title: r.title, cwd: r.cwd, pinned: r.pinned, archived: r.archived, created: r.created, updated: r.updated,
             ids: r.ids, seen: r.seen, cfg: r.cfg, preview: r.preview,
-            items: vec![], loaded: false, run: Default::default(), flow: None, work, work_dirty, flow_request: None, task_waiters: vec![], pumping: false, approvals: vec![],
+            items: vec![], loaded: false, loading: false, run: Default::default(), flow: None, work, work_dirty, flow_request: None, task_waiters: vec![], pumping: false, approvals: vec![],
             todos: Default::default(), notes: Default::default(), asks: vec![], asks_left: 0, delivered: Default::default(),
             grouping_revision: 0, handoffs: Default::default(), live_ids: HashMap::new(), dirty: BTreeSet::new(), row_dirty: false, unread: false, draft: String::new(), attach: vec![], checkpoints: vec![], copy_changes: Default::default(), merge: None,
         }
-    }
-    pub fn office_changed(&mut self) {
-        self.work_dirty = true;
     }
     pub fn work_status(&self) -> Value {
         self.work.status()
@@ -464,6 +470,7 @@ impl Session {
             _ if r.asking == Some(a) => format!("{} is waiting for your answer.", o.name()),
             _ if r.asking.is_some() => format!("{} is waiting for an answer from {}.", o.name(), r.asking.map_or("", |x| x.name())),
             State::Starting if r.snapshot_deadline.is_some() => format!("{} is waiting for the undo checkpoint.", o.name()),
+            State::Starting if r.waiting_skills => format!("{} is waiting for the skill list.", o.name()),
             State::Starting if r.waiting_cli => format!("{} is waiting for its program to be detected.", o.name()),
             State::Starting => format!("{} is starting on a message.", o.name()),
             State::Working => {
@@ -627,6 +634,8 @@ pub struct Engine {
     pub daily: Vec<(String, u64)>,
     pub mcp: [Vec<McpRow>; N],
     pub skills: [Vec<SkillRow>; N],
+    skill_folder: Option<String>,
+    scanning_skills: bool,
     pub toasts: Vec<Toast>,
     pub browser: Option<Browser>,
     /// A panel the UI should bring forward.
@@ -670,7 +679,7 @@ impl Engine {
             bot_listener: crate::grok_bots::Listener::restore(&store, &tx, set.bot_tunnel, wake.clone()),
             api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
-            commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
+            commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), skill_folder: None, scanning_skills: false, toasts: vec![], browser: None, show: None,
             sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
         })
@@ -824,11 +833,57 @@ impl Engine {
             }
         });
     }
-    pub fn refresh_skills(&mut self, cwd: &str) {
-        self.skills[0] = claude::skill_rows(cwd, &self.set.claude_skills_off);
-        for a in [Agent::Grok, Agent::Cursor] {
-            self.skills[a.i()] = acp::skill_rows(a, cwd);
+    // User catalogues can contain thousands of files. Read them once on a
+    // worker and keep project rows separate when switching workspaces.
+    pub fn select_skills(&mut self, cwd: &str) {
+        if self.skill_folder.as_deref() == Some(cwd) { return; }
+        if self.skill_folder.is_none() {
+            self.scanning_skills = true;
+            let tx = self.tx.clone();
+            let off = self.set.claude_skills_off.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::UserSkills([
+                    claude::skill_rows("", &off, true),
+                    acp::skill_rows(Agent::Grok, "", true),
+                    acp::skill_rows(Agent::Cursor, "", true),
+                ]));
+            });
         }
+        self.skill_folder = Some(cwd.into());
+        for a in [Agent::Claude, Agent::Grok, Agent::Cursor] {
+            let rows = &mut self.skills[a.i()];
+            rows.retain(|row| row.scope == "user");
+            rows.extend(if a == Agent::Claude {
+                claude::skill_rows(cwd, &self.set.claude_skills_off, false)
+            } else { acp::skill_rows(a, cwd, false) });
+            rows.sort_by_cached_key(|r| r.name.to_lowercase());
+        }
+        self.refresh_codex_skills(cwd);
+    }
+
+    pub fn refresh_skills(&mut self, cwd: &str) {
+        self.skill_folder = Some(cwd.into());
+        self.skills[0] = claude::skill_rows(cwd, &self.set.claude_skills_off, true);
+        for a in [Agent::Grok, Agent::Cursor] {
+            self.skills[a.i()] = acp::skill_rows(a, cwd, true);
+        }
+        self.refresh_codex_skills(cwd);
+        self.skills_ready();
+    }
+
+    fn skills_ready(&mut self) {
+        self.scanning_skills = false;
+        for i in 0..self.sessions.len() {
+            for a in Agent::ALL {
+                let run = &mut self.sessions[i].run[a.i()];
+                if std::mem::take(&mut run.waiting_skills) && run.state == State::Starting {
+                    self.launch(i, a);
+                }
+            }
+        }
+    }
+
+    fn refresh_codex_skills(&mut self, cwd: &str) {
         if let Some(c) = &mut self.codex {
             let cwds: Vec<&str> = if cwd.is_empty() { vec![] } else { vec![cwd] };
             c.call(Tag::Skills, "skills/list", json!({"cwds":cwds,"forceReload":true}));
@@ -993,6 +1048,29 @@ impl Engine {
         self.set.save();
     }
 
+    // Desktop navigation can paint immediately. Commands and remote clients
+    // still use load() when they need a complete transcript synchronously.
+    pub fn request_chat(&mut self, id: &str) {
+        let Some(i) = self.idx(id) else { return };
+        if self.sessions[i].loaded { return self.watch_project(i); }
+        if self.sessions[i].loading { return; }
+        let Some(path) = self.store.db.path().filter(|p| !p.is_empty()).map(String::from) else {
+            return self.open_chat(id);
+        };
+        self.sessions[i].loading = true;
+        let (tx, id) = (self.tx.clone(), id.to_owned());
+        std::thread::spawn(move || {
+            let read = || -> anyhow::Result<_> {
+                let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let reader = Store { db };
+                reader.db.execute_batch("BEGIN")?;
+                Ok((reader.items(&id)?, reader.checkpoints(&id)))
+            };
+            let result = read().map_err(|err| err.to_string());
+            let _ = tx.send(Msg::History { id, result });
+        });
+    }
+
     pub fn open_chat(&mut self, id: &str) {
         self.load(id);
         if let Some(i) = self.idx(id) { self.watch_project(i); }
@@ -1005,7 +1083,12 @@ impl Engine {
         }
         let items = self.store.items(id).unwrap_or_default();
         let checkpoints = self.store.checkpoints(id);
+        self.install_history(i, items, checkpoints);
+    }
+
+    fn install_history(&mut self, i: usize, items: Vec<Item>, checkpoints: Vec<Checkpoint>) {
         let s = &mut self.sessions[i];
+        s.loading = false;
         s.items = items;
         s.checkpoints = checkpoints;
         s.loaded = true;
@@ -1107,11 +1190,6 @@ impl Engine {
     // ---- sending ----
 
     pub fn send(&mut self, id: &str, out: Outgoing) {
-        self.send_in_mode(id, out, None);
-    }
-
-    // Office requests use an explicit workflow without changing the composer.
-    pub(crate) fn send_in_mode(&mut self, id: &str, out: Outgoing, mode: Option<Flow>) {
         self.load(id);
         let Some(i) = self.idx(id) else { return };
         if crate::util::design_preview() {
@@ -1127,7 +1205,7 @@ impl Engine {
             return;
         }
         let mut prompt = Prompt::new(out);
-        prompt.mode = mode.or(Some(self.sessions[i].cfg.flow));
+        prompt.mode = Some(self.sessions[i].cfg.flow);
         self.sessions[i].work.queue.push_back(prompt);
         if self.persist_work(i) {
             self.pump(i);
@@ -1971,6 +2049,10 @@ impl Engine {
             return self.fail(i, a, format!("Enable {} in Settings › Accounts to send to it.", a.name()));
         }
         let talk = self.sessions[i].cfg.talk;
+        if self.scanning_skills && a != Agent::Codex {
+            self.sessions[i].run[a.i()].waiting_skills = true;
+            return;
+        }
         if a != Agent::Codex { self.prepare_skills(i, a); }
         let mut system = self.system_prompt(a, talk);
         if !self.set.api_text_only.contains(&a) {
@@ -2260,6 +2342,10 @@ impl Engine {
             return;
         }
         let r = &mut s.run[a.i()];
+        if std::mem::take(&mut r.waiting_skills) {
+            r.stopping = true;
+            return self.turn_done(i, a, None);
+        }
         if a.api().is_some() {
             r.stopping = true;
             r.api_task.take();
@@ -2371,6 +2457,28 @@ impl Engine {
 
     pub fn handle(&mut self, m: Msg) {
         match m {
+            Msg::UserSkills(catalogues) => {
+                if !self.scanning_skills { return; }
+                for (a, mut rows) in [Agent::Claude, Agent::Grok, Agent::Cursor].into_iter().zip(catalogues) {
+                    rows.append(&mut self.skills[a.i()]);
+                    rows.sort_by_cached_key(|r| r.name.to_lowercase());
+                    self.skills[a.i()] = rows;
+                }
+                self.skills_ready();
+            }
+            Msg::History { id, result } => {
+                // A synchronous operation may have loaded and edited it meanwhile.
+                let Some(i) = self.idx(&id) else { return };
+                if !self.sessions[i].loading || self.sessions[i].loaded { return; }
+                self.sessions[i].loading = false;
+                match result {
+                    Ok((items, checkpoints)) => {
+                        self.install_history(i, items, checkpoints);
+                        self.watch_project(i);
+                    }
+                    Err(err) => self.toast(format!("Could not load chat. {err}"), true),
+                }
+            }
             Msg::Agent { session, agent, run, ev } => {
                 if let Some(i) = self.idx(&session)
                     && self.sessions[i].run[agent.i()].run == run
@@ -2516,7 +2624,7 @@ impl Engine {
                 self.connect(a);
                 if a == Agent::Codex {
                     let cwd = self.idx(&self.set.last_session).map_or_else(String::new, |i| self.sessions[i].cwd.clone());
-                    self.refresh_skills(&cwd);
+                    self.refresh_codex_skills(&cwd);
                 }
                 // Messages sent while still looking for the program.
                 for i in 0..self.sessions.len() {
@@ -2986,10 +3094,6 @@ impl Engine {
         let s = &mut self.sessions[i];
         let was_busy = s.busy(a);
         let stopped = s.run[a.i()].stopping;
-        if was_busy && !stopped && error.is_none() {
-            s.work.office.coins = s.work.office.coins.saturating_add(5);
-            s.work_dirty = true;
-        }
         // Agents report an interrupted turn as a failure; the user asked for it.
         let error = error.filter(|_| !stopped);
         for n in 0..s.items.len() {
@@ -3075,7 +3179,7 @@ impl Engine {
                 None => json!({ "text": if text.is_empty() { "(no reply text)".to_string() } else { clean_tags(&text) } }),
             });
             s.run[o.i()].asking = None;
-            if error.is_none() && !stopped { s.handoff(a, o); }
+            if error.is_none() && !stopped { s.record_handoff(a, o, HandoffKind::Result); }
             // The asker already has this reply as its tool result.
             if let Some(it) = s.items.iter().rev().find(|x| x.author == a.author() && matches!(x.body, Body::Text { .. })) {
                 s.delivered[o.i()].insert(it.id.clone());
@@ -3497,7 +3601,7 @@ impl Engine {
             task.from.name(), task.id, task.title, task.message,
             if task.resumed { "This task was interrupted. Inspect existing work and prior actions before continuing." } else { "Include what you checked and any open issues." }
         ) };
-        self.sessions[i].handoff(task.from, task.to);
+        self.sessions[i].record_handoff(task.from, task.to, HandoffKind::Assignment);
         self.sessions[i].run[task.to.i()].peer_task = Some(task.id);
         self.start_turn(i, task.to, prompt, vec![], None);
         true
@@ -3513,7 +3617,7 @@ impl Engine {
         }
         let board = task.board.clone();
         let recipient = task.from;
-        if state == TaskState::Completed { self.sessions[i].handoff(agent, recipient); }
+        if state == TaskState::Completed { self.sessions[i].record_handoff(agent, recipient, HandoffKind::Result); }
         self.persist_work(i);
         if let Some(board) = board { self.board_report(i, &board); }
         self.check_task_waiters(i);
@@ -4414,7 +4518,7 @@ pub(crate) mod tests {
             bot_listener: Default::default(),
             api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
-            commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), toasts: vec![], browser: None, show: None,
+            commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), skill_folder: None, scanning_skills: false, toasts: vec![], browser: None, show: None,
             sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
         };
@@ -4426,6 +4530,26 @@ pub(crate) mod tests {
         e.sessions.push(s);
         (e, rx, "s".into())
     }
+    #[test]
+    fn background_history_cannot_overwrite_a_newer_load() {
+        let (mut e, rx, id) = engine();
+        let item = Item::new(Author::User, Body::Thinking { text: "stored".into() });
+        e.store.save_session_and_items(&e.sessions[0].to_row(false), &[(0, &item)]).unwrap();
+        e.sessions[0].loaded = false;
+        e.request_chat(&id);
+        e.request_chat(&id);
+        assert!(e.sessions[0].loading);
+        e.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(e.sessions[0].items[0].id, item.id);
+        assert!(e.sessions[0].loaded && !e.sessions[0].loading);
+        e.sessions[0].loaded = false;
+        e.request_chat(&id);
+        e.load(&id);
+        e.sessions[0].items.clear();
+        e.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(e.sessions[0].items.is_empty());
+    }
+
     #[test]
     fn browser_screenshot_only_publishes_in_the_requesting_turn() {
         let (mut e, _rx, session) = engine();
@@ -4489,29 +4613,6 @@ pub(crate) mod tests {
         assert!(e.sessions[0].catch_up(Agent::Claude, None).contains("partial done"));
     }
 
-    #[test]
-    fn office_plan_keeps_composer_and_saves_the_room() {
-        let (mut e, _rx, id) = engine();
-        work(&mut e, Agent::Codex);
-        let s = &mut e.sessions[0];
-        s.cfg.flow = Flow::Chat;
-        s.cfg.target = Agent::Claude.target();
-        s.draft = "unsent draft".into();
-        s.work.office.cards.push("local only".into());
-        s.work.office.rooms = 2;
-        s.office_changed();
-        e.send_in_mode(&id, Outgoing {text:"agenda".into(), files:vec![], target: Target::PAIR}, Some(Flow::Plan));
-        let s=&e.sessions[0];
-        assert_eq!(s.cfg.flow,Flow::Chat);
-        assert_eq!(s.cfg.target,Agent::Claude.target());
-        assert_eq!(s.draft,"unsent draft");
-        assert_eq!(s.work.queue[0].mode,Some(Flow::Plan));
-        assert_eq!(s.work.queue[0].outgoing.target,Target::PAIR);
-        assert!(!s.work_status().to_string().contains("local only"));
-        let saved=e.store.sessions().unwrap().remove(0).work.unwrap().office;
-        assert_eq!(saved.cards,["local only"]);
-        assert_eq!(saved.rooms,2);
-    }
     #[test]
     fn busy_target_queues_and_free_one_does_not() {
         let (mut e, _rx, id) = engine();
@@ -5146,7 +5247,7 @@ pub(crate) mod tests {
         e.sessions[0].run[1].reply_to = Some((Agent::Claude, tx));
         tell(&mut e, Agent::Codex, "42");
         assert_eq!(rx.try_recv().unwrap()["text"], "42");
-        assert_eq!(e.sessions[0].handoffs.front().map(|&(_,a,b)| (a,b)), Some((Agent::Codex, Agent::Claude)));
+        assert_eq!(e.sessions[0].handoffs.front().map(|&(_,a,b,_)| (a,b)), Some((Agent::Codex, Agent::Claude)));
         // The rest of that turn is not a second answer.
         say(&mut e, Agent::Codex, "done");
         e.turn_done(0, Agent::Codex, None);
@@ -5637,8 +5738,8 @@ pub(crate) mod tests {
         let completed = result.try_recv().unwrap();
         assert_eq!(completed["structured"]["state"], "completed");
         assert_eq!(completed["structured"]["result"], "Build passed");
-        let visits: Vec<_> = e.sessions[0].handoffs.iter().map(|&(_, from, to)| (from, to)).collect();
-        assert_eq!(visits, [(Agent::Claude, Agent::Codex), (Agent::Codex, Agent::Claude)]);
+        let visits: Vec<_> = e.sessions[0].handoffs.iter().map(|&(_, from, to, kind)| (from, to, kind)).collect();
+        assert_eq!(visits, [(Agent::Claude, Agent::Codex, HandoffKind::Assignment), (Agent::Codex, Agent::Claude, HandoffKind::Result)]);
         assert_eq!(e.store.sessions().unwrap()[0].work.as_ref().unwrap().tasks[0].state, TaskState::Completed);
     }
     #[test]

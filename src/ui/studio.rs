@@ -550,7 +550,7 @@ impl Studio {
         if !s.handoffs.is_empty() {
             ui.separator();
             ui.label(strong("Recent handoffs", t, 1.));
-            for (_, a, b) in s.handoffs.iter().rev().take(12) {
+            for (_, a, b, _) in s.handoffs.iter().rev().take(12) {
                 ui.label(format!("{}  →  {}", a.name(), b.name()));
             }
         }

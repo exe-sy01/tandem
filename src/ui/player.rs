@@ -40,7 +40,7 @@ impl Player {
     pub fn show(&mut self, ui: &mut Ui, t: &Theme) {
         let (image, error) = {
             let mut view = self.browser.view.lock().unwrap();
-            if let Some(state) = view.office_events.drain(..).last() {
+            if let Some(state) = view.media_events.drain(..).last() {
                 self.state = state;
             }
             (view.frame.take(), view.error.clone())

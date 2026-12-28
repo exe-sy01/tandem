@@ -187,7 +187,7 @@ fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
     if query.trim().is_empty() { return true; }
     let words = match tab {
         Tab::Editor => "colors colours theme preview custom import export palette typography radius border agent background pattern randomise",
-        Tab::Appearance => "theme randomise layout motion animations scrolling smooth wheel middle click scale compact width office",
+        Tab::Appearance => "theme randomise layout motion animations scrolling smooth wheel middle click scale compact width pixel companions characters pets",
         Tab::Alerts => "alert audio sound effects flash taskbar attention approval notification completion",
         Tab::General => "update changelog enter thinking commands project terminal shell chat backup",
         Tab::Connections => "grok bots bridge cloudflare tunnel automatic reports connection callback",
@@ -1646,14 +1646,11 @@ fn appearance(ui: &mut Ui, t: &Theme, e: &mut Engine, editor: &mut super::editor
         ui.data_mut(|d| { if r.dragged() { d.insert_temp(Id::unique("scale"), v); } else { d.remove::<f32>(Id::unique("scale")); } });
     });
     row(ui, t, "Chat width", "Limit the line length on wider screens.", |ui| ui.add(Slider::new(&mut s.chat_width, 560.0..=1400.0).step_by(20.0).suffix(" pt")));
-    section(ui, t, "Team office");
-    row(ui, t, "Offer to watch agents work", "Show an invitation once per active chat per launch. The chat menu always opens the office.", |ui| {
-        toggle(ui, t, &mut s.offer_office, "Offer to watch agents work")
-    });
     section(ui, t, "Motion and scrolling");
     row(ui,t,"Middle-click scrolling","Click the wheel and move up or down. Click again or press Esc to stop.",|ui| toggle(ui,t,&mut s.middle_scroll,"Middle-click scrolling"));
     row(ui,t,"Smooth scrolling","Ease wheel movement and jumps independently of interface animations.",|ui| toggle(ui,t,&mut s.smooth_scroll,"Smooth scrolling"));
     row(ui, t, "Animations", "Smooth transitions between views and controls.", |ui| toggle(ui, t, &mut s.animations, "Animations"));
+    row(ui, t, "Pixel companions", "Show each enabled agent and its activity above the message box.", |ui| toggle(ui, t, &mut s.pixel_companions, "Pixel companions"));
 }
 
 fn personality(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>) {

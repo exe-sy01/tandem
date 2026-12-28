@@ -13,7 +13,6 @@ use tungstenite::{Message, WebSocket};
 
 pub enum Cmd {
     Open(String),
-    Office(Value),
     Media(Value),
     Back,
     Forward,
@@ -37,7 +36,7 @@ pub struct View {
     pub loading: bool,
     pub frame: Option<egui::ColorImage>,
     pub frame_no: u64,
-    pub office_events: std::collections::VecDeque<Value>,
+    pub media_events: std::collections::VecDeque<Value>,
     pub error: String,
     pub running: bool,
     pub tabs: Vec<(String, String)>,
@@ -47,7 +46,6 @@ pub struct View {
 pub struct Browser {
     pub view: Arc<Mutex<View>>,
     tx: Sender<Cmd>,
-    worker: std::thread::JoinHandle<()>,
 }
 
 // A pending Windows receive can surface as ERROR_IO_PENDING instead of a
@@ -67,27 +65,24 @@ fn read_frame<S: std::io::Read + std::io::Write>(ws: &mut WebSocket<S>) -> tungs
 
 impl Browser {
     pub fn start(chrome: PathBuf, home: String, wake: impl Fn() + Send + 'static) -> Self {
-        Self::spawn(chrome, home, false, None, wake)
-    }
-    pub fn office(chrome: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        Self::spawn(chrome, "about:blank".into(), true, None, wake)
+        Self::spawn(chrome, home, None, wake)
     }
     pub fn media(chrome: PathBuf, file: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        Self::spawn(chrome, "about:blank".into(), true, Some(file), wake)
+        Self::spawn(chrome, "about:blank".into(), Some(file), wake)
     }
-    fn spawn(chrome: PathBuf, home: String, office: bool, media: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
+    fn spawn(chrome: PathBuf, home: String, media: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = channel();
         let view: Arc<Mutex<View>> = Default::default();
         let v2 = view.clone();
-        let worker = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let r = (|| {
-                let (profile, _lease) = if office {
-                    let (path, lease) = office_profile().map_err(|e| e.to_string())?;
+                let (profile, _lease) = if media.is_some() {
+                    let (path, lease) = media_profile().map_err(|e| e.to_string())?;
                     (path, Some(lease))
                 } else {
                     (crate::util::data_dir().join("browser"), None)
                 };
-                let mut worker = Worker::launch(chrome, v2.clone(), profile, office, media)?;
+                let mut worker = Worker::launch(chrome, v2.clone(), profile, media)?;
                 worker.run(rx, home, &wake)
             })();
             let mut v = v2.lock().unwrap();
@@ -96,16 +91,7 @@ impl Browser {
             drop(v);
             wake();
         });
-        Self { view, tx, worker }
-    }
-    // Give the isolated renderer time to exit before Windows closes the job. Ordinary
-    // view switches just drop the sender and never block the UI thread.
-    pub fn close_on_exit(self) {
-        drop(self.tx);
-        let until = Instant::now() + Duration::from_millis(650);
-        while !self.worker.is_finished() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        Self { view, tx }
     }
     pub fn send(&self, c: Cmd) -> bool {
         self.tx.send(c).is_ok()
@@ -114,8 +100,8 @@ impl Browser {
 
 // Use a stable, isolated cache even if Windows exits while Chromium still
 // holds files. Concurrent views must never connect to each other's sessions.
-fn office_profile() -> std::io::Result<(PathBuf, std::fs::File)> {
-    let root = crate::util::cache_dir().join("office-cache");
+fn media_profile() -> std::io::Result<(PathBuf, std::fs::File)> {
+    let root = crate::util::cache_dir().join("media-cache");
     std::fs::create_dir_all(&root)?;
     for slot in 0..8 {
         let file = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(format!("{slot}.lock")))?;
@@ -125,7 +111,7 @@ fn office_profile() -> std::io::Result<(PathBuf, std::fs::File)> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
     }
-    Err(std::io::Error::other("All office views are in use"))
+    Err(std::io::Error::other("All media views are in use"))
 }
 
 struct Worker {
@@ -143,9 +129,7 @@ struct Worker {
     events: Vec<Value>,
     size: (u32, u32, f32),
     visible: bool,
-    office: bool,
     media: Option<PathBuf>,
-    interactive: bool,
 }
 
 struct BrowserError {
@@ -180,8 +164,8 @@ struct WaitRequest {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.ws.send(Message::text(json!({"id":999999,"method":"Browser.close"}).to_string()));
-        // Allow the office to flush its profile and exit before escalating.
-        if self.office {
+        // Allow the media to flush its profile and exit before escalating.
+        if self.media.is_some() {
             for _ in 0..40 {
                 if let Ok(Some(_)) = self.child.try_wait() { return; }
                 std::thread::sleep(Duration::from_millis(20));
@@ -194,7 +178,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf, office: bool, media: Option<PathBuf>) -> Result<Self, String> {
+    fn launch(chrome: PathBuf, view: Arc<Mutex<View>>, profile: PathBuf, media: Option<PathBuf>) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&profile);
         let port_file = profile.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
@@ -203,7 +187,7 @@ impl Worker {
         #[cfg(target_os = "linux")]
         c.arg("--disable-dev-shm-usage");
         if media.is_none() { c.arg("--mute-audio=false"); }
-        if office {
+        if media.is_some() {
             c.args(["--incognito", "--disable-background-networking", "--disable-extensions", "--disable-component-update", "--disable-sync"]);
         }
         c.arg(format!("--user-data-dir={}", profile.display())).arg("about:blank");
@@ -239,7 +223,7 @@ impl Worker {
         let mut w = Self {
             child, ws, view, id: 0, session: String::new(), target: String::new(), sessions: HashMap::new(),
             worlds: HashMap::new(), latest: HashMap::new(), waits: vec![],
-            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, office, media, interactive: false,
+            console: vec![], events: vec![], size: (1024, 768, 1.0), visible: true, media,
         };
         let _ = w.call("Target.setDiscoverTargets", json!({"discover":true}), false);
         Ok(w)
@@ -372,24 +356,16 @@ impl Worker {
         };
         self.attach(&first)?;
         self.view.lock().unwrap().running = true;
-        if self.office {
+        if let Some(path) = self.media.clone() {
             self.call("Runtime.addBinding", json!({"name":"tandemEvent"}), true)?;
-            if let Some(path) = self.media.clone() {
-                self.interactive = true;
-                // Only a File object crosses into this isolated blank page. Never navigate to project content.
-                self.office_eval(include_str!("media.js"))?;
-                let doc = self.call("DOM.getDocument", json!({}), true)?;
-                let input = self.call("DOM.querySelector", json!({"nodeId":doc["root"]["nodeId"],"selector":"input"}), true)?;
-                self.call("DOM.setFileInputFiles", json!({"nodeId":input["nodeId"],"files":[path]}), true)?;
-                self.office_eval("window.loadClip()")?;
-            } else {
-                self.call("Network.enable", json!({}), true)?;
-                self.call("Network.setBlockedURLs", json!({"urls":["*"]}), true)?;
-                let source = concat!("/* ", include_str!("../assets/habblaud/LICENSE"), " */\n", include_str!("../assets/habblaud/office.min.js"));
-                self.office_eval(source)?;
-            }
+            // Only a File object crosses into this isolated blank page. Never navigate to project content.
+            self.media_eval(include_str!("media.js"))?;
+            let doc = self.call("DOM.getDocument", json!({}), true)?;
+            let input = self.call("DOM.querySelector", json!({"nodeId":doc["root"]["nodeId"],"selector":"input"}), true)?;
+            self.call("DOM.setFileInputFiles", json!({"nodeId":input["nodeId"],"files":[path]}), true)?;
+            self.media_eval("window.loadClip()")?;
         }
-        let mut started = self.office;
+        let mut started = self.media.is_some();
         loop {
             let mut busy = false;
             for _ in 0..16 {
@@ -398,7 +374,7 @@ impl Worker {
                         busy = true;
                         started |= matches!(c, Cmd::Open(_) | Cmd::Tool(..) | Cmd::NewTab(_));
                         if let Err(e) = self.cmd(c) {
-                            if self.office {
+                            if self.media.is_some() {
                                 return Err(e);
                             }
                             // A page that cannot be reached is not a dead browser.
@@ -418,7 +394,7 @@ impl Worker {
                 self.event(e, wake)?;
             }
             self.poll_wait();
-            if let Some(v) = self.read(if busy { 1 } else if self.office && !self.interactive { 24 } else { 8 })?
+            if let Some(v) = self.read(if busy { 1 } else { 8 })?
                 && v["method"].is_string()
             {
                 self.event(v, wake)?;
@@ -430,13 +406,13 @@ impl Worker {
         let p = &v["params"];
         let here = v["sessionId"].as_str().is_none_or(|s| s == self.session);
         match v["method"].as_str().unwrap_or("") {
-            "Runtime.bindingCalled" if self.office && here && p["name"] == "tandemEvent" => {
+            "Runtime.bindingCalled" if self.media.is_some() && here && p["name"] == "tandemEvent" => {
                 if let Some(payload) = p["payload"].as_str().filter(|x|x.len()<256)
                     && let Ok(event) = serde_json::from_str::<Value>(payload)
                 {
                     let mut v = self.view.lock().unwrap();
-                    if v.office_events.len() >= 16 { v.office_events.pop_front(); }
-                    v.office_events.push_back(event);
+                    if v.media_events.len() >= 16 { v.media_events.pop_front(); }
+                    v.media_events.push_back(event);
                     drop(v);
                     wake();
                 }
@@ -447,9 +423,9 @@ impl Worker {
                 let m = json!({"id":self.id,"method":"Page.screencastFrameAck","params":{"sessionId":p["sessionId"]},"sessionId":sid});
                 self.ws.send(Message::text(m.to_string())).map_err(|e| e.to_string())?;
                 // Always acknowledge Chromium. Skip expensive decoding while the
-                // office UI still has a frame waiting for its next paint.
+                // media UI still has a frame waiting for its next paint.
                 if here
-                    && (!self.office || self.view.lock().unwrap().frame.is_none())
+                    && (self.media.is_none() || self.view.lock().unwrap().frame.is_none())
                     && let Ok(b) = base64::engine::general_purpose::STANDARD.decode(p["data"].as_str().unwrap_or(""))
                     && let Ok(i) = image::load_from_memory_with_format(&b, image::ImageFormat::Jpeg)
                 {
@@ -490,8 +466,8 @@ impl Worker {
             }
             "Runtime.exceptionThrown" if here => {
                 let d = &p["exceptionDetails"];
-                if self.office {
-                    self.view.lock().unwrap().error = crate::util::clip(d["exception"]["description"].as_str().unwrap_or("Office rendering failed"), 180);
+                if self.media.is_some() {
+                    self.view.lock().unwrap().error = crate::util::clip(d["exception"]["description"].as_str().unwrap_or("Media rendering failed"), 180);
                     wake();
                 }
                 self.console.push(format!("[error] {}", d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("")));
@@ -548,10 +524,10 @@ impl Worker {
         Ok(())
     }
 
-    fn office_eval(&mut self, source: &str) -> Result<(), String> {
+    fn media_eval(&mut self, source: &str) -> Result<(), String> {
         let result = self.call("Runtime.evaluate", json!({"expression":source}), true)?;
         if let Some(e) = result.get("exceptionDetails") {
-            return Err(crate::util::clip(e["exception"]["description"].as_str().unwrap_or("Office failed to load"), 180));
+            return Err(crate::util::clip(e["exception"]["description"].as_str().unwrap_or("Media failed to load"), 180));
         }
         Ok(())
     }
@@ -562,14 +538,6 @@ impl Worker {
                 if self.media.is_some() {
                     let result = self.call("Runtime.evaluate", json!({"expression":format!("window.clipControl({data})"),"userGesture":true}),true)?;
                     if result.get("exceptionDetails").is_some() { return Err("Playback control failed.".into()); }
-                }
-            }
-            Cmd::Office(data) => {
-                if self.office {
-                    if let Some(fps) = data["fps"].as_u64() {
-                        self.interactive = fps >= 30;
-                    }
-                    self.office_eval(&format!("window.tandemOffice({data})"))?;
                 }
             }
             Cmd::Open(u) => {
@@ -1007,69 +975,9 @@ pub fn normalize(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "requires an installed Chromium browser"]
-    fn office_sleeps_and_resumes_without_relaunching() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let browser = Browser::office(crate::util::find_chrome("").expect("Chromium"), move || { let _ = tx.try_send(()); });
-        browser.send(Cmd::Resize(1080, 480, 1.));
-        browser.send(Cmd::Office(json!({
-            "agents":[{"id":"0","name":"Test","status":"working","kind":"think","label":"Thinking"}],
-            "visits":[], "fps":10, "walk":true,
-            "layout":{"rooms":1,"items":[{"room":0,"kind":1,"x":2,"y":3,"rotation":1}],
-                "meeting":1,"avatar":1,"looks":[1]}
-        })));
-        let sample = |ms| {
-            let until = Instant::now() + Duration::from_millis(ms);
-            let mut count = 0;
-            while Instant::now() < until {
-                let _ = rx.recv_timeout(Duration::from_millis(12));
-                let mut v = browser.view.lock().unwrap();
-                assert!(v.error.is_empty(), "{}", v.error);
-                if v.frame.take().is_some_and(|frame| frame.size == [1080, 480]) {
-                    count += 1;
-                }
-            }
-            count
-        };
-        let start = Instant::now();
-        while sample(200) == 0 {
-            assert!(start.elapsed() < Duration::from_secs(15), "no office frame");
-        }
-        browser.send(Cmd::Office(json!({"artist":true,"fps":60})));
-        for kind in ["mousePressed", "mouseReleased"] {
-            browser.send(Cmd::Mouse {kind,x:1.,y:1.,button:"left",clicks:1,mods:0});
-        }
-        sample(900);
-        let event=browser.view.lock().unwrap().office_events.pop_front();
-        assert_eq!(event.unwrap()[1],"floor");
-        browser.send(Cmd::Office(json!({"artist":false,"intent":{"dx":0,"dy":1,"run":false}})));
-        for fps in [60, 30, 5, 4] {
-            if fps == 30 {
-                browser.send(Cmd::Office(json!({"walk":false,"view":"overview"})));
-                sample(800);
-            }
-            // Keep the agent seated. Removing it triggers a walk to the exit.
-            browser.send(Cmd::Office(json!({"fps":fps})));
-            sample(200);
-            let frames = sample(1000);
-            eprintln!("office cap {fps}: {frames} frames in one second");
-            assert!(frames > 0 && frames <= fps + 2);
-            if fps == 60 { assert!(frames > 18, "interaction still at the old cap"); }
-        }
-        sample(2000);
-        assert_eq!(sample(700), 0, "renderer kept running without a heartbeat");
-        browser.send(Cmd::Office(json!({"fps":10, "view":"overview"})));
-        assert!(sample(1200) > 0);
-        browser.send(Cmd::Office(json!({"fps":0})));
-        sample(400);
-        assert_eq!(sample(700), 0);
-        browser.close_on_exit();
-    }
-
     #[cfg(windows)]
     #[test]
-    fn pending_receive_preserves_partial_office_frame() {
+    fn pending_receive_preserves_partial_media_frame() {
         use std::io::{self, Read, Write};
         struct Stream(u8);
         impl Read for Stream {
@@ -1129,7 +1037,7 @@ mod tests {
         let (tx, rx) = channel();
         let profile = dir.join("profile");
         let browser = std::thread::spawn(move || {
-            let mut worker = Worker::launch(chrome, Default::default(), profile, false, None).unwrap();
+            let mut worker = Worker::launch(chrome, Default::default(), profile, None).unwrap();
             worker.run(rx, "about:blank".into(), &|| {}).unwrap();
         });
         let request = |name: &str, args: Value, caller: &str| {

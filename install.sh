@@ -201,5 +201,5 @@ if ! command -v google-chrome >/dev/null 2>&1 \
     && ! command -v brave-browser >/dev/null 2>&1 \
     && ! command -v brave >/dev/null 2>&1; then
     printf '\nOptional: install a native Chromium-based browser (chromium, google-chrome, or brave)\n'
-    printf 'to enable the built-in browser panel, Team Office, and media previews.\n'
+    printf 'to enable the built-in browser panel and media previews.\n'
 fi

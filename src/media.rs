@@ -152,7 +152,7 @@ mod tests {
                     let mut v = b.view.lock().unwrap();
                     assert!(v.error.is_empty(), "{}", v.error);
                     v.frame.take();
-                    while let Some(s) = v.office_events.pop_front() {
+                    while let Some(s) = v.media_events.pop_front() {
                         assert_eq!(s["error"], 0, "{s}");
                         last = s;
                     }
@@ -178,7 +178,14 @@ mod tests {
             if video {
                 assert!(b.view.lock().unwrap().frame_no > 4)
             }
-            b.close_on_exit();
+            // Release the playback worker before the fixture directory is removed.
+            let view = b.view.clone();
+            drop(b);
+            let start = Instant::now();
+            while view.lock().unwrap().running {
+                assert!(start.elapsed() < Duration::from_secs(5), "player did not close");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }

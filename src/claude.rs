@@ -680,10 +680,10 @@ pub fn mcp_target(c: &Value) -> String {
     }
 }
 
-pub fn skill_rows(cwd: &str, off: &[String]) -> Vec<SkillRow> {
+pub fn skill_rows(cwd: &str, off: &[String], include_user: bool) -> Vec<SkillRow> {
     let mut rows = vec![];
     let mut roots = vec![];
-    if let Some(h) = dirs::home_dir() {
+    if include_user && let Some(h) = dirs::home_dir() {
         roots.push((h.join(".claude/skills"), "user"));
     }
     if !cwd.is_empty() {

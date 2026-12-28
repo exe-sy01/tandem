@@ -689,6 +689,8 @@ pub struct SnapshotChanges {
 }
 
 pub enum Msg {
+    UserSkills([Vec<SkillRow>; 3]),
+    History { id: String, result: Result<(Vec<Item>, Vec<Checkpoint>), String> },
     Bot(crate::grok_bots::Event),
     Indexed { key: String, started: std::time::Instant, result: Result<usize, String> },
     Agent { session: String, agent: Agent, run: u64, ev: Ev },

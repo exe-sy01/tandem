@@ -1,4 +1,5 @@
 pub mod chat;
+mod companions;
 pub mod dock;
 mod design;
 mod guild;
@@ -10,7 +11,6 @@ mod schemes;
 mod preview;
 mod marks;
 mod notifications;
-mod office;
 mod player;
 mod gallery;
 mod studio;
@@ -122,10 +122,10 @@ impl App {
         let last = e.set.last_session.clone();
         let cur = e.idx(&last).map(|_| last).or_else(|| e.sessions.iter().find(|s| !s.archived).map(|s| s.id.clone()));
         if let Some(c) = &cur {
-            e.open_chat(c);
+            e.request_chat(c);
             if let Some(i) = e.idx(c) {
                 let cwd = e.sessions[i].cwd.clone();
-                e.refresh_skills(&cwd);
+                e.select_skills(&cwd);
             }
         }
         if !util::design_preview() && hook("TANDEM_OFFLINE").is_none() {
@@ -231,7 +231,7 @@ impl App {
             }
         }
         #[cfg(feature = "harness")]
-        if util::design_preview() && let Some(view) = hook("TANDEM_OFFICE") && let Some(c) = &app.cur {
+        if util::design_preview() && hook("TANDEM_STUDIO").is_some() && let Some(c) = &app.cur {
             let mut e = app.eng.lock().unwrap();
             if let Some(i) = e.idx(c) {
                 let s = &mut e.sessions[i];
@@ -239,30 +239,20 @@ impl App {
                 s.run[0].started = Some(std::time::Instant::now());
                 s.todos[0].push(("Checking the provider picker".into(), "in_progress".into()));
                 s.run[1].state = engine::State::Working;
-                s.run[1].asking = Some(Agent::Claude);
                 s.handoff(Agent::Codex, Agent::Claude);
-                if hook("TANDEM_STUDIO").is_some() {
-                    s.run[1].asking = None;
-                    s.run[1].subs.push(("preview-helper".into(), String::new()));
-                    s.run[1].helper_labels.insert("preview-helper".into(), "Checking draft persistence".into());
-                    s.todos[1].push(("Checking provider handoff".into(), "in_progress".into()));
-                }
-                if matches!(view.as_str(), "shared" | "many") {
-                    s.work.active.push(crate::work::Prompt::new(engine::Outgoing {
-                        target: Target::of(if view=="many" { &Agent::ALL } else { &Agent::ALL[..4] }),
-                        text: "Office preview".into(), files: vec![],
-                    }));
-                }
+                s.run[1].subs.push(("preview-helper".into(), String::new()));
+                s.run[1].helper_labels.insert("preview-helper".into(), "Checking draft persistence".into());
+                s.todos[1].push(("Checking provider handoff".into(), "in_progress".into()));
             }
         }
         Ok(app)
     }
 
     fn select(&mut self, e: &mut Engine, id: &str) {
-        e.open_chat(id);
+        e.request_chat(id);
         if let Some(i) = e.idx(id) {
             let cwd = e.sessions[i].cwd.clone();
-            e.refresh_skills(&cwd);
+            e.select_skills(&cwd);
             if self.server.as_ref().is_some_and(|k| *k != guild::server_of(&cwd)) {
                 self.server = None;
             }
@@ -467,7 +457,7 @@ impl App {
                             if self.cur.as_deref() == Some(id) {
                                 self.cur = e.sessions.iter().find(|s| !s.archived).map(|s| s.id.clone());
                                 if let Some(c) = &self.cur {
-                                    e.open_chat(c);
+                                    e.request_chat(c);
                                 }
                             }
                             done = true;
@@ -630,7 +620,6 @@ impl eframe::App for App {
                 3 => Page::Usage,
                 4 => { self.prefs.tab=prefs::Tab::Appearance; Page::Prefs }
                 _ => {
-                    self.chat.office.open=false;
                     self.chat.find.open=false;
                     self.chat.preview_studio=Some(view==1);
                     Page::Chat
@@ -678,9 +667,6 @@ impl eframe::App for App {
             if !matches!(e.voice.phase, crate::voice::Phase::Idle) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
-        }
-        if self.page != Page::Chat || self.cur.is_none() || !self.chat.office.open {
-            self.chat.office.hide();
         }
         self.dialogs(&ctx, e);
         if let Some(cue) = e.sounds.take(&e.set) && !util::design_preview() && !cfg!(test) {
@@ -754,7 +740,6 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.chat.office.shutdown();
         self.eng.lock().unwrap().shutdown();
     }
 }
@@ -853,20 +838,11 @@ fn workspace_interactions() {
         let e = app.eng.lock().unwrap();
         assert!(e.sessions[e.idx(&first).unwrap()].pinned);
     }
-    // An offer opens the office without changing the run, and the toolbar can reopen it.
     {
         let mut e = app.eng.lock().unwrap();
         let i = e.idx(&first).unwrap();
         let s = &mut e.sessions[i];
         s.run[Agent::Claude.i()].state = engine::State::Working;
-        s.run[Agent::GeminiCli.i()].state = engine::State::Starting;
-        s.run[Agent::Claude.i()].asking = Some(Agent::OpenRouter);
-        let visible = app.chat.office.roster(s);
-        assert!(visible.contains(&Agent::GeminiCli) && visible.contains(&Agent::OpenRouter));
-        let old = s.cfg.target;
-        s.cfg.target = Target::of(&Agent::ALL);
-        assert_eq!(app.chat.office.roster(s), Agent::ALL);
-        s.cfg.target = old;
     }
     click(&mut app, 400., 40.);
     let target = |label: &str| ctx.data(|d| d.get_temp::<Pos2>(Id::unique(("test-target", label))))
@@ -877,19 +853,8 @@ fn workspace_interactions() {
         let pos = target(label);
         click(app, pos.x, pos.y);
     };
-    activate(&mut app, "Watch live");
-    assert!(app.chat.office.open, "Watch live opens the office");
-    activate(&mut app, "Back to chat");
-    assert!(!app.chat.office.open);
-    activate(&mut app, "More chat tools");
-    activate(&mut app, "Team office");
-    assert!(app.chat.office.open);
-    activate(&mut app, "More chat tools");
-    activate(&mut app, "Close team office");
-    assert!(!app.chat.office.open);
     activate(&mut app, "Studio");
     assert!(app.chat.studio.open);
-    assert!(!app.chat.office.open);
     activate(&mut app, "Studio");
     assert!(!app.chat.studio.open);
     {

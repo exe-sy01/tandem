@@ -28,7 +28,7 @@ optdepends=(
   'xdg-desktop-portal: native file dialogs on Wayland and X11'
   'xdg-desktop-portal-hyprland: portal backend for Hyprland'
   'libsecret: store direct API keys in Secret Service keyring'
-  'chromium: built-in browser panel, Team Office, and media previews'
+  'chromium: built-in browser panel and media previews'
   'noto-fonts: fallback UI and symbol glyphs'
   'noto-fonts-cjk: CJK fallback glyphs'
 )

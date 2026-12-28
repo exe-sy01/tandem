@@ -1,9 +1,29 @@
 ## 28 December 2026
 
+- Removed Team Office, its invitations, room customisation, coin rewards and bundled renderer. Pixel companions and Studio remain available.
+
+- Tandem loads chat history and personal skills in the background, reuses skills across chats and lays out long conversations near the viewport. Large command inputs and outputs now have pages and a Copy all button.
+
+- Flick a companion sideways to send it flying across the message box. It bounces, tumbles and sees stars while teammates duck, jump and clap. Pause before releasing for a normal drop.
+
+- Pick up a companion and drag it over the chat to see its feet wiggle. Drop it back onto the message box for a bounce, or swap places with a neighbour.
+
+- Idle companions stroll along the message box and pair up for catch, football, frisbee and volleyball. Games pause for work and agent handoffs.
+
+- Companions have 16 idle activities. They send paper planes for messages, pass folders for delegated work and celebrate returned results. Click a sleeping companion to wake it.
+
+- Pixel companions type on keyboards, turn book pages, sketch on a pad and use a desktop computer with live terminal, code and browser animations.
+
+- Each enabled agent now has a distinct pixel companion above the message box. Hover to see its model and activity, or click to say hello. Hide them in Appearance or switch off Animations for still poses.
+
 - Command notifications grow to fit, so Run command and Copy are visible without scrolling.
+
 - Tandem on Linux can update itself. It follows the linux-support branch and offers new builds in Settings → General → Updates.
+
 - Linux now has the Halo and Resend themes, bundled fonts, smooth scrolling and tidied chat view.
+
 - Grok Bots work on Linux. Keys are saved in your Secret Service keyring and automatic reports use an installed `cloudflared`.
+
 - Watch .blend file finds Blender on your PATH on Linux, and `file://` links in chat open the right file there.
 
 ## 27 December 2026
