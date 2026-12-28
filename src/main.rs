@@ -32,7 +32,7 @@ mod timelapse;
 mod work;
 mod ui;
 mod util;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod updater;
 #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
 mod voice;
@@ -43,7 +43,12 @@ fn main() -> eframe::Result {
         hub::bridge_main();
         return Ok(());
     }
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(updater::SELF_CHECK) {
+        // Getting here proves this build loads on this system.
+        return Ok(());
+    }
+    #[cfg(any(windows, target_os = "linux"))]
     updater::wait_for_previous_instance();
     let set = settings::Settings::load();
     // Scanning installed fonts takes a moment, and startup needs it.

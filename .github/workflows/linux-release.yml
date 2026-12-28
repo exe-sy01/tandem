@@ -1,0 +1,92 @@
+# Tests and builds linux-support, then replaces the downloads on the rolling
+# linux-current release. Tandem on Linux updates itself from there (src/updater.rs).
+name: Linux release
+on:
+  push:
+    branches: ["linux-support"]
+    paths-ignore: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+# Publish in order, and never stop halfway through replacing the downloads.
+concurrency:
+  group: linux-release
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # An older glibc lets the program run on more distributions. --init cleans up
+    # finished processes, which the process-group test depends on.
+    container:
+      image: ubuntu:22.04
+      options: --init
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      matrix:
+        include:
+          - asset: tandem-linux-x86_64
+            features: ""
+          - asset: tandem-linux-x86_64-voice
+            features: voice
+    env:
+      CARGO_FEATURES: ${{ matrix.features }}
+      # Build whisper.cpp for ordinary AVX2 processors, not for the build machine.
+      GGML_NATIVE: "OFF"
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libwayland-dev \
+            libasound2-dev cmake clang libclang-dev \
+            libgl1 libegl1 libgl1-mesa-dri libxkbcommon0 \
+            ca-certificates curl git
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: ./build.sh test
+      - name: Build
+        run: |
+          ./build.sh bundle
+          mkdir out
+          cp dist/tandem-linux-x86_64/tandem "out/${{ matrix.asset }}"
+          if [ -z "$CARGO_FEATURES" ]; then cp dist/tandem-linux-x86_64.tar.gz out/; fi
+          "out/${{ matrix.asset }}" --self-check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/linux-support'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: linux-current
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Replace the rolling release
+        run: |
+          # The newest changelog section becomes the notes shown in the app.
+          awk '/^## / { if (n++) exit } n' CHANGELOG.md > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease \
+              --title "Tandem for Linux" --notes-file notes.md
+          fi
+          gh release upload "$TAG" out/* --clobber

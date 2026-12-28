@@ -267,7 +267,7 @@ Run directly with `./target/release/tandem` (or `tandem` once `~/.local/bin` is 
 - **Wayland / Hyprland:** Both Wayland and X11 backends are enabled in `eframe`, including `wayland-data-control` for clipboard support on wlroots compositors. The window sets `app_id`/`WM_CLASS` to `tandem` to match `packaging/tandem.desktop`. `winit` chooses Wayland whenever `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set (it ignores `WINIT_UNIX_BACKEND`); force X11/XWayland with `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET tandem`. Native file dialogs require `xdg-desktop-portal` and a matching backend.
 - **Verified environments:** Built, tested (`202 passed; 0 failed` on Fedora 45 and openSUSE Tumbleweed; `199 passed; 0 failed` prior to the 3 new tests on Ubuntu 26.04.1 LTS and Arch, plus the new tests and `--features voice` verified on Arch), and staged-installed cleanly (0 warnings) on **Ubuntu 26.04.1 LTS**, **Arch Linux**, **Fedora Linux 45**, and **openSUSE Tumbleweed** (WSL 2). Native Wayland (headless Weston), X11 (`xvfb-run`), and Secret Service (`gnome-keyring` + `secret-tool`) were verified on Ubuntu and Arch; headless Chromium 159 browser/office tests were verified on Arch. Live Hyprland desktop/VM sessions and Windows MSVC regression builds have not yet been verified interactively.
 - **Dictation:** Local `whisper.cpp` dictation is always on for Windows and opt-in on Linux via `--features voice` (`./build.sh voice`). Without `--features voice`, Linux users can enable the **VoiceMode** MCP server under **Settings → Add-ons**.
-- **Self-updater:** The rolling `Tandem.exe` GitHub auto-updater is Windows-only. Update Linux builds by pulling and rebuilding with `./build.sh install`.
+- **Self-updater:** x86-64 builds installed in a folder you can write to, such as `~/.local/bin`, update themselves from the `linux-support` branch. See [Linux updates](#linux-updates). System packages (for example the Arch `PKGBUILD`) and other architectures update through their package manager or by rebuilding.
 
 ## Working with agents
 
@@ -322,6 +322,14 @@ Replies and Usage show costs in USD for direct API calls, including tool rounds 
 Tandem uses [OpenRouter charges](https://openrouter.ai/docs/guides/guides/usage-accounting) and [xAI billed ticks](https://docs.grok.com/developers/cost-tracking) when returned. Otherwise supported models use paid standard token rates. Free tiers, provider discounts, nonstandard service tiers, DeepSeek holiday exceptions, routing, tool fees, disconnected calls and price changes can make invoices differ. Model coverage varies by provider. Rates reviewed 23 December 2026 from [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), [OpenAI](https://developers.openai.com/api/docs/pricing), [Google](https://ai.google.dev/gemini-api/docs/pricing), [xAI](https://docs.x.ai/developers/models/grok-4.7), [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing), [Mistral](https://docs.mistral.ai/inference/pricing), [Groq](https://console.groq.com/docs/models), [Together](https://docs.together.ai/docs/serverless/models) and [Fireworks](https://fireworks.ai/pricing).
 
 Settings → Accounts → Anthropic API has a prompt caching switch, enabled by default. Eligible repeated prompts use the [five-minute cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). In Usage, enter the current balance from [Claude Billing](https://platform.claude.com/spending/billing). The estimate subtracts subsequent Anthropic costs only. Reset it after other activity or account changes.
+
+### Linux updates
+
+Every push to `linux-support` runs [linux-release.yml](.github/workflows/linux-release.yml). It tests the branch, builds it on Ubuntu 22.04 and replaces the downloads on the [linux-current release](https://github.com/exe-sy01/tandem/releases/tag/linux-current). If a test or build fails, nothing is published.
+
+Tandem checks that release on startup and offers the update under **Settings → General → Updates**, with the same choices as on Windows. Builds with local dictation receive the `-voice` download, which needs a processor with AVX2. Before replacing itself, Tandem checks the size and SHA-256 and confirms that the new build starts on your system. The previous version stays beside it as `tandem.old`. An update replaces a program you compiled yourself when the published one is newer.
+
+To install without compiling, download `tandem-linux-x86_64.tar.gz` from that release, extract it and run `./install.sh`.
 
 ### Windows updates
 

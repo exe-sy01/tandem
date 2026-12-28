@@ -233,7 +233,7 @@ impl Notices {
     }
 }
 
-pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow(unused_variables))] e: &mut Engine) -> bool {
+pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))] e: &mut Engine) -> bool {
     let mut close = false;
     let id = Id::unique("changelog");
     let modal = Modal::new(id)
@@ -254,7 +254,7 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow
             ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 148.).clamp(100., 480.))
                 .show(ui, |ui| {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if let Some(notes) = e.updater.release_notes() {
                         section(
                             ui,
@@ -280,7 +280,7 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow
                         );
                         ui.separator();
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if e.updater.release_notes().is_some() {
                         section(ui, t, "Running version");
                     }
@@ -291,7 +291,7 @@ pub(super) fn changelog(ctx: &Context, t: &Theme, #[cfg_attr(not(windows), allow
                         t.text,
                     );
                 });
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if e.updater.available() {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {

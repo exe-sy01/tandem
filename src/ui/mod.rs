@@ -129,7 +129,7 @@ impl App {
             }
         }
         if !util::design_preview() && hook("TANDEM_OFFLINE").is_none() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if e.set.check_updates && crate::updater::enabled() {
                 e.updater.start(&ctx, e.set.install_updates);
             }
@@ -563,7 +563,7 @@ impl eframe::App for App {
         let arc = self.eng.clone();
         let mut g = arc.lock().unwrap();
         let e: &mut Engine = &mut g;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             if let Some((message, error)) = e.updater.poll() {
                 e.toast(message, error);

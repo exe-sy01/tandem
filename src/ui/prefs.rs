@@ -1732,15 +1732,15 @@ fn teamwork(ui: &mut Ui, t: &Theme, e: &mut Engine) {
 fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
     title(ui, t, "General", "");
     let s = &mut e.set;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if crate::updater::enabled() {
         section(ui, t, "Updates");
-        row(ui, t, "Check on startup", "GitHub · exe-sy01/tandem", |ui| toggle(ui, t, &mut s.check_updates, "Check on startup"));
+        row(ui, t, "Check on startup", crate::updater::SOURCE, |ui| toggle(ui, t, &mut s.check_updates, "Check on startup"));
         if s.check_updates {
             row(ui, t, "Install automatically", "Updates take effect next time you open Tandem", |ui| toggle(ui, t, &mut s.install_updates, "Install automatically"));
         }
         let (status, action) = e.updater.status();
-        let clicked = row(ui, t, "Windows app", status, |ui| {
+        let clicked = row(ui, t, if cfg!(windows) { "Windows app" } else { "Linux app" }, status, |ui| {
             action.is_some_and(|label| plain(ui, t, label).clicked())
         });
         if clicked {

@@ -1,5 +1,6 @@
 ## 28 December 2026
 
+- Tandem on Linux can update itself. It follows the linux-support branch and offers new builds in Settings → General → Updates.
 - Linux now has the Halo and Resend themes, bundled fonts, smooth scrolling and tidied chat view.
 - Grok Bots work on Linux. Keys are saved in your Secret Service keyring and automatic reports use an installed `cloudflared`.
 - Watch .blend file finds Blender on your PATH on Linux, and `file://` links in chat open the right file there.

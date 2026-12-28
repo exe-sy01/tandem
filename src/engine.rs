@@ -608,7 +608,7 @@ pub struct Engine {
     pub bot_listener: crate::grok_bots::Listener,
     #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
     pub voice: crate::voice::Voice,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub updater: crate::updater::Updater,
     pub set: Settings,
     pub store: Store,
@@ -665,7 +665,7 @@ impl Engine {
         Ok(Self {
             #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
             voice: Default::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             updater: Default::default(),
             bot_listener: crate::grok_bots::Listener::restore(&store, &tx, set.bot_tunnel, wake.clone()),
             api_totals: store.api_totals()?,
@@ -4407,7 +4407,7 @@ pub(crate) mod tests {
         }
         set.off = vec![Agent::Grok, Agent::Cursor];
         let mut e = Engine {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             updater: Default::default(),
             #[cfg(any(windows, all(unix, not(target_os = "macos"), feature = "voice")))]
             voice: Default::default(),
