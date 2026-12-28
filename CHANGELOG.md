@@ -16,6 +16,8 @@
 
 - Each enabled agent now has a distinct pixel companion above the message box. Hover to see its model and activity, or click to say hello. Hide them in Appearance or switch off Animations for still poses.
 
+- Command notifications grow to fit, so Run command and Copy are visible without scrolling.
+
 ## 27 December 2026
 
 - New default theme, Halo. A graphite shell surrounds one lifted sheet, everything is neutral grey and light is the only accent. Edges catch light from the pointer, a light travels round the message box while agents work and the sheet brightens with them. People on Resend move to Halo once. Their look stays in Saved themes, and customised themes are left alone.
