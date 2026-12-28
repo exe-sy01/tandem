@@ -47,7 +47,7 @@ fn main() -> eframe::Result {
     updater::wait_for_previous_instance();
     let set = settings::Settings::load();
     // Scanning installed fonts takes a moment, and startup needs it.
-    let warm = std::thread::spawn(|| {
+    std::thread::spawn(|| {
         ui::theme::db();
     });
     let opts = eframe::NativeOptions {
@@ -67,7 +67,6 @@ fn main() -> eframe::Result {
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
-    let _ = warm.join();
     eframe::run_native("Tandem", opts, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, set)?))))
 }
 

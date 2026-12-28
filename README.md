@@ -5,11 +5,7 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 ![Claude and ChatGPT replying in the same Tandem conversation, with recent chats in the sidebar](docs/screenshots/workspace.png)
 
 <details>
-<summary>View the team office, project inspector and usage dashboard</summary>
-
-**Team office** — In this sample chat, Claude is checking the provider picker while ChatGPT waits for Claude.
-
-![Tandem agents in a shared Habblaud office with the chat composer below](docs/screenshots/team-office.png)
+<summary>View the project inspector and usage dashboard</summary>
 
 **Project inspector** — Review the project brief and open artifacts alongside the conversation.
 
@@ -23,7 +19,7 @@ Tandem is a native Windows workspace for conversations, collaborative planning, 
 
 ## Studio
 
-Open **Studio** beside the Office eye in a conversation. The composer, approvals and queue remain available. **Back to chat** returns to the transcript without stopping work. On small windows the toolbar uses a robot icon.
+Open **Studio** from the toolbar in a conversation. The composer, approvals and queue remain available. **Back to chat** returns to the transcript without stopping work. On small windows the toolbar uses a robot icon.
 
 - **Live** follows agent status, active helpers and recent events. Select a row for details. Helper IDs and labels depend on the provider. Completed helpers may disappear when their provider stops reporting them.
 - **Workflow** shows the current team or latest task board, prerequisites, handoffs, instructions and results. **Plan** shows questions, the draft and step details when supplied. Approving a plan alone saves it. Approve and build or Run as tasks starts work.
@@ -142,30 +138,6 @@ Click the **microphone** in any chat to start dictating. Click it again to add t
 If Whisper is missing, the first click downloads the [multilingual Base model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin) (148 MB). Click again when it’s ready to start recording. You can also install or repair the model in **Settings → Add-ons → VoiceMode**. If recording fails, check the default input device and allow desktop apps to access the microphone in Windows privacy settings.
 
 Inspired by [VoiceMode](https://github.com/mbailey/voicemode), Tandem runs [whisper.cpp](https://github.com/ggml-org/whisper.cpp) directly. Audio stays in memory on your PC. Dictation works offline after setup and requires no MCP server or API key.
-
-### Play in the team office
-
-Choose **Watch live** when a chat starts working, or click the **eye** in the chat toolbar. The agents in that conversation share a [Habblaud](https://github.com/marmottajr/habblaud) office. When an agent sends a message or hands off a task, its character can walk over to a teammate. Idle characters explore the building and socialise. These activities are visual only and use no model calls.
-
-Click a name to follow an agent and inspect its activity. **Team** keeps the group in view and **Overview** shows the building. The composer, approvals and stop button stay available. **Back to chat** closes the watcher without interrupting work. You can disable the invitation in **Settings → Appearance → Team office**.
-
-| Control | What it does |
-| --- | --- |
-| **Walk** | Enter at reception. Click the floor or use WASD, hold Shift to run and press E near an agent to address the composer to them. Click the map to return keyboard focus after typing. Use **Find me** to follow your avatar again. |
-| **Desk or agent** | Inspect recent replies and tool output below the map. Click a helper’s name to follow it. Messages go to its lead. |
-| **Whiteboard** | Click a wall board or the toolbar button. Pin up to 32 local notes per chat. **Use** copies one into the task field. **Send task** submits it to the selected agent. |
-| **Meeting** | In **Overview**, drag characters into Planning. You can also drag name chips onto Meeting, select attendees or call everyone in the chat. **Start plan** submits the topic to at least two agents using Shared Plan. **Dismiss** returns them to their desks while work continues. |
-| **Design** | Restyle characters and place items on open room tiles. Close Design to use a lamp or walk to a stool and sit. Move an existing item for free, or sell it for 5 coins. |
-
-Each conversation starts with 100 virtual coins and earns 5 per successful agent turn. A decoration costs 10 coins. Each 40-coin expansion adds a room and unlocks a new decoration. Layouts, appearances and pinned notes stay with the conversation. The 48-item limit keeps drawing work bounded.
-
-When a provider reports subagents, they enter the office, work near their lead, take turns visiting the whiteboard and deliver a package when they finish. A label shows the task or latest tool when available. These movements are illustrative. The activity feed and approvals show actual agent actions. Opening the office, moving around and inviting agents incur no model calls.
-
-The animation uses Chrome, Edge or Brave in a private window with a dedicated cache separate from the browser panel. Tandem supplies local activity summaries and teammate events. No Habblaud server, provider hooks or Node installation is needed to watch. With animations disabled, the office shows a text summary.
-
-The office targets 60 fps when you move, adjust the camera or see an agent or subagent walking. Stationary work runs at 30 fps, idle scenes at 5 and background windows at 4. Offscreen characters keep moving without raising the frame rate. Each decoded frame wakes the interface directly. The simulation pauses when the canvas is out of view or the window stops painting for 2.5 seconds. Closing the office releases its renderer. Agent work continues at every setting.
-
-The [bundled client](assets/habblaud/) uses Habblaud’s renderer, pathfinding and social simulation under the [MIT licence](assets/habblaud/LICENSE). To rebuild it after changing the adapter, run `node assets/habblaud/rebuild.mjs` from the repository root with Node 22.12+, npm and Git installed.
 
 ## Build
 

@@ -78,10 +78,6 @@ impl Chat {
                         }
                         ui.separator();
                     }
-                    if menu_item(ui, t, ic::EYE, if self.office.open { "Close team office" } else { "Team office" }) {
-                        self.find.open = false;
-                        self.office.toggle(&e.sessions[si].id);
-                    }
                     if !e.sessions[si].cfg.talk && !util::is_talk_dir(&e.sessions[si].cwd)
                         && menu_row(ui, t, ic::GIT_BRANCH, "Sessions in this project", t.text) { self.more = More::Sessions; }
                     if menu_row(ui, t, ic::BOOKMARK_SIMPLE, "Save states", t.text) { self.more = More::Saves; }
@@ -98,7 +94,6 @@ impl Chat {
 
     fn show_studio(&mut self) {
         self.find.open = false;
-        self.office.open = false;
         self.studio.open ^= true;
     }
 

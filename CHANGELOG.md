@@ -1,3 +1,21 @@
+## 28 December 2026
+
+- Removed Team Office, its invitations, room customisation, coin rewards and bundled renderer. Pixel companions and Studio remain available.
+
+- Tandem loads chat history and personal skills in the background, reuses skills across chats and lays out long conversations near the viewport. Large command inputs and outputs now have pages and a Copy all button.
+
+- Flick a companion sideways to send it flying across the message box. It bounces, tumbles and sees stars while teammates duck, jump and clap. Pause before releasing for a normal drop.
+
+- Pick up a companion and drag it over the chat to see its feet wiggle. Drop it back onto the message box for a bounce, or swap places with a neighbour.
+
+- Idle companions stroll along the message box and pair up for catch, football, frisbee and volleyball. Games pause for work and agent handoffs.
+
+- Companions have 16 idle activities. They send paper planes for messages, pass folders for delegated work and celebrate returned results. Click a sleeping companion to wake it.
+
+- Pixel companions type on keyboards, turn book pages, sketch on a pad and use a desktop computer with live terminal, code and browser animations.
+
+- Each enabled agent now has a distinct pixel companion above the message box. Hover to see its model and activity, or click to say hello. Hide them in Appearance or switch off Animations for still poses.
+
 ## 27 December 2026
 
 - New default theme, Halo. A graphite shell surrounds one lifted sheet, everything is neutral grey and light is the only accent. Edges catch light from the pointer, a light travels round the message box while agents work and the sheet brightens with them. People on Resend move to Halo once. Their look stays in Saved themes, and customised themes are left alone.

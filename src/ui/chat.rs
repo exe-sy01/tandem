@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub struct Chat {
     #[cfg(all(test, feature = "harness"))]
     pub(super) test_scroll: Option<(Rect, f32, f32)>,
-    pub(super) office: super::office::Office,
+    activity: super::companions::Activity,
     pub(super) preview_studio: Option<bool>,
     pub(super) studio: super::studio::Studio,
     // Offscreen rows provide scroll estimates. Visible rows always measure at the current width.
@@ -179,13 +179,19 @@ impl Chat {
 
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, id: &str, open_file: &mut Option<String>) {
         let Some(si) = e.idx(id) else { return };
+        if !e.sessions[si].loaded {
+            if e.sessions[si].loading {
+                ui.spinner();
+            } else if ui.button("Retry loading chat").clicked() {
+                e.request_chat(id);
+            }
+            return;
+        }
         if self.session != id {
             self.session = id.into();
-            self.office.switch();
+            self.activity = Default::default();
             self.studio.switch();
-            #[cfg(feature = "harness")]
-            if util::design_preview() && super::hook("TANDEM_OFFICE").is_some_and(|v| v!="invite") { self.office.toggle(id); }
-            self.heights.clear();
+            if self.heights.len() > 32_000 { self.heights.clear(); }
             self.grouped = None;
             self.arriving = None;
             #[cfg(feature = "harness")]
@@ -228,36 +234,12 @@ impl Chat {
             .frame(Frame::new().fill(if t.halo { Color32::TRANSPARENT } else { t.bg }).inner_margin(Margin { left: inset, right: inset, top: 4, bottom: inset }))
             .show(ui, |ui| self.composer(ui, t, e, si, room));
         if self.find.open {
-            self.office.open = false;
-        }
-        if self.find.open || self.office.open {
             self.studio.open = false;
         }
         if self.studio.open {
             self.studio.show(ui, t, e, si, &mut self.plan_answers);
             return;
         }
-        if self.office.open {
-            self.jump = false;
-            self.office.show(ui, t, &mut e.sessions[si], &e.set.chrome_path, &self.team);
-            if let Some(action) = self.office.take_action() {
-                use super::office::Action;
-                let s = &mut e.sessions[si];
-                match action {
-                    Action::Talk(agent) => {
-                        s.cfg.target = agent.target();
-                        s.cfg.flow = Flow::Chat;
-                        self.focus = true;
-                        e.mark(id);
-                    }
-                    Action::Send(target, mode, text) => {
-                        e.send_in_mode(id, Outgoing { target, text, files: vec![] }, Some(mode));
-                    }
-                }
-            }
-            return;
-        }
-        if !self.find.open { self.office.invitation(ui, t, &e.sessions[si], &mut e.set); }
         self.find_bar(ui, t, e, si);
         self.pins_bar(ui, t, e, si);
         self.transcript(ui, t, e, si, open_file);
@@ -317,11 +299,15 @@ impl Chat {
         // Centre on the space the message box uses. The scroll area gets a little narrower
         // when its bar appears, which would push the conversation sideways.
         let outer = ui.available_width();
+        let mut correction = 0.;
         let scrolled = area.show(ui, |ui| {
             let full = ui.available_width();
             let w = (outer - if outer < 580.0 { 24.0 } else { 44.0 }).min(cw).max(1.);
             let gutter = ((outer - w) / 2.0).max(0.0);
             ui.add_space(theme::snap(t.gap * 2.5));
+            let mut skipped = 0.;
+            let spacing = ui.spacing().item_spacing.y;
+            let viewport = ui.clip_rect().expand(400.).y_range();
             for g in gs.iter() {
                 let idx: &[usize] = match g {
                     Group::One(i) => std::slice::from_ref(i),
@@ -333,15 +319,27 @@ impl Chat {
                 let target = self.find.goto.is_some_and(|g| idx.contains(&g));
                 let found = self.find.open && self.find.hits.get(self.find.cur).is_some_and(|h| idx.contains(h));
                 let rev = idx.iter().map(|i| s.items[*i].rev as u64 + 1).sum::<u64>() + (self.epoch << 32);
-                let top = ui.cursor().top();
-                if let Some((h, hr)) = self.heights.get(key)
-                    && *hr == rev
-                    && !live
-                    && !target
-                    && !ui.clip_rect().expand(400.0).y_range().intersects(Rangef::new(top, top + h))
+                let top = ui.cursor().top() + skipped;
+                let cached = self.heights.get(key).copied();
+                // A cold chat has no measured heights. Reserve space for unseen
+                // groups, then measure them just before they scroll into view.
+                let lazy = gs.len() > 128;
+                let estimate = cached.map_or(match g {
+                    Group::Turn(..) => 160.,
+                    Group::One(_) => 72.,
+                    Group::Receipt(_) => 32.,
+                }, |(h, _)| h);
+                let above = top + estimate <= ui.clip_rect().top();
+                if !live && !target && (lazy || cached.is_some_and(|(_, hr)| hr == rev))
+                    && !viewport.intersects(Rangef::new(top, top + estimate))
                 {
-                    ui.allocate_space(vec2(full, *h));
+                    skipped += estimate + spacing;
                     continue;
+                }
+                // The final group is always live, so it also flushes the last gap.
+                if skipped > 0. {
+                    ui.allocate_space(vec2(full, skipped - spacing));
+                    skipped = 0.;
                 }
                 let r = ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -377,7 +375,11 @@ impl Chat {
                         super::motion::shift(ui, from, vec2(0., lift));
                     }));
                 });
-                self.heights.insert(key.clone(), (r.response.rect.height(), rev));
+                let actual = r.response.rect.height();
+                if lazy && above && !jump && !self.top && self.find.goto.is_none() {
+                    correction += actual - estimate;
+                }
+                self.heights.insert(key.clone(), (actual, rev));
                 if found {
                     let l = r.response.rect.left() + gutter;
                     let b = Rect::from_x_y_ranges(l - 8.0..=l + w + 8.0, r.response.rect.y_range()).expand2(vec2(0.0, 4.0));
@@ -396,6 +398,11 @@ impl Chat {
                     }
                     ui.ctx().request_repaint();
                 }
+            }
+            // Keep the visible message stationary as estimates above it settle.
+            if correction.abs() > 0.5 {
+                ui.scroll_with_delta_animation(vec2(0., -correction), egui::style::ScrollAnimation::none());
+                ui.ctx().request_discard("Anchor newly measured transcript rows");
             }
             // Work that has not produced anything yet.
             for a in Agent::ALL {
@@ -472,7 +479,8 @@ impl Chat {
                         self.open.insert(id);
                     }
                     e.set.reading.entry(self.session.clone()).or_default().expanded.clone_from(&self.open);
-                    self.epoch += 1;
+                    // Clicked rows are visible and measured again next frame.
+                    ui.ctx().request_repaint();
                 }
                 Act::OpenFile(p) => *open_file = Some(p),
                 Act::Undo(a, turn) => self.undo = Some((a, turn)),
@@ -1201,7 +1209,6 @@ impl Chat {
         });
         if r.response.interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.jump = true;
-            self.office.open = false;
             self.studio.open = false;
         }
         ui.add_space(4.0);
@@ -1666,6 +1673,9 @@ impl Chat {
     fn input(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize) {
         let id = e.sessions[si].id.clone();
         let edit_id = Id::unique(("composer-text", &id));
+        if e.set.pixel_companions && !self.studio.open {
+            super::companions::show(ui, t, &e.sessions[si], &self.team, &mut self.activity);
+        }
         self.suggest(ui, t, e, si, edit_id);
         let (on_enter, busy) = (e.set.send_on_enter, e.sessions[si].any_busy());
         let (mut send, mut cancel_edit) = (false, false);
@@ -2601,12 +2611,42 @@ fn indent(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui)) {
     ui.painter().vline(r.left() + 8.0, r.y_range(), Stroke::new(1.0, t.line));
 }
 
+const OUTPUT_PAGE: usize = 16 * 1024;
+
+// Bound layout even for minified files with no line breaks.
+fn output_pages(mut s: &str) -> Vec<&str> {
+    let mut pages = Vec::new();
+    while s.len() > OUTPUT_PAGE {
+        let end = s.floor_char_boundary(OUTPUT_PAGE);
+        let cut = s[..end].rfind('\n').filter(|&i| i >= OUTPUT_PAGE / 2).map_or(end, |i| i + 1);
+        pages.push(&s[..cut]);
+        s = &s[cut..];
+    }
+    pages.push(s);
+    pages
+}
+
 fn pre(ui: &mut Ui, t: &Theme, s: &str, salt: impl std::hash::Hash + std::fmt::Debug, h: f32, col: Color32) {
     Frame::new().fill(t.panel).corner_radius(t.r_small()).inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ScrollArea::vertical().id_salt(salt).max_height(h).show(ui, |ui| {
+        let mut page = 0;
+        let mut text = s;
+        if s.len() > OUTPUT_PAGE {
+            let id = ui.make_persistent_id(("output_page", &salt));
+            let pages = output_pages(s);
+            page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages.len()-1);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(page > 0, Button::new("Previous")).clicked() { page -= 1; }
+                ui.label(format!("{} / {}", page + 1, pages.len()));
+                if ui.add_enabled(page + 1 < pages.len(), Button::new("Next")).clicked() { page += 1; }
+                if ui.button("Copy all").clicked() { ui.ctx().copy_text(s.to_owned()); }
+            });
+            ui.data_mut(|d| d.insert_temp(id, page));
+            text = pages[page];
+        }
+        ScrollArea::vertical().id_salt((salt, page)).max_height(h).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(Label::new(RichText::new(s).font(FontId::new(t.code_size - 0.5, FontFamily::Monospace)).color(col)).wrap().selectable(true));
+            ui.add(Label::new(RichText::new(text).font(FontId::new(t.code_size - 0.5, FontFamily::Monospace)).color(col)).wrap().selectable(true));
         });
     });
 }
@@ -2614,6 +2654,45 @@ fn pre(ui: &mut Ui, t: &Theme, s: &str, salt: impl std::hash::Hash + std::fmt::D
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_outputs_preserve_every_byte_across_pages() {
+        let s = format!("{}\n{}{}", "a".repeat(14000), "界".repeat(17000), "🚀".repeat(8000));
+        let pages = output_pages(&s);
+        assert!(pages[0].ends_with('\n'));
+        assert!(pages.iter().all(|p| p.len() <= OUTPUT_PAGE));
+        assert_eq!(pages.concat(), s);
+    }
+
+    #[test]
+    fn long_chat_only_measures_nearby_rows() {
+        let (mut e, _, id) = crate::engine::tests::engine();
+        let ctx = Context::default();
+        let theme = Theme::new(&e.set);
+        let mut chat = Chat { session: id, jump: true, ..Default::default() };
+        for _ in 0..21520 {
+            e.sessions[0].items.push(Item::new(Author::User, Body::Text {
+                text: "Example message".into(), to: None, files: vec![], peer: false,
+            }));
+        }
+        let tool = Item::new(Agent::Codex.author(), Body::Tool {
+            call: "id".into(), name: "Read".into(), title: "Large file".into(),
+            input: String::new(), output: "abcd".repeat(310000),
+            state: ToolState::Done, diffs: vec![],
+        });
+        let key = tool.id.clone();
+        e.sessions[0].items.push(tool);
+        for frame in 0..5 {
+            if frame == 3 { chat.open.insert(key.clone()); }
+            let start = std::time::Instant::now();
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.,720.))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| chat.transcript(ui, &theme, &mut e, 0, &mut None));
+            out.textures_delta.clear();
+            eprintln!("frame {frame} in {:?}, {} rows measured so far", start.elapsed(), chat.heights.len());
+            assert!(chat.heights.len() < 100);
+        }
+        assert!(chat.heights[&key].0 > 200.);
+    }
+
     #[test]
     fn active_skills_follow_the_user_of_each_skill_and_disappear_when_disabled() {
         let ctx = Context::default();

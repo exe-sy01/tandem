@@ -1183,10 +1183,10 @@ fn edit_mcp_file(p: &Path, name: &str, entry: Option<Value>) -> Result<(), Strin
     std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| e.to_string())
 }
 
-pub fn skill_rows(a: Agent, cwd: &str) -> Vec<SkillRow> {
+pub fn skill_rows(a: Agent, cwd: &str, include_user: bool) -> Vec<SkillRow> {
     let dir = if a == Agent::Grok { ".grok/skills" } else { ".cursor/skills" };
     let mut rows = vec![];
-    let roots = dirs::home_dir().map(|h| (h.join(dir), "user")).into_iter().chain((!cwd.is_empty()).then(|| (Path::new(cwd).join(dir), "project")));
+    let roots = dirs::home_dir().filter(|_| include_user).map(|h| (h.join(dir), "user")).into_iter().chain((!cwd.is_empty()).then(|| (Path::new(cwd).join(dir), "project")));
     for (root, scope) in roots {
         for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let f = e.path().join("SKILL.md");
