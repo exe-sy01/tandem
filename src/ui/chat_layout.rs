@@ -80,6 +80,8 @@ impl Chat {
                     }
                     if !e.sessions[si].cfg.talk && !util::is_talk_dir(&e.sessions[si].cwd)
                         && menu_row(ui, t, ic::GIT_BRANCH, "Sessions in this project", t.text) { self.more = More::Sessions; }
+                    if !e.sessions[si].cfg.talk && menu_item(ui,t,ic::GIT_BRANCH,"Project Intelligence"){self.assist.open_graph(&e.sessions[si].id);}
+                    if menu_item(ui,t,ic::ROBOT,"Model tools"){self.assist.open=true;}
                     if menu_row(ui, t, ic::BOOKMARK_SIMPLE, "Save states", t.text) { self.more = More::Saves; }
                     if menu_item(ui, t, ic::IMAGE, "Images and videos") { crate::ui::gallery::request(ui.ctx(), None); }
                     ui.separator();

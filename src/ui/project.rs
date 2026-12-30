@@ -146,7 +146,7 @@ impl ProjectPanel {
             if !s.cfg.talk {
                 let action = if progress.is_some() { "Stop indexing" } else { "Index project" };
                 toggle_index = plain(ui, t, action)
-                    .on_hover_text("Refresh searchable file paths for agents and prepare Git checkpoints locally. Runs for up to 3 minutes. Large projects may use several GB of disk space.")
+                    .on_hover_text("Refresh searchable paths without copying project contents. Runs for up to 3 minutes.")
                     .clicked();
             }
             import = plain(ui, t, "Import evidence").clicked();
@@ -154,7 +154,7 @@ impl ProjectPanel {
         if let Some(progress) = progress {
             let left = crate::snap::index::WINDOW.saturating_sub(progress.started.elapsed()).as_secs();
             let count = progress.count();
-            let status = if count == 0 { "Scanning files".to_owned() } else { format!("{count} searchable · Preparing Git cache") };
+            let status = if count == 0 { "Scanning files".to_owned() } else { format!("{count} searchable paths") };
             ui.label(txt(format!("{status} · {}:{:02} left", left / 60, left % 60), t, -1., t.muted));
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -242,7 +242,7 @@ impl ProjectPanel {
                     self.snapshots = engine.review_artifacts(i).into_iter().map(|a| (a.id, a.files.len())).collect();
                 }
                 if self.snapshots.is_empty() {
-                    ui.label(txt("Run Build & Review to create a snapshot for checks.", t, -1.0, t.muted));
+                    ui.label(txt("Use Build & review for checks. Finished revisions expire after processing.", t, -1.0, t.muted));
                     return;
                 }
                 if !self.snapshots.iter().any(|(id, _)| *id == self.snapshot) { self.snapshot = self.snapshots[0].0.clone(); }

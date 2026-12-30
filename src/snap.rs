@@ -1,11 +1,16 @@
 //! Snapshots of a project, so an agent's changes can be undone.
 //!
-//! Each project gets a hidden Git store of its own in Tandem's data folder. The project's own Git
+//! Undo stages a private temporary tree and retains only changes. The project's own Git
 //! repository, if it has one, is never touched. The project's .gitignore files apply, so build
 //! output and dependencies are left out.
 use crate::util;
 #[path = "project_index.rs"]
 pub mod index;
+#[path="undo.rs"]
+mod undo;
+#[path="cleanup.rs"]
+pub mod cleanup;
+pub use undo::Scratch;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::path::{Path, PathBuf};
@@ -49,7 +54,7 @@ pub fn is_build_cache(cwd: &str) -> bool {
 pub fn store(cwd: &str) -> PathBuf {
     let normal = util::data_dir().join("snapshots").join(folder_key(cwd));
     let legacy = legacy_review_store(cwd);
-    // Keep old references resolvable. New reviews and undo share the same object database.
+    // Keep references to older stores resolvable until the user clears them.
     if !normal.exists() && legacy.join("HEAD").is_file() { legacy } else { normal }
 }
 
@@ -70,6 +75,7 @@ struct Git {
     owner: Option<Weak<()>>,
 }
 impl Git {
+    #[cfg(test)]
     fn open(exe: &Path, cwd: &str, index: &str) -> Result<Self, String> {
         Self::open_in(exe, cwd, index, store(cwd), None)
     }
@@ -187,6 +193,7 @@ impl Git {
     }
 
     /// Everything in the folder now, as a commit kept by a name of its own.
+    #[cfg(test)]
     fn take(&self, name: &str) -> Result<String, String> {
         // Files that cannot be read just now, such as locked ones, are left as they were.
         self.stage(false)?;
@@ -196,7 +203,19 @@ impl Git {
         let _ = self.publish_index();
         Ok(commit)
     }
+    // Missing and unreadable are different. A broken store must never look like
+    // a file that the agent created and can therefore delete on undo.
+    fn checked_blob(&self, revision:&str, path:&str)->Result<Option<Vec<u8>>,String>{
+        let row=self.run(&["--literal-pathspecs","ls-tree","-z",revision,"--",path],None)?;
+        if row.is_empty(){return Ok(None)}
+        let header=row.split(|b|*b==b'\t').next().unwrap_or_default();
+        let header=std::str::from_utf8(header).map_err(|e|e.to_string())?;
+        if !header.starts_with("100") || !header.contains(" blob "){return Err("Undo expected a regular file.".into())}
+        self.run(&["cat-file","blob",&format!("{revision}:{path}")],None).map(Some)
+    }
+
     /// The file at a snapshot, or None if it was not there.
+    #[cfg(test)]
     fn blob(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
         self.run(&["cat-file", "blob", &format!("{commit}:{path}")], None).ok()
     }
@@ -205,8 +224,9 @@ impl Git {
 
 /// What changed between two snapshots: paths, relative to the project.
 pub fn changed(exe: &Path, cwd: &str, pre: &str, post: &str) -> Result<Vec<String>, String> {
-    let g = Git::open_in(exe, cwd, "diff", store(cwd), Some(Instant::now() + Duration::from_secs(30)))?;
-    changed_in(&g, pre, post)
+    if post=="empty"{return Ok(vec![])}
+    let g = undo::open(exe,cwd,pre)?;
+    if pre.starts_with("delta:"){changed_in(&g,"refs/tandem/before","refs/tandem/after")}else{changed_in(&g, pre, post)}
 }
 
 fn changed_in(g: &Git, pre: &str, post: &str) -> Result<Vec<String>, String> {
@@ -216,6 +236,8 @@ fn changed_in(g: &Git, pre: &str, post: &str) -> Result<Vec<String>, String> {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReviewBase {
+    #[serde(default)]
+    batch:String,
     pub revision: String,
     pub root: String,
     tracked_repo: bool,
@@ -271,7 +293,10 @@ fn review_base(owner: Option<Weak<()>>, exe: &Path, cwd: &str, id: &str) -> Resu
     let repo = crate::copies::owning_repo(cwd);
     let root = repo.as_deref().unwrap_or_else(|| Path::new(cwd)).to_string_lossy().into_owned();
     let index = format!("review-{id}");
-    let mut g = Git::open_in(exe, &root, &index, review_store(&root), Some(Instant::now() + REVIEW_BUDGET))?;
+    if !undo::valid(id){return Err("Invalid review identifier".into())}
+    let folder=util::data_dir().join("reviews/runs").join(id);
+    std::fs::create_dir_all(&folder).and_then(|_|std::fs::write(folder.join("tandem-review"),b"1")).map_err(|e|e.to_string())?;
+    let mut g = Git::open_in(exe, &root, &index, folder.join("git"), Some(Instant::now() + REVIEW_BUDGET))?;
     g.owner = owner;
     let revision = using_index(&g, || {
         review_tree(&g, &format!("reviews/{id}-base"), repo.is_some())
@@ -280,11 +305,14 @@ fn review_base(owner: Option<Weak<()>>, exe: &Path, cwd: &str, id: &str) -> Resu
         let root = Path::new(&root).canonicalize().ok()?;
         cwd.strip_prefix(root).ok().map(|path| path.to_string_lossy().into_owned())
     }).unwrap_or_default();
-    Ok(ReviewBase { revision, root, tracked_repo: repo.is_some(), subdirectory })
+    Ok(ReviewBase { batch:id.to_owned(), revision, root, tracked_repo: repo.is_some(), subdirectory })
 }
 
 fn review_artifact(owner: Option<Weak<()>>, exe: &Path, base: &ReviewBase, id: &str) -> Result<ReviewArtifact, String> {
-    let folder = util::data_dir().join("reviews");
+    if !undo::valid(id){return Err("Invalid review identifier".into())}
+    let folder=if base.batch.is_empty(){util::data_dir().join("reviews")}
+        else if undo::valid(&base.batch){util::data_dir().join("reviews/runs").join(&base.batch)}
+        else{return Err("Invalid review batch".into())};
     let path = folder.join(format!("{id}.patch"));
     let manifest = folder.join(format!("{id}.json"));
     if let Ok(bytes) = std::fs::read(&manifest) {
@@ -295,15 +323,14 @@ fn review_artifact(owner: Option<Weak<()>>, exe: &Path, base: &ReviewBase, id: &
         return Ok(artifact);
     }
     let index = format!("review-{id}");
-    let mut g = Git::open_in(exe, &base.root, &index, review_store(&base.root), Some(Instant::now() + REVIEW_BUDGET))?;
+    let mut g = Git::open_in(exe, &base.root, &index, if base.batch.is_empty(){review_store(&base.root)}else{folder.join("git")}, Some(Instant::now() + REVIEW_BUDGET))?;
     g.owner = owner;
     let revision = using_index(&g, || {
         review_tree(&g, &format!("reviews/{id}"), base.tracked_repo)
     })?;
     let files = changed_in(&g, &base.revision, &revision)?;
-    let patch = g.run(&["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", &base.revision, &revision], None)?;
+    g.run(&["diff", &format!("--output={}",path.display()), "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", &base.revision, &revision], None)?;
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    std::fs::write(&path, patch).map_err(|e| e.to_string())?;
     let artifact = ReviewArtifact { id: id.into(), base_revision: base.revision.clone(), revision, git_dir: g.dir.to_string_lossy().into_owned(), patch_path: path.to_string_lossy().into_owned(), files, check_subdirectory: base.subdirectory.clone() };
     let bytes = serde_json::to_vec(&artifact).map_err(|e| e.to_string())?;
     let pending = manifest.with_extension("tmp");
@@ -336,18 +363,29 @@ pub struct Undone {
 /// Put files back as they were at `pre`, but only those still as they were at `post`.
 /// With `post` as None they go back whatever has happened since.
 pub fn restore(exe: &Path, cwd: &str, pre: &str, post: Option<&str>, paths: &[String]) -> Result<Undone, String> {
-    let g = Git::open(exe, cwd, "restore")?;
+    let g = undo::open(exe,cwd,pre)?;
+    let (pre,post)=if pre.starts_with("delta:"){("refs/tandem/before",post.map(|_|"refs/tandem/after"))}else{(pre,post)};
+    for revision in [Some(pre),post].into_iter().flatten(){
+        g.run(&["cat-file","-e",&format!("{revision}^{{tree}}")],None)
+            .map_err(|_|"This snapshot has expired. No files were changed.")?;
+    }
     let mut u = Undone { restored: vec![], kept: vec![] };
     for p in paths {
-        let file = Path::new(cwd).join(p);
-        let now = std::fs::read(&file).ok();
+        let file=crate::api_files::resolve(Path::new(cwd),p,true).map_err(|e|e.to_string())?;
+        let now = match std::fs::read(&file){
+            Ok(data)=>Some(data), Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None, Err(e)=>return Err(e.to_string())
+        };
         if let Some(post) = post
-            && now != g.blob(post, p)
+            && now != g.checked_blob(post,p)?
         {
             u.kept.push((p.clone(), "changed again since".into()));
             continue;
         }
-        let r = match g.blob(pre, p) {
+        let before=g.checked_blob(pre,p)?;
+        if before.is_none() && pre=="refs/tandem/before" && g.checked_blob("refs/tandem/after",p)?.is_none(){
+            return Err("No saved version of this path in this undo record.".into())
+        }
+        let r = match before {
             Some(b) => file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, b)),
             None if now.is_some() => std::fs::remove_file(&file),
             None => Ok(()),
@@ -360,8 +398,10 @@ pub fn restore(exe: &Path, cwd: &str, pre: &str, post: Option<&str>, paths: &[St
     Ok(u)
 }
 
-/// Snapshots older than this are let go.
+/// Clean up completed review batches and compact undo, then expire legacy refs.
 pub fn prune(exe: &Path, days: i64) {
+    undo::prune();
+    let _=cleanup::finished(&util::data_dir());
     let data = util::data_dir();
     let roots = [data.join("snapshots"), data.join("reviews/revisions")];
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).timestamp();
@@ -391,7 +431,7 @@ pub fn prune(exe: &Path, days: i64) {
 /// A request to the worker. Snapshots of one project must not run at once, so they go through it in turn.
 pub enum Job {
     Index(index::Request),
-    Take { cwd: String, name: String, deadline: Instant, reply: Box<dyn FnOnce(Result<String, String>) + Send> },
+    Take { cwd: String, scratch:Arc<Scratch>, before:bool, deadline: Instant, reply: Box<dyn FnOnce(Result<String, String>) + Send> },
     Prune,
     ReviewBase { owner: Weak<()>, cwd: String, id: String, reply: Box<dyn FnOnce(Result<ReviewBase, String>) + Send> },
     ReviewArtifact { owner: Weak<()>, base: ReviewBase, id: String, reply: Box<dyn FnOnce(Result<ReviewArtifact, String>) + Send> },
@@ -414,7 +454,7 @@ pub fn worker() -> Option<Sender<Job>> {
                             prune_at = None;
                             prune(&exe, 14);
                         } else {
-                            prune_at = Some(Instant::now() + Duration::from_secs(30));
+                            prune_at = Some(Instant::now() + Duration::from_secs(2));
                         }
                         continue;
                     }
@@ -427,7 +467,7 @@ pub fn worker() -> Option<Sender<Job>> {
             };
             let key = match &j {
                 Job::Prune => {
-                    prune_at = Some(Instant::now() + Duration::from_secs(30));
+                    prune_at.get_or_insert_with(||Instant::now() + Duration::from_secs(2));
                     continue;
                 }
                 Job::Index(request) => folder_key(&request.cwd),
@@ -456,13 +496,11 @@ pub fn worker() -> Option<Sender<Job>> {
                 };
                 match job {
                     Job::Index(request) => request.run(&exe),
-                    Job::Take { cwd, name, deadline, reply } => {
+                    Job::Take { cwd, scratch, before, deadline, reply } => {
                         let result = if Instant::now() >= deadline {
                             Err(format!("The Git checkpoint for {cwd} expired in the queue."))
                         } else {
-                            let index = format!("tandem-{}", std::process::id());
-                            Git::open_in(&exe, &cwd, &index, store(&cwd), Some(deadline))
-                                .and_then(|g| using_index(&g, || g.take(&name)))
+                            scratch.take(&exe,&cwd,before,deadline)
                         };
                         reply(result);
                     }
@@ -494,7 +532,7 @@ mod tests {
         for (cwd, name, gate) in [(&a, "first", Some(hold)), (&a, "second", None), (&b, "other", None)] {
             let tx = tx.clone();
             worker.send(Job::Take {
-                cwd: cwd.clone(), name: name.into(), deadline: Instant::now() + Duration::from_secs(30),
+                cwd: cwd.clone(), scratch:Scratch::new().unwrap(), before:true, deadline: Instant::now() + Duration::from_secs(30),
                 reply: Box::new(move |result| {
                     result.unwrap();
                     tx.send(name).unwrap();
@@ -533,11 +571,11 @@ mod tests {
         std::fs::remove_file(dir.join("old")).unwrap();
         std::fs::write(dir.join(".gitignore"), "scratch\n/Saved/\n/DerivedDataCache/\n/Binaries/\n/Plugins/\n").unwrap();
         std::fs::write(dir.join("Content/A.uasset"), [0, 2]).unwrap();
-        let base = review_base(None, &exe, &cwd, &id).unwrap();
-        assert_eq!(changed_in(&g, &pre, &base.revision).unwrap(), [".gitignore", "Content/A.uasset", "old", "scratch"]);
+        let revision=review_tree(&g,&id,false).unwrap();
+        assert_eq!(changed_in(&g, &pre, &revision).unwrap(), [".gitignore", "Content/A.uasset", "old", "scratch"]);
         std::fs::write(g.cache(), "broken").unwrap();
         let post = g.take("post").unwrap();
-        assert!(changed_in(&g, &base.revision, &post).unwrap().is_empty());
+        assert!(changed_in(&g, &revision, &post).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(g.dir);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -559,7 +597,7 @@ mod tests {
         g.take(&id).unwrap();
         println!("undo {:?}", start.elapsed());
         g.run(&["update-ref", "-d", &format!("refs/tandem/{id}")], None).unwrap();
-        let review = Git::open_in(&exe, &base.root, &id, review_store(&base.root), None).unwrap();
+        let review = Git::open_in(&exe, &base.root, &id, PathBuf::from(&artifact.git_dir), None).unwrap();
         for suffix in ["", "-base"] {
             review.run(&["update-ref", "-d", &format!("refs/tandem/reviews/{id}{suffix}")], None).unwrap();
         }
@@ -580,7 +618,7 @@ mod tests {
         std::fs::write(dir.join("new.txt"), "added\n").unwrap();
         let artifact = review_artifact(None, &exe, &base, &id).unwrap();
         std::fs::write(&base_file, "later edits\n").unwrap();
-        let g = Git::open_in(&exe, &cwd, "verify", review_store(&cwd), None).unwrap();
+        let g = Git::open_in(&exe, &cwd, "verify", PathBuf::from(&artifact.git_dir), None).unwrap();
         assert_eq!(artifact.files, ["builder.txt", "new.txt"]);
         assert_eq!(g.blob(&artifact.revision, "builder.txt").unwrap(), b"reviewed version\n");
         assert_eq!(review_artifact(None, &exe, &base, &id).unwrap().revision, artifact.revision);
@@ -598,7 +636,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&base_file).unwrap(), "later edits\n");
         let _ = std::fs::remove_file(Path::new(&artifact.patch_path).with_extension("json"));
         let _ = std::fs::remove_file(artifact.patch_path);
-        let _ = std::fs::remove_dir_all(review_store(&cwd));
+        let _ = std::fs::remove_dir_all(util::data_dir().join("reviews/runs").join(id));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -636,7 +674,7 @@ mod tests {
         assert_eq!(run(&["--git-dir", &artifact.git_dir, "show", &format!("{}:tracked.bin", artifact.revision)]), [0, 2]);
         let _ = std::fs::remove_file(Path::new(&artifact.patch_path).with_extension("json"));
         let _ = std::fs::remove_file(artifact.patch_path);
-        let _ = std::fs::remove_dir_all(review_store(&base.root));
+        let _ = std::fs::remove_dir_all(util::data_dir().join("reviews/runs").join(id));
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]

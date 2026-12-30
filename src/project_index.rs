@@ -1,5 +1,4 @@
-//! Project indexing. Publish names before hashing content so browsing
-//! remains available even if warming a large project's private index times out.
+//! Project indexing stores relative paths only. Content is read on demand.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
@@ -118,7 +117,7 @@ pub fn automatic(cwd: String, tx: Sender<crate::model::Msg>, changes: Vec<String
     (progress, job)
 }
 
-fn catalog(cwd: &str) -> PathBuf {
+pub(crate) fn catalog(cwd: &str) -> PathBuf {
     util::data_dir().join("indexes").join(folder_key(cwd))
 }
 
@@ -136,14 +135,15 @@ impl Request {
             return Err("Indexing expired before it could start.".into());
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let mut g = Git::open_in(exe, &self.cwd, &id, review_store(&self.cwd), Some(deadline))?;
+        let scratch=tempfile::tempdir().map_err(|e|e.to_string())?;
+        let mut g = Git::open_in(exe, &self.cwd, &id, scratch.path().into(), Some(deadline))?;
         g.owner = Some(self.owner.clone());
         using_index(&g, || {
             // The temporary index is empty, independent of both the user's Git
             // index and any partial cache from earlier indexing attempts.
             let file = catalog(&self.cwd);
             let old = std::fs::read(&file).ok();
-            let partial = !self.changes.is_empty() && old.is_some() && g.cache().is_file()
+            let partial = !self.changes.is_empty() && old.is_some()
                 && self.changes.iter().map(|p| p.len() + 3).sum::<usize>() < 12000;
             let mut args = vec!["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z"];
             let excluded: Vec<_> = UNREAL_OUTPUTS.iter().flat_map(|d| [
@@ -181,16 +181,6 @@ impl Request {
                     removed.remove(path);
                 }
                 if names.is_empty() && removed.is_empty() { return Ok(merged.len()); }
-                std::fs::copy(g.cache(), &g.index).map_err(|e| e.to_string())?;
-                if !removed.is_empty() {
-                    let mut input = Vec::new();
-                    for path in removed { input.extend_from_slice(path); input.push(0); }
-                    g.run(&["update-index", "--force-remove", "-z", "--stdin"], Some(&input))?;
-                }
-                if !names.is_empty() {
-                    g.run(&["update-index", "--add", "--replace", "-z", "--stdin"], Some(&names))?;
-                }
-                publish_if_changed(&g)?;
                 count = merged.len();
                 let mut updated = Vec::with_capacity(previous.len());
                 for path in merged { updated.extend_from_slice(path); updated.push(0); }
@@ -208,46 +198,47 @@ impl Request {
                 }
             }
             self.count.store(count, Ordering::Relaxed);
-            if partial { return Ok(count); }
-
-            // Save completed batches. A later run skips those paths, then does
-            // a normal refresh to pick up edits, deletes and changed ignores.
-            if std::fs::copy(g.cache(), &g.index).is_err() {
-                g.run(&["read-tree", "--empty"], None)?;
-            }
-            let cached = g.run(&["ls-files", "-z"], None).or_else(|_| {
-                let _ = std::fs::remove_file(&g.index);
-                g.run(&["read-tree", "--empty"], None)
-            })?;
-            let known: std::collections::HashSet<_> = cached.split(|&b| b == 0).collect();
-            let new: Vec<_> = names.split(|&b| b == 0).filter(|p| !p.is_empty() && !known.contains(p)).collect();
-            for batch in new.chunks(1024) {
-                let mut input = Vec::new();
-                for path in batch {
-                    input.extend_from_slice(path);
-                    input.push(0);
-                }
-                g.run(&["update-index", "--add", "--replace", "-z", "--stdin"], Some(&input))?;
-                g.publish_index()?;
-                std::fs::copy(g.cache(), &g.index).map_err(|e| e.to_string())?;
-            }
-            g.stage(true)?;
-            g.run(&["write-tree"], None)?;
-            publish_if_changed(&g)?;
             Ok(count)
         })
     }
 }
 
-// A reopened project or duplicate notification can produce the exact same
-// index. Keep both the original file and its timestamp in that case.
-fn publish_if_changed(g: &Git) -> Result<(), String> {
-    let new = std::fs::read(&g.index).map_err(|e| e.to_string())?;
-    if std::fs::read(g.cache()).is_ok_and(|old| old == new) { return Ok(()); }
-    g.publish_index()
-}
+pub fn available(cwd:&str)->bool{catalog(cwd).is_file()}
 
-pub fn available(cwd: &str) -> bool { catalog(cwd).is_file() }
+/// Rank the saved path catalogue; never walk the working tree during dispatch.
+/// Bound catalogue and source reads independently of project size.
+pub fn related(cwd:&str, prompt:&str)->String {
+    use std::io::Read;
+    let q=crate::context::words(prompt);
+    if q.is_empty(){return String::new()}
+    let Ok(file)=std::fs::File::open(catalog(cwd)) else{return String::new()};
+    let mut bytes=vec![];
+    if file.take(2*1024*1024).read_to_end(&mut bytes).is_err(){return String::new()}
+    let mut ranked=std::collections::BinaryHeap::new();
+    for name in bytes.split_inclusive(|&b|b==0).filter_map(|b|std::str::from_utf8(b.strip_suffix(&[0])?).ok()) {
+        let path=std::path::Path::new(name);
+        if !matches!(path.extension().and_then(|s|s.to_str()),Some("rs"|"py"|"cpp"|"h"|"hpp"|"c"|"cs"|"ts"|"tsx"|"js"|"jsx"|"lua"|"go"|"java"|"swift"|"gd"|"kt")) {continue}
+        let stem=path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        let score=q.iter().filter(|w|stem.contains(w.as_str())).count()+usize::from(q.contains(&stem))*3;
+        if score>0 {ranked.push((score,name))}
+    }
+    let mut out=String::new();
+    for (_,name) in ranked.into_sorted_vec().into_iter().rev().take(3){
+        let Ok(path)=crate::api_files::resolve(std::path::Path::new(cwd),name,false) else{continue};
+        let Ok(file)=std::fs::File::open(path) else{continue};
+        let mut bytes=vec![];
+        if file.take(65536).read_to_end(&mut bytes).is_err() || bytes.contains(&0){continue}
+        let src=String::from_utf8_lossy(&bytes);
+        let lines=src.lines().collect::<Vec<_>>();
+        let Some((n,_))=lines.iter().enumerate().filter(|(_,l)|l.len()<500)
+            .map(|(n,l)|(n,crate::context::words(l).intersection(&q).count()))
+            .filter(|(_,score)|*score>0).max_by_key(|(_,score)|*score) else{continue};
+        let start=n.saturating_sub(2);
+        let excerpt=lines[start..(n+4).min(lines.len())].join("\n");
+        out+=&format!("{}:{}\n{}\n",crate::util::clip(name,200),start+1,crate::context::excerpt(&excerpt,160));
+    }
+    out
+}
 
 pub fn search(cwd: &str, args: &Value) -> Result<Value, String> {
     let bytes = std::fs::read(catalog(cwd)).map_err(|_| "No saved index for this folder. Use Index project in the Project panel.")?;
@@ -283,6 +274,9 @@ mod tests {
         let (progress, Job::Index(mut request)) = start(cwd.clone(), tx) else { unreachable!() };
         assert_eq!(request.build(&exe).unwrap(), 45);
         assert_eq!(progress.count(), 45);
+        std::fs::write(dir.join("Source/Game.cpp"),"void Game::spawn() {}").unwrap();
+        assert!(related(&cwd,"Game spawn").contains("void Game::spawn"));
+        assert!(related(&cwd,"unrelated").is_empty());
         assert_eq!(search(&cwd, &json!({"query":"CPP"})).unwrap()["paths"], json!(["Source/Game.cpp"]));
         assert_eq!(search(&cwd, &json!({"query":".rs"})).unwrap()["next_offset"], 40);
         assert_eq!(search(&cwd, &json!({"query":".rs","offset":40})).unwrap()["paths"].as_array().unwrap().len(), 2);

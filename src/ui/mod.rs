@@ -119,6 +119,7 @@ impl App {
                 e.models[p.agent.i()] = vec![ModelInfo { id:sample.into(),name:format!("{sample} (preview)"),..Default::default() }];
             }
         }
+        e.models[Agent::Local.i()] = e.set.local.list();
         let last = e.set.last_session.clone();
         let cur = e.idx(&last).map(|_| last).or_else(|| e.sessions.iter().find(|s| !s.archived).map(|s| s.id.clone()));
         if let Some(c) = &cur {
@@ -173,8 +174,8 @@ impl App {
             v if v.starts_with("prefs") => {
                 app.page = Page::Prefs;
                 use prefs::Tab::*;
-                let i = v[5..].parse::<usize>().unwrap_or(0).min(13);
-                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons, Editor, Alerts, Connections][i];
+                let i = v[5..].parse::<usize>().unwrap_or(0).min(14);
+                app.prefs.tab = [Accounts, Defaults, Appearance, Fonts, Personality, Teamwork, Mcp, Skills, Phone, General, Addons, Editor, Alerts, Connections, Local][i];
                 app.prefs.preview = "Georgia".into();
                 app.prefs.fonts_dirty = true;
             }
@@ -558,6 +559,7 @@ impl eframe::App for App {
         let arc = self.eng.clone();
         let mut g = arc.lock().unwrap();
         let e: &mut Engine = &mut g;
+        self.prefs.local.poll(e);
         #[cfg(any(windows, target_os = "linux"))]
         {
             if let Some((message, error)) = e.updater.poll() {
@@ -673,6 +675,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
+        if e.sessions.iter().any(|s|!s.work.schedules.is_empty()) || e.set.local.idle_minutes>0 && crate::local::status().is_some() {ctx.request_repaint_after_secs(2.);}
         self.dialogs(&ctx, e);
         if let Some(cue) = e.sounds.take(&e.set) && !util::design_preview() && !cfg!(test) {
             cue.play();
@@ -746,6 +749,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.eng.lock().unwrap().shutdown();
+        crate::local::unload();
     }
 }
 

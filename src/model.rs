@@ -28,11 +28,12 @@ pub enum Agent {
     JailbrokenAI,
     CustomApi,
     CustomApi2,
+    Local,
 }
 /// How many agents there are.
-pub const N: usize = 26;
+pub const N: usize = 27;
 impl Agent {
-    pub const ALL: [Agent; N] = [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Cursor, Agent::OpenCode, Agent::Copilot, Agent::Antigravity, Agent::Kiro, Agent::Vibe, Agent::Kimi, Agent::CustomAcp, Agent::OpenCode2, Agent::OpenAI, Agent::Anthropic, Agent::Gemini, Agent::Xai, Agent::DeepSeek, Agent::Mistral, Agent::Groq, Agent::OpenRouter, Agent::Together, Agent::Fireworks, Agent::GeminiCli, Agent::JailbrokenAI, Agent::CustomApi, Agent::CustomApi2];
+    pub const ALL: [Agent; N] = [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Cursor, Agent::OpenCode, Agent::Copilot, Agent::Antigravity, Agent::Kiro, Agent::Vibe, Agent::Kimi, Agent::CustomAcp, Agent::OpenCode2, Agent::OpenAI, Agent::Anthropic, Agent::Gemini, Agent::Xai, Agent::DeepSeek, Agent::Mistral, Agent::Groq, Agent::OpenRouter, Agent::Together, Agent::Fireworks, Agent::GeminiCli, Agent::JailbrokenAI, Agent::CustomApi, Agent::CustomApi2, Agent::Local];
     pub fn i(self) -> usize {
         self as usize
     }
@@ -73,6 +74,7 @@ impl Agent {
         self.api().is_none() && !matches!(self, Agent::Claude | Agent::Codex)
     }
     pub fn api(self) -> Option<&'static crate::api::Provider> {
+        if self == Agent::Local { return Some(&crate::api::LOCAL); }
         crate::api::PROVIDERS.iter().find(|p| p.agent == self)
     }
     pub fn api_catalog(self) -> bool {
@@ -109,6 +111,7 @@ impl Agent {
             Agent::JailbrokenAI => Author::JailbrokenAI,
             Agent::CustomApi => Author::CustomApi,
             Agent::CustomApi2 => Author::CustomApi2,
+            Agent::Local => Author::Local,
 
         }
     }
@@ -161,6 +164,7 @@ pub enum Author {
     JailbrokenAI,
     CustomApi,
     CustomApi2,
+    Local,
     System,
 }
 impl Author {
@@ -391,6 +395,9 @@ pub struct ActiveSkill {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct AgentCfg {
+    pub context_window: u32,
+    pub specialist: String,
+    pub adaptive: bool,
     pub skills: SkillMode,
     /// Selected by this agent in this chat. Never persist in defaults or presets.
     #[serde(skip)]
@@ -404,6 +411,13 @@ pub struct AgentCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionCfg {
+    pub reference_folders: Vec<String>,
+    pub routing: bool,
+    pub recovery: bool,
+    pub fallback: Option<Agent>,
+    pub recall_notes: bool,
+    pub retrieve_code: bool,
+    pub graph_context: bool,
     pub claude: AgentCfg,
     pub codex: AgentCfg,
     pub grok: AgentCfg,
@@ -430,7 +444,7 @@ fn connection_configs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[AgentCf
     // Older API chats only had the placeholder "ask" (workspace tools).
     for (agent, cfg) in Agent::ALL[4..].iter().zip(&mut configs) {
         if agent.api().is_some() && matches!(cfg.perm.as_str(), "" | "ask") {
-            cfg.perm = "write".into();
+            cfg.perm = if *agent == Agent::Local { "read" } else { "write" }.into();
         }
     }
     Ok(configs)
@@ -438,11 +452,12 @@ fn connection_configs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[AgentCf
 impl Default for SessionCfg {
     fn default() -> Self {
         Self {
+            routing: false, reference_folders:vec![], recovery: false, fallback: None, recall_notes: false, retrieve_code: false, graph_context: false,
             claude: AgentCfg { perm: "auto".into(), ..Default::default() },
             codex: AgentCfg { perm: "full".into(), ..Default::default() },
             grok: AgentCfg { perm: "auto".into(), ..Default::default() },
             cursor: AgentCfg { perm: "auto".into(), model: "grok-4.7".into(), ..Default::default() },
-            connections: std::array::from_fn(|i| AgentCfg { perm: if Agent::ALL[i+4].api().is_some() { "write" } else { "ask" }.into(), ..Default::default() }),
+            connections: std::array::from_fn(|i| AgentCfg { perm: if Agent::ALL[i+4] == Agent::Local { "read" } else if Agent::ALL[i+4].api().is_some() { "write" } else { "ask" }.into(), ..Default::default() }),
             target: Target::PAIR,
             flow: Flow::Chat,
             rounds: 3,
