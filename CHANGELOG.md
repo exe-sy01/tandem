@@ -1,5 +1,7 @@
 ## 30 December 2026
 
+- Five new themes in Settings → Appearance: Arcade (synthwave neon), Ember (fireside amber), Abyss (deep teal water), Nebula (violet starfield) and Phosphor (retro green terminal). Each has its own backdrop — neon grid, rising embers, slow currents, a falling band of stars and CRT scanlines — and its own motion, from Arcade's snappy transitions to Ember's slow glow. While agents work, the backdrop drifts gently; an idle window stays perfectly still.
+
 - Kimi now has Ask, Auto and Never ask permissions, so you no longer have to allow every action. Auto can still ask about sensitive ones. Choose it beside the message box or in Settings → Chat defaults.
 
 - Tandem finds installed CLIs and saved or environment API keys when it starts, switches them on the first time and lists them under Enabled in Settings → Accounts. Everything else is under Available. A connection you turn off stays off, and an API joins the team once you choose its model.
