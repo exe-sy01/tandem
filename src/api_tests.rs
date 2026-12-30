@@ -2,9 +2,10 @@ use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
-// Exercise both wire formats over HTTP, including the next request after a real Tandem tool result.
+// Exercise every wire format over HTTP, including the next request after a real Tandem tool result.
 fn exchange(agent: Agent, game: bool, cache: bool) {
     let anthropic = agent == Agent::Anthropic;
+    let responses = agent == Agent::OpenAI;
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
     let endpoint = if agent == Agent::CustomApi {
@@ -22,7 +23,7 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
             let mut reader = BufReader::new(&socket);
             let mut start = String::new();
             reader.read_line(&mut start).unwrap();
-            assert!(start.contains(if anthropic { "POST /messages " } else if agent == Agent::CustomApi {
+            assert!(start.contains(if anthropic { "POST /messages " } else if responses { "POST /responses " } else if agent == Agent::CustomApi {
                 "POST /gateway/v1/chat/completions "
             } else { "POST /chat/completions " }));
             let mut headers = String::new();
@@ -45,12 +46,18 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
             let body: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(body["model"], "fixture-model");
             assert_eq!(body["cache_control"]["type"].as_str(), (anthropic && cache).then_some("ephemeral"));
-            let msg = body["messages"].as_array().unwrap().last().unwrap();
+            let msg = body[if responses { "input" } else { "messages" }].as_array().unwrap().last().unwrap();
+            if responses {
+                assert_eq!(body["store"], false);
+                assert!(body.get("messages").is_none() && body.get("reasoning_effort").is_none());
+            }
             if n < helpers {
                 assert!(body.get("tools").is_none());
                 assert!(msg["content"].as_str().unwrap().contains("Improve the lighting"));
                 let response = if anthropic {
                     json!({"content":[{"type":"text","text":"helper finding"}]})
+                } else if responses {
+                    json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"helper finding"}]}]})
                 } else {
                     json!({"choices":[{"message":{"role":"assistant","content":"helper finding"}}]})
                 }.to_string();
@@ -73,6 +80,25 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
                     }
                     assert_eq!(body["tools"][0]["name"], "workspace_status");
                     json!({"content":[{"type":"tool_use","name":"workspace_status","id":"call-1","input":{}}]})
+                }
+                (false, 0) if responses => {
+                    assert_eq!(body["instructions"],"system");
+                    assert_eq!(body["tools"][0]["type"],"function");
+                    assert_eq!(body["tools"][0]["name"],"workspace_status");
+                    assert_eq!(body["tools"][0]["strict"],false);
+                    assert!(body["tools"][0]["parameters"].is_object());
+                    json!({"status":"completed","error":null,"output":[
+                        {"type":"reasoning","id":"rs-1","summary":[],"encrypted_content":"sealed"},
+                        {"type":"function_call","id":"fc-1","call_id":"call-1","name":"workspace_status","arguments":"{}"}]})
+                }
+                (false, _) if responses => {
+                    let input = body["input"].as_array().unwrap();
+                    let kinds: Vec<_> = input.iter().map(|i| i["type"].as_str().unwrap_or("message")).collect();
+                    assert_eq!(kinds, ["message", "reasoning", "function_call", "function_call_output"]);
+                    assert_eq!(input[1]["encrypted_content"],"sealed");
+                    assert_eq!(msg["call_id"],"call-1");
+                    assert!(msg["output"].as_str().unwrap().contains("ready"));
+                    json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture response"}]}]})
                 }
                 (false, 0) => {
                     assert_eq!(body["messages"][0]["role"],"system");
@@ -133,8 +159,33 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
 }
 
 #[test]
-fn direct_chat_completions_calls_workspace_tool() {
+fn openai_uses_responses_so_tools_work_with_reasoning() {
     exchange(Agent::OpenAI, false, true);
+    // A custom connection to OpenAI needs it too. Other compatible servers may not offer it.
+    let mut custom = Agent::CustomApi.api().unwrap().clone();
+    custom.base = "https://api.openai.com/v1".into();
+    assert!(custom.wire() == Wire::Responses);
+    for provider in PROVIDERS.iter().filter(|p| !matches!(p.agent, Agent::OpenAI | Agent::Anthropic)) {
+        assert!(provider.wire() == Wire::Chat, "{}", provider.name);
+    }
+}
+
+#[test]
+fn responses_report_refusals_failures_and_cut_off_replies() {
+    let read = |v: Value| parse_reply(&v, Wire::Responses);
+    let message = |part: Value| json!({"type":"message","content":[part]});
+    let (text, calls, _) = read(json!({"output":[message(json!({"type":"refusal","refusal":"No"}))]})).unwrap();
+    assert!(text == "No" && calls.is_empty());
+    assert_eq!(read(json!({"status":"failed","error":{"message":"Server trouble"},"output":[]})).unwrap_err(), "Server trouble");
+    let call = json!({"type":"function_call","call_id":"c","name":"project_write","arguments":"{\"path\":"});
+    let cut = |output: Value| json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":output});
+    assert!(read(cut(json!([call]))).unwrap_err().contains("max_output_tokens"));
+    let (text, calls, _) = read(cut(json!([message(json!({"type":"output_text","text":"Half"})), call]))).unwrap();
+    assert!(text == "Half" && calls.is_empty(), "a cut-off tool call must not run");
+}
+
+#[test]
+fn direct_chat_completions_calls_workspace_tool() {
     exchange(Agent::CustomApi, false, true);
     exchange(Agent::JailbrokenAI, false, true);
 }
@@ -182,11 +233,11 @@ fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
                 reader.read_exact(&mut bytes).unwrap();
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 assert!(body.get("tools").is_none() && !body.to_string().contains("parent only"));
-                let brief = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+                let brief = &body[if agent == Agent::OpenAI { "input" } else { "messages" }].as_array().unwrap().last().unwrap()["content"];
                 let mut response = if agent == Agent::Anthropic {
                     json!({"content":[{"type":"text","text":brief}]})
                 } else {
-                    json!({"choices":[{"message":{"role":"assistant","content":brief}}]})
+                    json!({"output":[{"type":"message","content":[{"type":"output_text","text":brief}]}]})
                 };
                 response["usage"] = json!({"input_tokens":12,"output_tokens":3});
                 pending.push((socket, response.to_string()));

@@ -1,3 +1,7 @@
+## 30 December 2026
+
+- Fixed OpenAI API models such as GPT-5.4 and GPT-6 failing with a 400 error about function tools and reasoning_effort. Tandem now uses the OpenAI Responses API, so these models can reason and use tools in the same turn.
+
 ## 28 December 2026
 
 - Removed Team Office, its invitations, room customisation, coin rewards and bundled renderer. Pixel companions and Studio remain available.
