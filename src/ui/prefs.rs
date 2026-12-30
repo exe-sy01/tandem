@@ -437,6 +437,7 @@ impl Prefs {
                     _ if util::design_preview() => format!("{} · preview", a.program()),
                     (Some(c), _) => format!("Using {} {}", c.source, c.version),
                     (None, Some(p)) => p.to_string_lossy().to_string(),
+                    _ if !e.set.path_of(a).is_empty() => format!("{} was not found at the path below", a.program()),
                     _ => format!("{} was not found on this PC", a.program()),
                 };
                 ui.label(txt(line, t, -1.0, t.text)).on_hover_text(exe.as_ref().map_or(String::new(), |p| p.to_string_lossy().to_string()));
@@ -484,7 +485,7 @@ impl Prefs {
                         *p = x;
                     }
                 });
-                let typing = ui.add(TextEdit::singleline(p).hint_text("Or a program path of your own").desired_width(f32::INFINITY));
+                let typing = ui.add(TextEdit::singleline(p).hint_text("Or the path of a program or its folder").desired_width(f32::INFINITY));
                 // Reconnecting ends a running turn, so only do it when the program really changed.
                 let key = Id::unique(("cli-was", a.i()));
                 if typing.gained_focus() {
@@ -492,6 +493,7 @@ impl Prefs {
                 }
                 let typed = typing.lost_focus() && ui.data(|d| d.get_temp::<String>(key)).is_some_and(|was| was != *p);
                 if typed || (*p != before && !typing.has_focus() && !typing.lost_focus()) {
+                    if e.exe(a).is_some() { e.set.found_connection(a); }
                     e.connect(a);
                 }
             });

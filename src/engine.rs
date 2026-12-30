@@ -712,7 +712,7 @@ impl Engine {
     pub fn exe(&self, a: Agent) -> Option<std::path::PathBuf> {
         let custom = self.custom(a);
         if !custom.is_empty() {
-            return Some(std::path::PathBuf::from(custom)).filter(|p| p.is_file());
+            return util::program_at(a, custom);
         }
         // Desktop apps replace theirs when they update, so skip any that have gone.
         let installed = &self.clis[a.i()];
