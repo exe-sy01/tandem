@@ -1,5 +1,7 @@
 ## 30 December 2026
 
+- Kimi now has Ask, Auto and Never ask permissions, so you no longer have to allow every action. Auto can still ask about sensitive ones. Choose it beside the message box or in Settings → Chat defaults.
+
 - Tandem finds installed CLIs and saved or environment API keys when it starts, switches them on the first time and lists them under Enabled in Settings → Accounts. Everything else is under Available. A connection you turn off stays off, and an API joins the team once you choose its model.
 
 - Fixed Kimi Code and other CLIs not being found when they were installed after Tandem or the program that opened it started. A program path can now also be the folder it is in.
