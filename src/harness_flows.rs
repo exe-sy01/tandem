@@ -65,12 +65,27 @@ impl Engine {
         let ids: HashMap<&str, String> = plan_tasks.iter().map(|t| (t.id.as_str(), uuid::Uuid::new_v4().to_string())).collect();
         let context = util::clip(&draft, 6000);
         let now = util::now();
+        let mut assigned=[0usize;N];
+        let worker_for=|n:usize,task:&PlanTask,assigned:&mut [usize;N]|{
+            let fallback=workers[n%workers.len()];
+            let preferred=task.owner.filter(|a|workers.contains(a));
+            let chosen=preferred.unwrap_or_else(||{
+                if !self.sessions[i].cfg.routing{return fallback}
+                let query=format!("{} {}",task.title,task.detail);
+                workers.iter().copied().filter(|a|automation::available(&self.limits[a.i()],now)).max_by_key(|a|{
+                    let role=format!("{} {}",self.set.strengths[a.i()],self.sessions[i].cfg.of(*a).specialist);
+                    (!self.sessions[i].busy(*a),automation::match_score(&query,&role),std::cmp::Reverse(assigned[a.i()]),*a==fallback)
+                }).unwrap_or(fallback)
+            });
+            assigned[chosen.i()]+=1;
+            chosen
+        };
         let tasks: Vec<PeerTask> = plan_tasks.iter().enumerate().map(|(n, t)| PeerTask {
             id: ids[t.id.as_str()].clone(),
             title: util::clip(&format!("{}: {}", t.id, t.title), 140),
             message: format!("{}\n\nThe approved plan, for context:\n{context}", t.detail),
             from: lead,
-            to: t.owner.filter(|a| workers.contains(a)).unwrap_or(workers[n % workers.len()]),
+            to: worker_for(n,t,&mut assigned),
             state: TaskState::Queued, resumed: false, result: String::new(), updated: now,
             after: t.after.iter().filter_map(|d| ids.get(d.as_str()).cloned()).collect(),
             board: Some(artifact.id.clone()),

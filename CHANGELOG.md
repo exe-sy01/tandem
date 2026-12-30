@@ -1,5 +1,23 @@
 ## 30 December 2026
 
+- Fixed undo exports when the system temporary folder and Tandem data are on different drives.
+
+- Added opt-in Project Intelligence with local Graphify setup, a dependency explorer, caller analysis, chat sharing and automatic map updates. Per-project storage limits and expiry keep map storage bounded. Added graph and privacy tests.
+
+- Local models adds hardware usage, memory-based llama.cpp tuning, idle unloading and a repeatable local benchmark. Model tools can include additional indexed folders and send a selected reply to a project chat.
+
+- Background indexing saves paths only. Undo keeps changed files within a 512 MiB budget. Completed reviews release revisions and patches after checks finish. Clear older caches in Settings → General. Added storage, recovery and model tools tests.
+
+- Open More → Model tools for opt-in team routing, one-time network retries, a quota fallback, comparison and scheduled prompts. Schedules use the normal queue while Tandem is open.
+
+- Manage project notes and optionally bring relevant notes and short indexed source excerpts into a chat. Added specialist instructions and adaptive reasoning for supported models.
+
+- Local and direct API chats budget history around the request, tools and reply space. Relevant older messages can stay in context while the full transcript remains on disk.
+
+- Local models now shows a progress bar during AirLLM and PyTorch setup, with the current step and package count. Model and llama.cpp downloads show byte progress too.
+
+- Manage local models in Settings on Windows and Linux. Download or import models, load them on demand and stream replies in chat. Use llama.cpp by default or opt into AirLLM for low-VRAM text generation.
+
 - Five new themes in Settings → Appearance: Arcade (synthwave neon), Ember (fireside amber), Abyss (deep teal water), Nebula (violet starfield) and Phosphor (retro green terminal). Each has its own backdrop — neon grid, rising embers, slow currents, a falling band of stars and CRT scanlines — and its own motion, from Arcade's snappy transitions to Ember's slow glow. While agents work, the backdrop drifts gently; an idle window stays perfectly still.
 
 - Kimi now has Ask, Auto and Never ask permissions, so you no longer have to allow every action. Auto can still ask about sensitive ones. Choose it beside the message box or in Settings → Chat defaults.

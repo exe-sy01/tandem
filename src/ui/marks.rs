@@ -22,7 +22,7 @@ fn artwork(a: Agent) -> Option<&'static [u8]> {
         OpenRouter => include_bytes!("marks/openrouter.svg"),
         Together => include_bytes!("marks/together.svg"),
         Fireworks => include_bytes!("marks/fireworks.svg"),
-        CustomAcp | CustomApi | CustomApi2 | JailbrokenAI => return None,
+        CustomAcp | CustomApi | CustomApi2 | Local | JailbrokenAI => return None,
     })
 }
 
@@ -68,6 +68,7 @@ pub(super) fn paint(ui: &Ui, a: Agent, center: Pos2, size: f32, color: Color32) 
     } else {
         let text = match a {
             Agent::JailbrokenAI => ">^_<^",
+            Agent::Local => ic::CPU,
             Agent::CustomApi => "A1",
             Agent::CustomApi2 => "A2",
             _ => ic::PLUGS_CONNECTED,

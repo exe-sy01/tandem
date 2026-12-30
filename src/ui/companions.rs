@@ -37,6 +37,7 @@ fn sprite(a: Agent) -> (&'static str, u32, &'static str) {
         Agent::GeminiCli => ("Jellyfish", 0x78dfff, "...aaaaa/..awwaaaa/.aaaaaaaaa/.aaeaaaeaa/.aawwwwwaa/wwwwwwwwwww/..a..w..a/.a...w...a/..a.w...a/....w"),
         Agent::JailbrokenAI => ("Pirate", 0xff7466, "..kkwwwkk/..kkkwkkk/.kkkkkkkkk/aaaaaaaaaaa/..wwkkkww/..wewkkww/..wwwwwww/...wkwkw/..aaaaaaa/..kk...kk"),
         Agent::CustomApi => ("Sprout", 0xa9df65, ".aaa...aaa/..aaa.aaa/....aaa/.....a/...wwwww/..wwwwwww/..wewwwew/..wwakaww/...wwwww/...aa.aa"),
+        Agent::Local => ("Chip", 0x69d4bd, "..k.k.k/..aaaaa/kawwwwwak/.aewwwea/kawwkwwak/.aaaaaaa/kakakakak/..a...a/..k...k"),
         Agent::CustomApi2 => ("Dog", 0xdca173, "..aaaaaaa/.kaaawaaak/kkaaawaaakk/kkaeawaeakk/kkawwwwwakk/..wwkkkww/...wwaww/...aaaaa..a/...aawaaaa/...ww.ww"),
     }
 }

@@ -2,6 +2,7 @@
 
 mod acp;
 mod api;
+mod context;
 mod billing;
 mod api_files;
 mod attachments;
@@ -13,10 +14,12 @@ mod copies;
 mod diagram;
 mod codex;
 mod engine;
+mod graph;
 mod game_dev;
 mod hub;
 mod grok_bots;
 mod model;
+mod local;
 mod mcp_share;
 mod project;
 mod remote;

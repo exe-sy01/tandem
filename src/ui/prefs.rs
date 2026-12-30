@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub enum Tab {
     #[default]
     Accounts,
+    Local,
     Connections,
     Defaults,
     Appearance,
@@ -27,8 +28,9 @@ pub enum Tab {
     Editor,
     Alerts,
 }
-const TABS: [(Tab, &str, &str); 14] = [
+const TABS: [(Tab, &str, &str); 15] = [
     (Tab::Accounts, ic::USER_CIRCLE, "Accounts"),
+    (Tab::Local, ic::CPU, "Local models"),
     (Tab::Connections, ic::PLUGS_CONNECTED, "Connections"),
     (Tab::General, ic::GEAR_SIX, "General"),
     (Tab::Appearance, ic::DESKTOP, "Appearance"),
@@ -51,6 +53,7 @@ pub struct Prefs {
     pub changelog: bool,
     pub command: Option<(String, String, Vec<String>)>,
     pub tab: Tab,
+    pub(super) local: local::Page,
     last: Option<Tab>,
     entered: Option<f64>,
     pub(super) show_api: bool,
@@ -192,6 +195,7 @@ fn matches_page(tab: Tab, label: &str, query: &str) -> bool {
         Tab::Alerts => "alert audio sound effects flash taskbar attention approval notification completion",
         Tab::General => "update changelog enter thinking commands project terminal shell chat backup",
         Tab::Connections => "grok bots bridge cloudflare tunnel automatic reports connection callback",
+        Tab::Local => "llama.cpp airllm models gguf gpu vram hugging face download offline",
         Tab::Accounts => "api keys url login providers connection models",
         Tab::Defaults => "model effort default permissions",
         Tab::Fonts => "typeface size code text",
@@ -331,6 +335,7 @@ impl Prefs {
                             ui.label("Tests the HTTPS return path without contacting a bot. Temporary URLs change after a restart. Earlier tasks may finish only in Grok Bot.");
                             ui.hyperlink_to("Cloudflare Quick Tunnel details","https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/");
                         }
+                        Tab::Local => self.local.show(ui,t,e),
                         Tab::Accounts => self.accounts(ui, t, e),
                         Tab::Defaults => defaults(ui, t, e, &mut self.selected_agent),
                         Tab::Appearance => appearance(ui, t, e, &mut self.editor),
@@ -1481,6 +1486,8 @@ fn copy_dir(a: &std::path::Path, b: &std::path::Path, depth: u32) -> std::io::Re
     Ok(())
 }
 
+mod local;
+
 fn title(ui: &mut Ui, t: &Theme, s: &str, hint: &str) {
     ui.label(RichText::new(s).font(t.b(9.0)));
     if !hint.is_empty() {
@@ -1534,7 +1541,7 @@ fn defaults(ui: &mut Ui, t: &Theme, e: &mut Engine, selected: &mut Option<Agent>
     let a = agent_picker(ui, t, e, selected);
     ui.push_id(a, |ui| {
         let models = &e.models[a.i()];
-        let def = if a.api().is_some() { "Choose a model in Accounts or in the composer.".into() } else { format!("{}, from your CLI settings", super::chat::default_label(e, a)) };
+        let def = if a == Agent::Local { "Choose a model in Local models or the composer.".into() } else if a.api().is_some() { "Choose a model in Accounts or in the composer.".into() } else { format!("{}, from your CLI settings", super::chat::default_label(e, a)) };
         let extra = &e.set.more_models[a.i()];
         let c = e.set.defaults.of_mut(a);
         row(ui, t, "Model", "", |ui| {
@@ -1754,7 +1761,25 @@ fn general(ui: &mut Ui, t: &Theme, e: &mut Engine, changelog: &mut bool) {
     row(ui, t, "Open file edits in the chat", "", |ui| toggle(ui, t, &mut s.expand_tools, "Open file edits in the chat"));
 
     section(ui, t, "Project");
-    row(ui, t, "Let me undo an agent's changes", "Before each turn Tandem quietly saves the project's files, leaving out what .gitignore leaves out, so a turn can be undone. Saved for 14 days. Needs Git", |ui| toggle(ui, t, &mut s.undo, "Let me undo an agent's changes"));
+    row(ui, t, "Let me undo an agent's changes", "Keep only changed files for up to 14 days or 512 MiB total. Excludes ignored files and files over 8 MiB. Needs Git.", |ui| toggle(ui, t, &mut s.undo, "Let me undo an agent's changes"));
+    ui.collapsing("Clean up older versions",|ui|{
+        ui.label("Permanently remove old full-project snapshots, review patches and revisions. Old undo and rerun actions will expire. Close older copies of Tandem first. Chats, projects, models and new undo records stay in place.");
+        let key=ui.scope_id().with("legacy-cleanup");
+        let state=ui.data(|d|d.get_temp::<Arc<Mutex<String>>>(key)).unwrap_or_default();
+        let status=state.lock().unwrap().clone();
+        if status=="Cleaning…" {ui.ctx().request_repaint_after_secs(0.5);}
+        if !status.is_empty(){ui.label(&status);}
+        if ui.add_enabled(status!="Cleaning…" && !util::design_preview(),Button::new("Delete old snapshots and reviews")).clicked(){
+            *state.lock().unwrap()="Cleaning…".into();
+            ui.data_mut(|d|d.insert_temp(key,state.clone()));
+            std::thread::spawn(move||{
+                *state.lock().unwrap()=match crate::snap::cleanup::legacy(){
+                    Ok(n)=>format!("Removed {n} old stores and review bundles."),
+                    Err(e)=>e.to_string(),
+                };
+            });
+        }
+    });
     row(ui, t, "Projects folder", "Its subfolders are offered for new chats", |ui| {
         if plain(ui, t, "Browse").clicked()
             && let Some(p) = rfd::FileDialog::new().pick_folder()

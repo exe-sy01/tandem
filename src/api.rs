@@ -18,6 +18,8 @@ macro_rules! provider {
     };
 }
 
+pub const LOCAL: Provider = provider!(Local, "Local", "", "");
+
 pub const PROVIDERS: &[Provider] = &[
     provider!(OpenAI, "OpenAI API", "https://api.openai.com/v1", "OPENAI_API_KEY"),
     provider!(Anthropic, "Anthropic API", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
@@ -271,32 +273,6 @@ pub fn list(p: Provider, tx: mpsc::Sender<Msg>) {
     });
 }
 
-pub fn history(items: &[Item], agent: Agent, share: bool, skip: Option<&str>) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let mut left = 32000;
-    for item in items.iter().rev().filter(|i| !i.live && Some(i.id.as_str()) != skip) {
-        let Body::Text { text, to, .. } = &item.body else { continue };
-        if !share && item.author != agent.author() && !(item.author == Author::User && to.is_none_or(|t| t.includes(agent))) {
-            continue;
-        }
-        if left == 0 {
-            break;
-        }
-        let value = crate::util::clip(text, left.min(8000));
-        left = left.saturating_sub(value.len());
-        let (role, text) = if item.author == agent.author() {
-            ("assistant", value)
-        } else if let Some(other) = item.author.agent() {
-            ("user", format!("[{}] {value}", other.name()))
-        } else {
-            ("user", value)
-        };
-        messages.push(json!({"role":role,"content":text}));
-    }
-    messages.reverse();
-    messages
-}
-
 pub struct Task(tokio::task::JoinHandle<()>);
 impl Drop for Task {
     fn drop(&mut self) {
@@ -316,6 +292,7 @@ pub fn analysis_tool() -> Value {
 }
 
 pub struct Turn {
+    pub window: usize,
     pub cache: bool,
     pub provider: Provider,
     pub model: String,
@@ -330,6 +307,22 @@ pub struct Turn {
     pub tx: mpsc::Sender<Msg>,
 }
 impl Turn {
+    pub fn start_local(mut self, config: &crate::local::Config) -> Result<Task, String> {
+        if !self.images.is_empty() { return Err("Local models currently accept text only. Remove image attachments.".into()); }
+        let spec = config.spec(&self.model)?;
+        Ok(Task(runtime().spawn(async move {
+            self.event(Ev::TurnStarted(String::new()));
+            let result = async {
+                let mut session = crate::local::connect(spec).await.map_err(|e| format!("{e:#}"))?;
+                self.provider.base = session.url.clone().into();
+                session.completed = false;
+                let result = self.run_http(&session.key).await;
+                session.completed = true;
+                result
+            }.await;
+            self.event(Ev::TurnDone { error: result.err() });
+        })))
+    }
     pub fn start(self) -> Result<Task, String> {
         if self.model.trim().is_empty() {
             return Err(format!("Select a model for {} in Settings › Accounts or in the composer.", self.provider.name));
@@ -345,6 +338,7 @@ impl Turn {
         let _ = self.tx.send(Msg::Agent { session: self.session.clone(), agent: self.provider.agent, run: self.run, ev });
     }
     fn usage(&self, response: &Value) {
+        if self.provider.agent == Agent::Local { return; }
         let model = response["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(&self.model);
         let usage = crate::billing::Usage::from_api(self.provider.agent,model,response);
         self.event(Ev::ApiSpend(model.into(),usage));
@@ -376,6 +370,8 @@ impl Turn {
                 Wire::Chat => json!({"model":self.model,"messages":[{"role":"system","content":system},user]}),
                 Wire::Responses => json!({"model":self.model,"instructions":system,"input":[user],"store":false}),
             };
+            let mut body = body;
+            if self.provider.agent == Agent::Local { body["model"] = json!("tandem"); }
             let result = self.provider.request(client, key, wire.path(), Some(body)).await.and_then(|v| {
                 self.usage(&v);
                 let (text, calls, _) = parse_reply(&v, wire)?;
@@ -392,10 +388,12 @@ impl Turn {
     }
 
     async fn run_http(&self, key: &str) -> Result<(), String> {
-        let client = client()?;
+        let local = self.provider.agent == Agent::Local;
+        let client = if local { crate::local::http().map_err(|e|e.to_string())? } else { client()? };
         let wire = self.provider.wire();
         let anthropic = wire == Wire::Anthropic;
         let mut messages = self.history.clone();
+        let mut history_len=messages.len();
         if wire == Wire::Chat {
             messages.insert(0, json!({"role":"system","content":self.system}));
         }
@@ -424,7 +422,26 @@ impl Turn {
                 Wire::Responses => json!({"type":"function","name":t["name"],"description":t["description"],"parameters":t["inputSchema"],"strict":false}),
             })
             .collect();
+        let start=usize::from(wire==Wire::Chat);
+        let fixed=crate::context::tokens(&self.system)+crate::context::tokens(&prompt)+
+            crate::context::tokens(&serde_json::to_string(&tools).unwrap_or_default())+self.images.len()*1024+48;
+        let budget=self.window.saturating_sub(crate::context::reserve(self.window));
+        let mut rounds=std::collections::VecDeque::new();
+        let mut context=fixed+messages[start..start+history_len].iter().map(|m|crate::context::tokens(m["content"].as_str().unwrap_or_default())+8).sum::<usize>();
         for _ in 0..24 {
+            while context>budget && history_len>0 {
+                context=context.saturating_sub(crate::context::tokens(messages.remove(start)["content"].as_str().unwrap_or_default())+8);
+                history_len-=1;
+            }
+            // Always drop a complete call + results group, never orphan a tool reply.
+            while context>budget && rounds.len()>1 {
+                let (count,cost):(usize,usize)=rounds.pop_front().unwrap();
+                let index=start+history_len+1;
+                messages.drain(index..index+count);
+                context=context.saturating_sub(cost);
+            }
+            self.event(Ev::Context{used:context as u64,max:self.window as u64});
+
             let mut body = if wire == Wire::Responses {
                 // Keep the conversation on this computer, as with the other formats.
                 json!({"model":self.model,"instructions":self.system,"input":messages,"store":false})
@@ -436,7 +453,7 @@ impl Turn {
             }
             if anthropic {
                 body["system"] = json!(self.system);
-                body["max_tokens"] = json!(4096);
+                body["max_tokens"] = json!(crate::context::reserve(self.window));
                 if self.cache {
                     // Automatic breakpoint follows the conversation across tool rounds.
                     body["cache_control"] = json!({"type":"ephemeral"});
@@ -446,15 +463,24 @@ impl Turn {
                     }
                 }
             }
-            let v = self.provider.request(&client, key, wire.path(), Some(body)).await?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let v = if local {
+                crate::local::generate(&client, &self.provider.base, key, body, |part| {
+                    self.event(Ev::TextDelta { id: id.clone(), text: part.into() });
+                }).await.map_err(|e| format!("{e:#}"))?
+            } else {
+                self.provider.request(&client, key, wire.path(), Some(body)).await?
+            };
             self.usage(&v);
             let (text, calls, reply) = parse_reply(&v, wire)?;
             if !text.is_empty() {
-                self.event(Ev::TextDone { id: uuid::Uuid::new_v4().to_string(), text });
+                self.event(Ev::TextDone { id, text });
             }
             if calls.is_empty() {
                 return Ok(());
             }
+            let round_start=messages.len();
+            let per_result=budget.saturating_sub(fixed).saturating_sub(128)/calls.len().max(1);
             messages.extend(reply);
             let mut results = vec![];
             for (id, name, args) in calls {
@@ -492,6 +518,7 @@ impl Turn {
                 }
                 let result = value.to_string();
                 self.event(Ev::ToolEnd { id: item_id, output: result.clone(), ok: value.get("error").is_none(), diffs });
+                let result=crate::context::excerpt(&result,per_result.max(128));
                 match wire {
                     Wire::Anthropic => results.push(json!({"type":"tool_result","tool_use_id":id,"content":result})),
                     Wire::Chat => messages.push(json!({"role":"tool","tool_call_id":id,"content":result})),
@@ -501,6 +528,9 @@ impl Turn {
             if anthropic {
                 messages.push(json!({"role":"user","content":results}));
             }
+                let cost=messages[round_start..].iter().map(|v|crate::context::tokens(&v.to_string())+8).sum::<usize>();
+                context+=cost;
+                rounds.push_back((messages.len()-round_start,cost));
         }
         Err("The provider reached the tool-call limit for this turn.".into())
     }

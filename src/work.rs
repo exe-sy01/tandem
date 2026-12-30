@@ -11,7 +11,15 @@ pub struct Outgoing {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Schedule {
+    pub text:String, pub agent:Agent, pub next:i64, pub interval:i64,
+    pub perm:String, pub model:String, pub cwd:String, pub talk:bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prompt {
+    #[serde(default)]
+    pub automated: bool,
     pub id: String,
     pub outgoing: Outgoing,
     #[serde(default)]
@@ -24,7 +32,7 @@ pub struct Prompt {
 
 impl Prompt {
     pub fn new(outgoing: Outgoing) -> Self {
-        Self { id: uuid::Uuid::new_v4().to_string(), outgoing, resumed: false, flow: None, mode: None }
+        Self { automated:false, id: uuid::Uuid::new_v4().to_string(), outgoing, resumed: false, flow: None, mode: None }
     }
 
     fn status(&self, state: &str) -> Value {
@@ -141,6 +149,7 @@ pub struct SessionProposal {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkState {
+    pub schedules: Vec<Schedule>,
     pub parent_session: Option<String>,
     pub session_proposals: Vec<SessionProposal>,
     pub queue: VecDeque<Prompt>,

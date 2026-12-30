@@ -126,7 +126,7 @@ fn exchange(agent: Agent, game: bool, cache: bool) {
     });
     let (tx, rx) = mpsc::channel();
     let tool = crate::hub::tools("w").into_iter().find(|t| t["name"] == "workspace_status").unwrap();
-    let turn = Turn {
+    let turn = Turn { window: 16384,
         cache, provider: endpoint,
         model: "fixture-model".into(),
         system: "system".into(),
@@ -208,7 +208,7 @@ fn ten_parallel_helpers_are_scoped_counted_and_bounded() {
         let base = format!("http://{}", server.local_addr().unwrap());
         let provider = Provider { agent, name: "fixture", base: base.into(), env: "TEST" };
         let (tx, rx) = mpsc::channel();
-        let turn = Turn {
+        let turn = Turn { window: 16384,
             cache: true, provider, model: "fixture".into(), system: "parent only".into(), history: vec![], game_briefs: vec![],
             prompt: "parent only".into(), images: vec![], tools: vec![analysis_tool()], session: "s".into(), run: 7, tx,
         };

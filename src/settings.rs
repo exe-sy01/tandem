@@ -91,6 +91,7 @@ pub struct Palette {
     pub bubble_width: u8,
     pub nav_gap: u8,
     pub border: u8,
+    #[serde(deserialize_with = "each")]
     pub agents: [Option<[u8; 3]>; N],
     pub outlined: bool,
     /// Lit edges, a travelling work light and gliding selections.
@@ -423,6 +424,7 @@ pub struct Settings {
     pub enabled_connections: Vec<Agent>,
     /// Connections already switched on when found, or set by the user. Finding them again changes nothing.
     pub known_connections: Vec<Agent>,
+    pub local: crate::local::Config,
     pub api_text_only: Vec<Agent>,
     pub custom_api_urls: [String; 2],
     /// Direct API providers for which terminal commands are disabled.
@@ -453,6 +455,7 @@ pub struct Settings {
     pub projects_root: String,
     #[serde(default)]
     pub project_skills: std::collections::HashMap<String, std::collections::BTreeMap<String, bool>>,
+    pub graph_limits: std::collections::HashMap<String, u32>,
     pub project_presets: std::collections::HashMap<String, crate::project::Preset>,
     pub recent: Vec<String>,
     pub shell: String,
@@ -523,6 +526,7 @@ impl Default for Settings {
             connection_personas: Default::default(),
             enabled_connections: vec![],
             known_connections: vec![],
+            local: Default::default(),
             api_text_only: vec![],
             custom_api_urls: Default::default(),
             anthropic_cache_off: false,
@@ -541,6 +545,7 @@ impl Default for Settings {
             share_context: true,
             projects_root: String::new(),
             project_skills: Default::default(),
+            graph_limits: Default::default(),
             project_presets: Default::default(),
             recent: vec![],
             shell: if cfg!(windows) { "powershell.exe".into() } else { "bash".into() },

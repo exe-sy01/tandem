@@ -7,6 +7,8 @@ use crate::engine::{AGREED, APPROVED, Engine, Outgoing, State, clean_tags};
 use crate::model::*;
 #[path="chat_layout.rs"]
 mod layout;
+#[path="assist.rs"]
+mod assist;
 pub(super) use layout::avatar;
 use crate::util;
 use crate::work::TaskState;
@@ -16,6 +18,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Chat {
+    assist: assist::Panel,
     #[cfg(all(test, feature = "harness"))]
     pub(super) test_scroll: Option<(Rect, f32, f32)>,
     activity: super::companions::Activity,
@@ -102,6 +105,7 @@ enum Act {
     Pin(String, bool),
     Fork(usize),
     SessionDecision(String, bool),
+    Handoff(String),
     Edit(usize),
     /// The first item of the reply, who gave it, and who to ask now.
     Retry(usize, Agent, Agent),
@@ -226,6 +230,8 @@ impl Chat {
         }
         self.team = e.team();
         self.masthead(ui, t, e, si);
+        self.assist.show(ui.ctx(),t,e,si);
+        if let Some(path)=self.assist.take_file(){*open_file=Some(path);self.assist.open=false;}
         if self.opened.is_some() { return; }
         let inset = if t.compact { 8 } else { theme::page_margin(ui.available_width()) };
         let room = ui.available_height();
@@ -452,6 +458,7 @@ impl Chat {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x=8.;
                                 if primary(ui,t,"Approve and start").clicked() { acts.push(Act::SessionDecision(p.id.clone(),true)); }
+                                if plain(ui,t,"Send to existing chat…").clicked(){acts.push(Act::Handoff(p.task.clone()));}
                                 if plain(ui,t,"Dismiss").clicked() { acts.push(Act::SessionDecision(p.id.clone(),false)); }
                             });
                         });
@@ -489,6 +496,7 @@ impl Chat {
                     e.pin(&id, &item, on);
                     self.epoch += 1;
                 }
+                Act::Handoff(text)=>self.assist.prepare_handoff(&self.session,&text),
                 Act::SessionDecision(id,start) => match e.decide_session(si,&id,start) {
                     Ok(Some(child)) => self.opened=Some(child),
                     Ok(None) => (),
@@ -877,7 +885,12 @@ impl Chat {
                 more
             }).inner
         });
-        if a.api().is_some() {
+        if a == Agent::Local && live {
+            if let Some((_, state)) = crate::local::status() {
+                ui.label(txt(state, t, -1.5, t.muted));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        } else if a.api().is_some() {
             let usage = if live { Some(s.run[a.i()].api_usage) } else { v.iter().rev().find_map(|i| s.items[*i].api_usage) };
             if let Some(u) = usage.filter(|u| u.requests > 0) {
                 let mut line = format!("{} · {} tokens · {} cached", u.cost(), util::tokens(u.prompt()+u.output),util::tokens(u.read));
@@ -1867,9 +1880,10 @@ impl Chat {
                     if let [a] = recipients.as_slice()
                         && a.api().is_some() && !e.sessions[si].cfg.talk
                     {
-                        let locked = e.sessions[si].api_read_only_turn(*a) || e.set.api_text_only.contains(a);
+                        let text_only = text_only(&e.sessions[si], *a, &e.set);
+                        let locked = e.sessions[si].api_read_only_turn(*a) || text_only;
                         let write = !locked && e.sessions[si].cfg.of(*a).perm == "write";
-                        let label = if write { "Read & write" } else { "Read only" };
+                        let label = if text_only { "Text only" } else if write { "Read & write" } else { "Read only" };
                         let button = ui.add_enabled_ui(!locked, |ui| {
                             if ui.available_width() > 410.0 {
                                 ui.selectable_label(write, label)
@@ -2216,10 +2230,16 @@ fn target_menu(ui: &mut Ui, t: &Theme, team: &[Agent], cur: &mut Target, max_wid
     *cur != before
 }
 
+fn text_only(session: &crate::engine::Session, a: Agent, settings: &crate::settings::Settings) -> bool {
+    let configured = &session.cfg.of(a).model;
+    let model = if configured.is_empty() { &settings.defaults.of(a).model } else { configured };
+    settings.api_text_only.contains(&a) || (a == Agent::Local && !settings.local.tools_for(model))
+}
+
 /// Keep the collapsed warning and expanded chip in sync, including actual fallback mode.
 pub(crate) fn permission_display(session: &crate::engine::Session, a: Agent, settings: &crate::settings::Settings) -> (&'static str, bool, bool) {
     if a.api().is_some() && !session.cfg.talk {
-        if settings.api_text_only.contains(&a) { return ("Text only", false, false); }
+        if text_only(session, a, settings) { return ("Text only", false, false); }
         if session.api_read_only_turn(a) { return ("Read only", false, false); }
     }
     let cfg = session.cfg.of(a);
@@ -2303,6 +2323,10 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
     job.append(&format!("{name}{effort}  "), 0.0, if t.outlined { text::TextFormat::simple(FontId::monospace(t.code_size.min(t.size)), t.code_ink) } else { f(t.muted) });
     job.append(if risky { ic::SHIELD_WARNING } else { ic::SHIELD }, 0.0, f(if risky || fell_back { t.warn } else { t.muted }));
     job.append(&format!(" {perm} "), 0.0, f(if fell_back { t.warn } else { t.muted }));
+    if ctx.1>0{
+        let percent=ctx.0.saturating_mul(100)/ctx.1;
+        job.append(&format!("{}{}% ",if a.api().is_some(){"~"}else{""},percent),0.,f(if percent>=85{t.warn}else{t.muted}));
+    }
     job.append(ic::CARET_DOWN, 0.0, if t.outlined { text::TextFormat::simple(FontId::monospace(t.code_size.min(t.size)), t.code_ink) } else { f(t.muted) });
     let r = ui.add(Button::new(job).fill(t.panel).min_size(vec2(0.0, 28.0))).on_hover_text(&label);
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} settings: {label}", a.name())));
@@ -2371,6 +2395,8 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
                 if models.is_empty() {
                     let empty = if util::design_preview() {
                         "Preview only · No live connection"
+                    } else if a == Agent::Local {
+                        "Add a model in Settings › Local models."
                     } else if a.api().is_some() {
                         "Add a key and refresh models in Accounts, or enter a model below."
                     } else {
@@ -2383,10 +2409,11 @@ fn agent_chip(ui: &mut Ui, t: &Theme, e: &mut Engine, si: usize, a: Agent) {
                         new.model = m.clone();
                     }
                 }
-                let d = if a.api().is_some() { format!("{def}, from Accounts") } else if def == "Default model" { "From your CLI settings".to_string() } else { format!("{def}, from your CLI settings") };
+                let d = if a == Agent::Local { format!("{def}, from Local models") } else if a.api().is_some() { format!("{def}, from Accounts") } else if def == "Default model" { "From your CLI settings".to_string() } else { format!("{def}, from your CLI settings") };
                 if choice(ui, t, new.model.is_empty(), "Default", &d, t.agent(a)) {
                     new.model.clear();
                 }
+                if a == Agent::Local { return; }
                 let key = Id::unique(("more-model", a.i()));
                 let mut typed = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_default();
                 let r = ui.add(TextEdit::singleline(&mut typed).align(egui::Align2::LEFT_CENTER).id(key.with("edit")).hint_text("Other model id").desired_width(f32::INFINITY)).on_hover_text("Type an exact model id and press Enter");

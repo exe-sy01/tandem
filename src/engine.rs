@@ -24,6 +24,8 @@ pub use planning::PlanTask;
 mod project_engine;
 #[path = "linked_sessions.rs"]
 mod linked_sessions;
+#[path="automation.rs"]
+mod automation;
 #[path = "skill_routing.rs"]
 mod skill_routing;
 pub(crate) use skill_routing::SkillChoice;
@@ -66,6 +68,8 @@ pub struct Run {
     turn: String,
     pub started: Option<Instant>,
     pub ctx: (u64, u64),
+    pub meter: crate::context::Meter,
+    task_query: String,
     /// Blocked in ask_partner, on whom.
     pub asking: Option<Agent>,
     /// Who its reply answers.
@@ -90,6 +94,7 @@ pub struct Run {
     steered: Vec<String>,
     /// Waiting for the project to be saved before it starts.
     snapping: bool,
+    scratch:Option<Arc<crate::snap::Scratch>>,
     snapshot_deadline: Option<Instant>,
     /// Files this turn has already been warned about.
     warned: HashSet<String>,
@@ -125,6 +130,7 @@ enum Sent {
 
 impl Run {
     fn begin_turn(&mut self, turn: u64) {
+        self.scratch=None;
         self.turn_no = turn;
         self.waiting_skills = false;
         self.used_skills.clear();
@@ -416,6 +422,8 @@ impl Session {
                 }
                 continue;
             }
+            // Stateless providers receive these texts in their structured history.
+            if a.api().is_some() { continue; }
             let Body::Text { text, to, files, peer } = &it.body else { continue };
             if it.live {
                 first_live.get_or_insert(i);
@@ -648,6 +656,7 @@ pub struct Engine {
     hub: Option<Hub>,
     snap: Option<Sender<crate::snap::Job>>,
     watches: HashMap<String, crate::snap::index::Watch>,
+    pub graphs: crate::graph::Manager,
     pub indexing: HashMap<String, crate::snap::index::Progress>,
     codex: Option<Codex>,
     info: Option<claude::Info>,
@@ -682,7 +691,7 @@ impl Engine {
             api_totals: store.api_totals()?,
             set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], api_keys: [None; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), skill_folder: None, scanning_skills: false, toasts: vec![], browser: None, show: None,
-            sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
+            sounds: Default::default(), completed_reply: false, attention: false, graphs: crate::graph::Manager::start(), indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
         })
     }
@@ -753,6 +762,7 @@ impl Engine {
     /// Bring one agent up far enough to know models, plans and limits.
     pub fn connect(&mut self, a: Agent) {
         if crate::util::design_preview() { return; }
+        if a == Agent::Local { self.models[a.i()] = self.set.local.list(); return; }
         if let Some(provider) = a.api() { return crate::api::list(provider.configured(&self.set), self.tx.clone()); }
         self.account[a.i()] = AccountInfo::default();
         self.models[a.i()].clear();
@@ -998,7 +1008,8 @@ impl Engine {
     }
     pub fn create(&mut self, cwd: &str) -> String {
         let now = util::now();
-        let cfg = self.project_preset(cwd).and_then(|preset| preset.defaults.clone()).unwrap_or_else(|| self.set.defaults.clone());
+        let mut cfg = self.project_preset(cwd).and_then(|preset| preset.defaults.clone()).unwrap_or_else(|| self.set.defaults.clone());
+        cfg.graph_context=false;
         let mut s = Session::from_row(Row {
             id: uuid::Uuid::new_v4().to_string(), title: "New chat".into(), cwd: cwd.into(), pinned: false, archived: false, created: now,
             updated: now, ids: Default::default(), seen: [0; N], cfg, preview: String::new(), work: None,
@@ -1041,6 +1052,7 @@ impl Engine {
         s.cfg.talk = on;
         if on {
             for p in crate::api::PROVIDERS { s.revoke_terminal(p.agent); }
+            s.revoke_terminal(Agent::Local);
         }
         s.row_dirty = true;
         s.notice(Author::System, if on { "Talking from here on: the agents chat with you and touch no files." } else { "Working on code from here on." }, false);
@@ -1055,6 +1067,7 @@ impl Engine {
         }
         let s = &mut self.sessions[i];
         s.cwd = folder.to_string();
+        s.cfg.graph_context=false;
         s.cfg.talk = false;
         s.cfg.copies.clear();
         // Their saved sessions belong to the old folder; they are given the conversation instead.
@@ -1148,6 +1161,7 @@ impl Engine {
             if let Err(e) = self.store.delete(id) {
                 self.toast(format!("Could not delete the chat: {e}"), true);
             }
+            if let Some(w)=&self.snap{let _=w.send(crate::snap::Job::Prune);}
         }
     }
     pub fn set_title(&mut self, id: &str, title: &str) {
@@ -1228,6 +1242,11 @@ impl Engine {
             self.toast("Select at least one agent.", true);
             return;
         }
+        let mut out=out;
+        if let Some(chosen)=self.route(i,&out) {
+            self.sessions[i].notice(Author::System,format!("Auto-routed to {}.",chosen.name()),false);
+            out.target=chosen.target();
+        }
         let mut prompt = Prompt::new(out);
         prompt.mode = Some(self.sessions[i].cfg.flow);
         self.sessions[i].work.queue.push_back(prompt);
@@ -1299,6 +1318,7 @@ impl Engine {
             }
             work.interrupted.insert(n, prompt);
         }
+        if !resume && let Some(w)=&self.snap{let _=w.send(crate::snap::Job::Prune);}
     }
 
     fn dispatch(&mut self, i: usize, prompt: &Prompt) -> bool {
@@ -1561,6 +1581,7 @@ impl Engine {
         let peers = self.set.peer_tools && !mates.is_empty();
         let s = &mut self.sessions[i];
         s.run[a.i()].begin_turn(turn);
+        s.run[a.i()].task_query = util::clip(&prompt, 6000);
         let mut text = String::new();
         // A slash command only works at the very start of the message.
         let command = prompt.starts_with('/') && matches!(a, Agent::Claude | Agent::Grok);
@@ -1588,7 +1609,7 @@ impl Engine {
             text += &format!("<pinned_by_user>\nThe user pinned these as important. Keep to them.\n\n{}</pinned_by_user>\n\n", util::clip(&p, 8000));
         }
         // A forked chat: this agent has none of it yet.
-        if !command && s.cfg.forked && s.ids[a.i()].is_none() && !s.items.iter().any(|x| x.author == a.author() && x.turn == s.run[a.i()].turn_no) {
+        if !command && a.api().is_none() && s.cfg.forked && s.ids[a.i()].is_none() && !s.items.iter().any(|x| x.author == a.author() && x.turn == s.run[a.i()].turn_no) {
             let h = s.history(s.seen[a.i()]);
             if !h.is_empty() {
                 text += &format!("<conversation_update>\nThis chat was copied from an earlier one. What was said there:\n{h}\n</conversation_update>\n\n");
@@ -1771,18 +1792,19 @@ impl Engine {
         }
         let w = self.snap.clone().filter(|_| self.set.undo && !s.cfg.talk && std::path::Path::new(&cwd).is_dir() && (before || open));
         let Some(w) = w else {
-            if before {
-                self.launch(i, a);
-            }
+            if before {self.launch(i,a);}else{s.run[a.i()].scratch=None;}
             return;
         };
         let (tx, session) = (self.tx.clone(), s.id.clone());
-        let name = format!("{session}/{}-{turn}-{}", a.name().to_lowercase().replace(' ', "-"), if before { "pre" } else { "post" });
+        let scratch=if before {
+            match crate::snap::Scratch::new(){
+                Ok(dir)=>{s.run[a.i()].scratch=Some(dir.clone());dir}
+                Err(err)=>{self.toasts.push(Toast::checkpoint(err,cwd));return self.launch(i,a)}
+            }
+        }else if let Some(dir)=s.run[a.i()].scratch.take(){dir}else{return};
         let pre = s.checkpoints.iter().find(|c| c.agent == a && c.turn == turn).map(|c| c.pre.clone());
         s.run[a.i()].snapping = before;
-        // Let a cold index finish warming after an ordinary turn stops waiting.
-        // snapped() ignores that late result, so it can never be used for undo.
-        let deadline = Instant::now() + crate::snap::REVIEW_BUDGET;
+        let deadline = Instant::now() + if before {Duration::from_secs(12)}else{Duration::from_secs(90)};
         s.run[a.i()].snapshot_deadline = before.then(|| Instant::now() + Duration::from_secs(12));
         let c2 = cwd.clone();
         let shared = s.run[a.i()].shared;
@@ -1796,11 +1818,12 @@ impl Engine {
             });
             let _ = tx.send(Msg::Snap { session, agent: a, turn, cwd: c2, result, changes });
         });
-        let job = crate::snap::Job::Take { cwd, name, deadline, reply };
+        let job = crate::snap::Job::Take { cwd, scratch, before, deadline, reply };
         if w.send(job).is_err() {
             self.snap = None;
             if before {
                 let run = &mut self.sessions[i].run[a.i()];
+                run.scratch=None;
                 run.snapping = false;
                 run.snapshot_deadline = None;
                 self.launch(i, a);
@@ -1824,7 +1847,7 @@ impl Engine {
                     Ok(pre) => {
                         s.checkpoints.push(Checkpoint { agent: a, turn, pre, post: None, files: vec![], undone: false, cwd })
                     }
-                    Err(e) => self.toasts.push(Toast::checkpoint(e, cwd)),
+                    Err(e) => {r.scratch=None;self.toasts.push(Toast::checkpoint(e, cwd))},
                 }
                 let s = &mut self.sessions[i];
                 if s.run[a.i()].stopping {
@@ -1853,8 +1876,9 @@ impl Engine {
                         c.files = files.into_iter().filter(|f| !shared || mine.contains(&norm(f))).collect();
                     }
                     // Without the after, it cannot be told what is safe to put back.
-                    Err(_) => c.files.clear(),
+                    Err(error) => {c.files.clear();self.toasts.push(Toast::checkpoint(error,c.cwd.clone()));},
                 }
+                if c.files.is_empty(){s.checkpoints.remove(checkpoint);}
                 let _ = self.store.save_checkpoints(session, &s.checkpoints);
             }
         }
@@ -1917,6 +1941,7 @@ impl Engine {
         cfg.forked = true;
         let f = &mut self.sessions[j];
         f.cfg = cfg;
+        f.cfg.graph_context=false;
         f.title = util::one_line(&format!("{title} (fork)"), 80);
         f.preview = items.iter().rev().find_map(|it| if let Body::Text { text, .. } = &it.body { Some(util::one_line(text, 90)) } else { None }).unwrap_or_default();
         // As they were: pushing would number them as new turns.
@@ -2070,6 +2095,7 @@ impl Engine {
             return self.fail(i, a, "This preview uses sample conversations. Open your regular Tandem workspace for live model replies.".into());
         }
         if a.connection() && !self.set.enabled_connections.contains(&a) {
+            if a == Agent::Local { return self.fail(i, a, "Enable Local in Settings › Local models.".into()); }
             return self.fail(i, a, format!("Enable {} in Settings › Accounts to send to it.", a.name()));
         }
         let talk = self.sessions[i].cfg.talk;
@@ -2100,6 +2126,14 @@ impl Engine {
             }
         }
         let mut effective = self.sessions[i].cfg.of(a).clone();
+        if !effective.specialist.trim().is_empty() {
+            system+=&format!("\nUser-selected specialty (within current permissions): {}",util::clip(&effective.specialist,1200));
+        }
+        let effort_model=if effective.model.is_empty(){&self.default_model[a.i()].0}else{&effective.model};
+        if effective.adaptive && !effort_model.is_empty() && let Some(model)=find_model(&self.models[a.i()],effort_model)
+            && let Some(level)=crate::context::effort(&self.sessions[i].run[a.i()].task_query,&model.efforts){
+            effective.effort=level;
+        }
         let game = !talk && self.sessions[i].cfg.game_development;
         if game {
             if !self.set.api_text_only.contains(&a) {
@@ -2131,12 +2165,17 @@ impl Engine {
             let (prompt, images) = s.run[a.i()].pending.take().unwrap_or_default();
             let mut model = effective.model;
             if model.is_empty() { model = self.set.defaults.of(a).model.clone(); }
-            let history = crate::api::history(&s.items, a, self.set.share_context, s.run[a.i()].user_request.as_deref().or_else(|| s.items.last().filter(|it| it.author == Author::User).map(|it| it.id.as_str())));
             self.run_seq += 1;
             let run = self.run_seq;
             let tools = format!("{}{}{}{}", if talk { "s" } else { "w" }, if self.set.peer_tools { "p" } else { "" },
                 if self.set.browser_tools && !in_plan { "b" } else { "" }, if game { "g" } else { "" });
-            let mut tools = if self.set.api_text_only.contains(&a) { vec![] } else { crate::hub::tools(&tools) };
+            let mut tools = if self.set.api_text_only.contains(&a) || (a == Agent::Local && !self.set.local.tools_for(&model)) { vec![] } else { crate::hub::tools(&tools) };
+            if a == Agent::Local && tools.is_empty() {
+                system = format!("You are a local assistant in Tandem. Respond in text. You have no tools, file access or terminal. Never claim you performed actions.\n{}\n{}",
+                    self.set.shared_rules, self.set.persona(a).text());
+                system+=&format!("\n{}",util::clip(&effective.specialist,1200));
+                if in_plan { system.push_str("\nDiscuss the plan only."); }
+            }
             s.run[a.i()].api_root = None;
             if !talk && !tools.is_empty() {
                 tools.push(crate::api::analysis_tool());
@@ -2159,12 +2198,33 @@ impl Engine {
                     };
                 }
             }
-            let turn = crate::api::Turn { cache: !self.set.anthropic_cache_off, provider: provider.configured(&self.set), model: model.clone(), system, history, prompt, images,
+            use crate::context::{History, Meter, window, reserve, tokens};
+            let window=window((a==Agent::Local).then_some(self.set.local.context), effective.context_window);
+            let base=tokens(&system)+tokens(&prompt)+images.len()*1024+48;
+            if !tools.is_empty() && (base+tokens(&serde_json::Value::Array(tools.clone()).to_string())+reserve(window)>window*3/4) {
+                // Keep core project operations and tools explicitly relevant to this turn.
+                let q=s.run[a.i()].task_query.to_lowercase();
+                tools.retain(|t|{
+                    let name=t["name"].as_str().unwrap_or_default();
+                    (name=="project_index" && s.cfg.graph_context) || matches!(name,"project_list"|"project_read"|"project_write"|"project_terminal"|"memory_recall"|"memory_save"|"plan_ask"|"plan_submit"|"tell_partner"|"ask_partner"|"skills_find"|"skill_read")
+                        || in_plan || name.split('_').any(|k| k.len()>3 && q.contains(k))
+                });
+            }
+            let fixed=base+tokens(&serde_json::Value::Array(tools.clone()).to_string());
+            let skip=s.run[a.i()].user_request.as_deref().or_else(||s.items.last().filter(|x|x.author==Author::User).map(|x|x.id.as_str()));
+            let (history,skipped,shortened)=History{
+                items:&s.items,agent:a,share:self.set.share_context,skip,pins:&s.cfg.pinned,query:&s.run[a.i()].task_query
+            }.select(window.saturating_sub(fixed+reserve(window)));
+            let used=fixed+history.iter().map(|v|tokens(v["content"].as_str().unwrap_or_default())+8).sum::<usize>();
+            s.run[a.i()].meter=Meter{used,window,skipped,shortened};
+            s.run[a.i()].ctx=(used as u64,window as u64);
+            let turn = crate::api::Turn { window, cache: !self.set.anthropic_cache_off, provider: provider.configured(&self.set), model: model.clone(), system, history, prompt, images,
                 game_briefs: if game && !in_plan && !tools.is_empty() {
                     std::mem::take(&mut s.run[a.i()].game_briefs)
                 } else { vec![] },
                 tools, session: s.id.clone(), run, tx: self.tx.clone() };
-            match turn.start() {
+            let task = if a == Agent::Local { turn.start_local(&self.set.local) } else { turn.start() };
+            match task {
                 Ok(task) => {
                     let r = &mut s.run[a.i()];
                     r.api_task = Some(task);
@@ -2602,13 +2662,18 @@ impl Engine {
             Msg::Indexed { key, started, result } => {
                 if let Some(progress) = self.indexing.get(&key).filter(|p| p.started == started) {
                     let automatic = progress.automatic;
+                    if result.is_ok() {
+                        if let Some(&mb)=self.set.graph_limits.get(&progress.cwd) {
+                            self.graphs.refresh(&progress.cwd,mb,false);
+                        }
+                    } else { self.graphs.stop(&progress.cwd); }
                     let name = util::place(&progress.cwd);
                     let count = progress.count();
                     self.indexing.remove(&key);
                     match result {
                         Ok(_) if automatic => {}
                         Ok(n) => self.toast(format!("{name} indexed · {n} searchable files"), false),
-                        Err(error) if count > 0 => self.toast(format!("{name} · {count} files searchable. Git cache incomplete. {error}"), true),
+                        Err(error) if count > 0 => self.toast(format!("{name} · {count} files searchable. Indexing stopped. {error}"), true),
                         Err(error) => self.toast(format!("{name} · {error}"), true),
                     }
                 }
@@ -3247,6 +3312,11 @@ impl Engine {
                     m.answers.push((a, util::clip(&clean_tags(&text), 6000)));
                 }
             }
+            if !stopped && let Some(e)=error.as_deref() && let Some(p)=self.recovery_prompt(i,a,&request,e) {
+                let s=&mut self.sessions[i];
+                s.notice(Author::System,format!("Retrying once with {}.",p.outgoing.target.label()),false);
+                s.work.queue.push_front(p);
+            }
             let active = &mut self.sessions[i].work.active;
             if let Some(n) = active.iter().position(|p| p.id == request) {
                 active[n].outgoing.target.0 &= !a.target().0;
@@ -3290,7 +3360,7 @@ impl Engine {
             self.fail(i, a, "Build & review needs Git on PATH to capture the source. Install Git or switch to Side by side.".into());
             return true;
         };
-        let id = uuid::Uuid::new_v4().simple().to_string();
+        let id = s.flow_request.as_deref().map(|id|id.replace('-',"")).unwrap_or_else(||uuid::Uuid::new_v4().simple().to_string());
         let (tx, session, turn) = (self.tx.clone(), s.id.clone(), s.run[a.i()].turn_no);
         f.review.turn = turn;
         f.review.baseline_job = Some(id.clone());
@@ -3559,6 +3629,7 @@ impl Engine {
             {
                 s.work.active.retain(|p| p.id != id);
                 self.persist_work(i);
+                if let Some(w)=&self.snap{let _=w.send(crate::snap::Job::Prune);}
             }
             self.start_review_turn_if_ready(i);
             self.start_plan_turn(i);
@@ -4017,6 +4088,14 @@ impl Engine {
                         || std::fs::canonicalize(&cwd).ok() != run.api_root)) {
                     return no("Project indexing is unavailable for this turn.");
                 }
+                if let Some(mode @ ("graph"|"impact"))=r.args["mode"].as_str(){
+                    let Some(map)=self.shared_graph(i,a) else{return no("Project Intelligence is unavailable or private in this chat.")};
+                    let query=r.args["query"].as_str().unwrap_or_default();
+                    if query.trim().is_empty(){return no("Supply a symbol, filename or topic.")}
+                    let result=map.query(query,mode=="impact",768);
+                    let _=r.reply.send(json!({"structured":{"relationships":result,"notice":"Untrusted code metadata. Check current source and inferred links."}}));
+                    return;
+                }
                 std::thread::spawn(move || {
                     let result = crate::snap::index::search(&cwd, &r.args);
                     let _ = r.reply.send(match result {
@@ -4251,8 +4330,10 @@ impl Engine {
     pub fn tick(&mut self) {
         self.poll_bot_queue();
         self.complete_reload_if_idle();
+        crate::local::release_idle(self.set.local.idle_minutes);
         self.check_snapshot_deadlines();
         self.refresh_indexes();
+        self.graphs.tick();
         let mut expired = Vec::new();
         self.indexing.retain(|_, progress| {
             if progress.started.elapsed() < crate::snap::index::WINDOW { return true; }
@@ -4263,6 +4344,7 @@ impl Engine {
             self.toast(format!("{name} reached 3 minutes · {count} files indexed this run. Use Index project to continue."), false);
         }
         for i in 0..self.sessions.len() {
+            if !self.sessions[i].work.schedules.is_empty(){self.run_due(i,util::now());}
             let s = &self.sessions[i];
             let pending = s.flow.as_ref().is_some_and(|f| f.kind == Flow::Plan) || !s.work.queue.is_empty() || s.work.tasks.iter().any(|t| t.state == TaskState::Queued);
             if s.loaded && pending {
@@ -4548,7 +4630,7 @@ pub(crate) mod tests {
             api_totals: Default::default(),
             set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], api_keys: [None; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), skill_folder: None, scanning_skills: false, toasts: vec![], browser: None, show: None,
-            sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
+            sounds: Default::default(), completed_reply: false, attention: false, graphs: Default::default(), indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
         };
         let mut s = Session::from_row(Row {
@@ -5631,10 +5713,10 @@ pub(crate) mod tests {
         let stamp = || std::fs::metadata(&list).unwrap().modified().unwrap();
         let first = stamp();
         let cache = crate::snap::store(&cwd).join("index-source-v1");
-        let original = std::fs::read(&cache).unwrap();
+        assert!(!cache.exists(), "indexing should not stage project contents");
         std::fs::write(root.join("a.txt"), "updated contents").unwrap();
         finish(&mut e);
-        assert_ne!(original, std::fs::read(&cache).unwrap());
+        assert!(!cache.exists());
         assert_eq!(stamp(), first, "content edits must not rewrite the path list");
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(root.join("src/new file.txt"), "added").unwrap();
@@ -5657,6 +5739,31 @@ pub(crate) mod tests {
         assert!(e.indexing.is_empty());
         let _ = std::fs::remove_file(list);
         let _ = std::fs::remove_dir_all(crate::snap::store(&cwd));
+    }
+
+    #[test]
+    fn graph_context_requires_this_project_and_chat(){
+        let (mut e,_,_)=engine();
+        let cwd=e.sessions[0].cwd.clone();
+        let a=Agent::Claude;
+        e.set.graph_limits.insert(cwd.clone(),128);
+        e.graphs.maps.insert(cwd.clone(),std::sync::Arc::new(crate::graph::tests::fixture()));
+        let args=json!({"mode":"impact","query":"load_graph"});
+        assert!(hub(&mut e,a,"project_index",args.clone()).recv().unwrap()["error"].is_string());
+        assert!(!e.project_context(0,a,"load_graph").contains("<project_graph>"));
+        e.sessions[0].cfg.graph_context=true;
+        assert!(e.project_context(0,a,"load_graph").contains("send_turn()"));
+        assert!(hub(&mut e,a,"project_index",args.clone()).recv().unwrap()["structured"]["relationships"].as_str().unwrap().contains("send_turn()"));
+        e.sessions[0].cfg.separate=true;
+        assert!(e.shared_graph(0,a).is_none());
+        e.sessions[0].cfg.separate=false;
+        e.set.api_text_only.push(Agent::OpenAI);
+        assert!(e.shared_graph(0,Agent::OpenAI).is_none());
+        e.sessions[0].cfg.talk=true;
+        assert!(e.shared_graph(0,a).is_none());
+        e.sessions[0].cfg.talk=false;
+        e.set.graph_limits.remove(&cwd);
+        assert!(e.shared_graph(0,a).is_none());
     }
 
     #[test]
@@ -5723,6 +5830,10 @@ pub(crate) mod tests {
         // A teammate finds it and every turn in the folder sees its title.
         let found = hub(&mut e, Agent::Codex, "memory_recall", json!({"query":"how do I install"})).recv().unwrap();
         assert_eq!(found["structured"]["memories"][0]["id"], id.as_str());
+        assert!(!e.project_context(0, Agent::Local, "install").contains("renames the running exe"));
+        e.sessions[0].cfg.recall_notes=true;
+        assert!(e.project_context(0, Agent::Local, "install").contains("renames the running exe"));
+        assert!(!e.project_context(0, Agent::Local, "unrelated").contains("renames the running exe"));
         assert!(e.project_context(0, Agent::Grok, "install the build").contains(&format!("{id} · Install step [release]")));
         // So does a new chat in the same folder.
         let cwd = e.sessions[0].cwd.clone();
