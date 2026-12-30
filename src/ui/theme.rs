@@ -151,7 +151,7 @@ impl Theme {
             code_block: color(p.code_block.unwrap_or(p.panel)),
             scroll_width: p.scroll_width.clamp(4,18) as f32,
             shadow: p.shadow.min(48),
-            background: p.background.min(11),
+            background: p.background.min(16),
             intensity: p.intensity.min(25),
             pattern_color: color(p.pattern_color.unwrap_or(p.accent)),
             duration: p.duration.clamp(60,500) as f32 / 1000.,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::settings::{Look, Palette};
 
-pub const PATTERNS: [&str; 12] = [
+pub const PATTERNS: [&str; 17] = [
     "None",
     "Aurora",
     "Blueprint",
@@ -14,6 +14,11 @@ pub const PATTERNS: [&str; 12] = [
     "Constellation",
     "Lattice",
     "Spotlight",
+    "Neon grid",
+    "Embers",
+    "Currents",
+    "Starfall",
+    "Scanlines",
 ];
 
 // Canvas, sidebar, surfaces, type, secondary type, highlight, contrast, third accent.
@@ -88,10 +93,20 @@ fn blend(a: [u8; 3], b: [u8; 3], k: f32) -> [u8; 3] {
 }
 pub(super) const RESEND: usize = SETS.len() + 1;
 pub(super) const HALO: usize = RESEND + 1;
+pub(super) const ARCADE: usize = HALO + 1;
+pub(super) const EMBER: usize = ARCADE + 1;
+pub(super) const ABYSS: usize = EMBER + 1;
+pub(super) const NEBULA: usize = ABYSS + 1;
+pub(super) const PHOSPHOR: usize = NEBULA + 1;
 
 pub(super) fn palette(index: usize, rotation: usize, tint: u8) -> Palette {
     if index == RESEND { return Palette::resend(); }
     if index == HALO { return Palette::halo(); }
+    if index == ARCADE { return Palette::arcade(); }
+    if index == EMBER { return Palette::ember(); }
+    if index == ABYSS { return Palette::abyss(); }
+    if index == NEBULA { return Palette::nebula(); }
+    if index == PHOSPHOR { return Palette::phosphor(); }
     if index == 0 {
         return Palette::default();
     }
@@ -213,7 +228,15 @@ fn builtins() -> &'static Vec<(&'static str, Palette)> {
                     .enumerate()
                     .map(|(i, set)| (set.0, palette(i + 1, 0, 0))),
             )
-            .chain([("Resend", Palette::resend()), ("Halo", Palette::halo())])
+            .chain([
+                ("Resend", Palette::resend()),
+                ("Halo", Palette::halo()),
+                ("Arcade", Palette::arcade()),
+                ("Ember", Palette::ember()),
+                ("Abyss", Palette::abyss()),
+                ("Nebula", Palette::nebula()),
+                ("Phosphor", Palette::phosphor()),
+            ])
             .collect()
     })
 }
@@ -324,6 +347,82 @@ fn mask(kind: u8) -> ColorImage {
                         0.35 * (1. - ring).max(0.).powi(3)
                     }
                 }
+                // A slatted sun melting into a perspective grid floor.
+                12 => {
+                    let sun = ((x - 0.5).powi(2) + (y - 0.28).powi(2) * 1.4).sqrt();
+                    let melt = (1. - (y - 0.40).max(0.) * 8.).max(0.);
+                    let disc = (1. - sun / 0.19).max(0.) * (0.25 + 0.75 * line(y * 18.)) * melt;
+                    let horizon = 0.40f32;
+                    let mut grid = 0f32;
+                    if y > horizon {
+                        let t = ((y - horizon) / (1. - horizon)).min(1.);
+                        for k in -7..=7 {
+                            let xv = 0.5 + k as f32 / 7. * (0.04 + 1.5 * t * t);
+                            grid = grid
+                                .max((1. - (x - xv).abs() * 90. / (0.3 + t)).max(0.) * (0.15 + 0.85 * t));
+                        }
+                        for n in 1..=9 {
+                            let yh = horizon + (1. - horizon) * (n as f32 / 9.).powf(2.4);
+                            grid = grid.max((1. - (y - yh).abs() * 160.).max(0.) * (0.2 + 0.8 * t));
+                        }
+                    }
+                    grid.max(disc) * (0.7 + 0.3 * x)
+                }
+                // Sparks rising off a warm floor.
+                13 => {
+                    let gx = (i / 9) as u32;
+                    let gy = (j / 9) as u32;
+                    let h = gx.wrapping_mul(2654435761) ^ gy.wrapping_mul(2246822519);
+                    let ember = if h % 89 < 8 {
+                        let cx = (gx * 9 + (h >> 8) % 9) as f32 + 0.5;
+                        let cy = (gy * 9 + (h >> 16) % 9) as f32 + 0.5;
+                        let d = ((i as f32 - cx).powi(2) + (j as f32 - cy).powi(2)).sqrt();
+                        let r = 1.8 + (h % 3) as f32 * 1.4;
+                        (1. - d / r).max(0.) * (0.35 + 0.65 * (1. - y)) * 1.3
+                    } else {
+                        0.
+                    };
+                    (ember + (1. - y).powi(2) * 0.34).min(1.)
+                }
+                // Five slow streams of water.
+                14 => {
+                    let mut a = 0f32;
+                    for k in 0..5 {
+                        let yy = 0.14 + k as f32 * 0.18
+                            + 0.05 * (x * 5.2 + k as f32 * 1.9).sin()
+                            + 0.022 * (x * 11.3 - k as f32 * 1.1).sin();
+                        a += (1. - (y - yy).abs() * 55.).max(0.) * (0.6 - k as f32 * 0.07);
+                    }
+                    (a * (0.55 + 0.45 * x)).min(1.)
+                }
+                // A cloudy band of stars falling diagonally.
+                15 => {
+                    let band_d = (x * 0.72 + 0.15 - y).abs();
+                    let band = (-band_d * band_d * 42.).exp();
+                    let coarse = ((i / 26) as u32).wrapping_mul(2654435761)
+                        ^ ((j / 26) as u32).wrapping_mul(2246822519);
+                    let cloud = band * (0.2 + 0.8 * ((coarse >> 8) % 1000) as f32 / 1000.);
+                    let sx = (i / 5) as u32;
+                    let sy = (j / 5) as u32;
+                    let sh = sx.wrapping_mul(2654435761) ^ sy.wrapping_mul(2246822519);
+                    let star = if sh % 47 < 3 {
+                        let cx = (sx * 5 + (sh >> 8) % 5) as f32 + 0.5;
+                        let cy = (sy * 5 + (sh >> 16) % 5) as f32 + 0.5;
+                        let d = ((i as f32 - cx).powi(2) + (j as f32 - cy).powi(2)).sqrt();
+                        let r = 1.2 + (sh % 3) as f32;
+                        (1. - d / r).max(0.).powf(0.6)
+                    } else {
+                        0.
+                    };
+                    (cloud * 0.7 + star * (0.55 + 0.45 * band.max(0.5))).min(1.)
+                }
+                // A CRT sheet: scanlines, a faint aperture grille and a lit centre.
+                16 => {
+                    let vignette = (1. - ((x - 0.5).powi(2) * 1.6 + (y - 0.5).powi(2) * 2.4)).max(0.);
+                    let scan = 0.55 + 0.45 * (y * std::f32::consts::TAU * 55.).cos();
+                    let grille = 0.94 + 0.06 * (x * std::f32::consts::TAU * 90.).cos();
+                    (0.10 + 0.5 * vignette) * scan * grille
+                }
                 // A lamp above the sheet. The grain keeps such a dark gradient free of bands.
                 11 => {
                     let grain = (i as u32).wrapping_mul(2654435761) ^ (j as u32).wrapping_mul(2246822519).rotate_left(13);
@@ -354,16 +453,29 @@ pub fn backdrop(ui: &Ui, t: &Theme, rect: Rect) {
     let texture = ui
         .data(|d| d.get_temp::<TextureHandle>(id))
         .unwrap_or_else(|| {
-            let handle = ui
-                .ctx()
-                .load_texture("motif", mask(t.background), TextureOptions::LINEAR);
+            let handle = ui.ctx().load_texture(
+                "motif",
+                mask(t.background),
+                TextureOptions {
+                    wrap_mode: TextureWrapMode::MirroredRepeat,
+                    ..TextureOptions::LINEAR
+                },
+            );
             ui.data_mut(|d| d.insert_temp(id, handle.clone()));
             handle
         });
+    // While agents work, the motif drifts almost imperceptibly. Mirrored wrapping
+    // hides the seam, and the busy-state repaint loop already pays for the frames,
+    // so an idle window stays perfectly still at no extra cost.
+    let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+    if t.anim && working(ui.ctx()) > 0. {
+        let time = ui.input(|i| i.time) as f32;
+        uv = uv.translate(vec2(time * 0.006, time * 0.0035));
+    }
     ui.painter().image(
         texture.id(),
         rect,
-        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        uv,
         t.pattern_color.gamma_multiply(t.intensity as f32 / 100. * (1. + working(ui.ctx()))),
     );
 }
@@ -407,9 +519,14 @@ mod tests {
 
     #[test]
     fn collection_and_shuffle_keep_preferences() {
-        assert_eq!(builtins().len(), 13);
+        assert_eq!(builtins().len(), 18);
         for (i, (_, p)) in builtins().iter().enumerate() {
-            assert_eq!(p.background as usize, match i { RESEND => 0, HALO => 11, _ => i });
+            assert_eq!(p.background as usize, match i {
+                RESEND => 0,
+                HALO => 11,
+                ARCADE..=PHOSPHOR => i - 1,
+                _ => i,
+            });
             if p.background > 0 {
                 assert!(mask(p.background).pixels.iter().any(|p| p.a() > 20));
             }
