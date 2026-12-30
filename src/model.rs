@@ -518,6 +518,12 @@ pub const ANTIGRAVITY_PERMS: [Choice; 5] = [
     ("auto", "Auto", "Edits and runs safe commands; asks before anything irreversible"),
     ("full", "Never ask", "Approves every edit and command itself, including ones that cannot be undone"),
 ];
+pub const KIMI_PERMS: [Choice; 4] = [
+    ("plan", "Plan only", "Reads and plans, changes nothing"),
+    ("ask", "Ask", "Asks before edits and commands"),
+    ("auto", "Auto", "Edits and runs routine commands; can still ask about sensitive ones"),
+    ("full", "Never ask", "Approves every edit and command itself, including sensitive ones"),
+];
 pub fn perms(a: Agent) -> &'static [Choice] {
     match a {
         Agent::Claude => &CLAUDE_PERMS,
@@ -526,6 +532,7 @@ pub fn perms(a: Agent) -> &'static [Choice] {
         Agent::Cursor => &CURSOR_PERMS,
         Agent::GeminiCli => &GEMINI_PERMS,
         Agent::Antigravity => &ANTIGRAVITY_PERMS,
+        Agent::Kimi => &KIMI_PERMS,
         a if a.api().is_some() => &[
             ("write", "Read & write", "Read, create and edit text files in this project"),
             ("read", "Read only", "List and read files without editing them"),

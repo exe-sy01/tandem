@@ -215,6 +215,10 @@ fn mode(a: Agent, perm: &str) -> Option<&'static str> {
         (Agent::Antigravity, "edits") => Some("accept-edits"),
         (Agent::Antigravity, "auto" | "full") => Some("auto"),
         (Agent::Antigravity, _) => Some("default"),
+        // Kimi's "yolo" still asks about sensitive actions; its "auto" never asks.
+        (Agent::Kimi, "auto") => Some("yolo"),
+        (Agent::Kimi, "full") => Some("auto"),
+        (Agent::Kimi, _) => Some("default"),
         (Agent::Cursor, _) => Some("agent"),
         _ => None,
     }
@@ -1309,6 +1313,7 @@ mod tests {
         assert_eq!(chat_args(Agent::Antigravity, &cfg("", "", "full")).join(" "), "acp --dangerously-skip-permissions");
         assert_eq!(chat_args(Agent::Antigravity, &cfg("", "", "auto")).join(" "), "acp");
         assert_eq!(mode(Agent::Antigravity, "full"), Some("auto"));
+        assert_eq!(["plan", "ask", "talk", "auto", "full"].map(|p| mode(Agent::Kimi, p).unwrap()), ["plan", "default", "default", "yolo", "auto"]);
         assert_eq!(chat_args(Agent::Cursor, &cfg("", "", "ask")).join(" "), "acp");
         // A model id can never become a flag.
         assert_eq!(chat_args(Agent::Cursor, &cfg("--force", "", "ask")).join(" "), "acp");
