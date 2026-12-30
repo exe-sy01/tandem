@@ -18,8 +18,12 @@ use std::time::{Duration, Instant};
 
 #[path = "remote_images.rs"]
 mod images;
+#[path = "remote_control.rs"]
+mod control;
 
 const APP: &str = include_str!("remote_app.html");
+/// The settings and chat tools of the same page.
+const CONTROL: &str = include_str!("remote_control.js");
 /// A pairing code lasts this long.
 const CODE_LIFE: Duration = Duration::from_secs(300);
 const MAX_BODY: usize = 256 * 1024;
@@ -264,6 +268,7 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
     let Some(r) = read_req(&mut sock, eng) else { return };
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => return respond(&mut sock, "200 OK", "text/html; charset=utf-8", APP.as_bytes()),
+        ("GET", "/control.js") => return respond(&mut sock, "200 OK", "text/javascript; charset=utf-8", CONTROL.as_bytes()),
         ("GET", "/manifest.json") => {
             let m = json!({"name":"Tandem","short_name":"Tandem","display":"standalone","background_color":"#000000","theme_color":"#000000","start_url":"/","icons":[{"src":"/icon.png","sizes":"180x180","type":"image/png"}]});
             return respond(&mut sock, "200 OK", "application/manifest+json", m.to_string().as_bytes());
@@ -332,7 +337,7 @@ fn handle(mut sock: TcpStream, _peer: SocketAddr, eng: &Arc<Mutex<Engine>>) {
             };
             Ok(json!({"id":id}))
         }),
-        _ => Err("Unknown request".to_string()),
+        _ => control::route(eng, &r, &body),
     };
     match out {
         Ok(v) => json_reply(&mut sock, "200 OK", &v),
@@ -393,11 +398,14 @@ fn pair(sock: &mut TcpStream, r: &Req, eng: &Arc<Mutex<Engine>>) {
 /// Changes whenever anything a phone shows changes.
 fn stamp(e: &Engine, chat: &str) -> u64 {
     let mut h = DefaultHasher::new();
+    e.sessions.iter().filter(|s| s.archived).count().hash(&mut h);
+    e.team().len().hash(&mut h);
     for s in e.sessions.iter().filter(|s| !s.archived) {
         s.id.hash(&mut h);
         s.title.hash(&mut h);
         s.updated.hash(&mut h);
         s.unread.hash(&mut h);
+        s.pinned.hash(&mut h);
         s.items.len().hash(&mut h);
         s.approvals.len().hash(&mut h);
         for p in &s.work.session_proposals { p.id.hash(&mut h); }
@@ -414,7 +422,13 @@ fn stamp(e: &Engine, chat: &str) -> u64 {
                 it.live.hash(&mut h);
             }
             s.cfg.target.0.hash(&mut h);
-            s.work.queue.len().hash(&mut h);
+            for p in s.work.queue.iter().chain(&s.work.interrupted) { p.id.hash(&mut h); }
+            s.work.interrupted.len().hash(&mut h);
+            for t in &s.work.tasks { t.state.label().hash(&mut h); }
+            s.cfg.flow.label().hash(&mut h);
+            (s.cfg.talk, s.cfg.game_development, s.cfg.separate).hash(&mut h);
+            s.cfg.pinned.hash(&mut h);
+            for c in &s.checkpoints { (c.undone, c.post.is_some()).hash(&mut h); }
             for a in e.team() {
                 let cfg = s.cfg.of(a);
                 cfg.model.hash(&mut h);
@@ -440,7 +454,7 @@ fn state(eng: &Arc<Mutex<Engine>>, v: &str, chat: &str, wait: bool) -> Value {
                 if !chat.is_empty() {
                     e.open_chat(chat);
                 }
-                return json!({"v": now.to_string(), "chats": chats(&e), "chat": detail(&e, chat), "projects": projects(&e)});
+                return json!({"v": now.to_string(), "chats": chats(&e), "chat": detail(&e, chat), "projects": projects(&e), "archived": e.sessions.iter().filter(|s| s.archived).count()});
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -489,6 +503,8 @@ fn item(it: &Item, cwd: &str) -> Option<Value> {
         Body::Text { text, files, peer, to } => {
             let mut v = base("text");
             v["text"] = util::clip(text, 8000).into();
+            // The page fetches the rest before copying or editing it.
+            v["cut"] = (text.chars().count() > 8000).into();
             let mut pictures = vec![];
             let mut other = vec![];
             for (n, path) in files.iter().enumerate() {
@@ -541,6 +557,7 @@ fn item(it: &Item, cwd: &str) -> Option<Value> {
         }
     };
     v["model"] = it.model.clone().into();
+    v["turn"] = it.turn.into();
     if !it.used_skills.is_empty() { v["skills"] = json!(it.used_skills); }
     Some(v)
 }
@@ -564,7 +581,7 @@ fn detail(e: &Engine, id: &str) -> Value {
         .collect();
     let plan = s.flow.as_ref().filter(|f| f.kind == Flow::Plan).map(|f| {
         json!({"questions":f.plan.questions.iter().map(|q| json!({"id":q.id,"agent":q.agent.name(),"question":q.question,"options":q.options,"answer":q.answer})).collect::<Vec<_>>(),
-        "draft":util::clip(&f.plan.draft, 20000),"writer":f.expect.name()})
+        "tasks":f.plan.tasks.len(),"draft":util::clip(&f.plan.draft, 20000),"writer":f.expect.name()})
     });
     let agents: Vec<Value> = team
         .iter()
@@ -585,7 +602,7 @@ fn detail(e: &Engine, id: &str) -> Value {
         "proposals":s.work.session_proposals.iter().map(|p| json!({"id":p.id,"agent":p.agent.name(),"title":p.title,"task":p.task,
             "access":perm_label(p.agent,&s.cfg.of(p.agent).perm)})).collect::<Vec<_>>(),
         "linked":e.linked_chats(i).map(|(c,parent)|json!({"id":c.id,"title":c.title,"parent":parent,"busy":c.any_busy()})).collect::<Vec<_>>(),
-        "agents":agents,"busy":s.any_busy(),"queued":s.work.queue.len(),"items":items,"approvals":approvals,"plan":plan,"more":s.items.len() > 160})
+        "agents":agents,"busy":s.any_busy(),"queued":s.work.queue.len(),"work":control::work(s),"undos":control::undos(s),"pins":s.cfg.pinned,"items":items,"approvals":approvals,"plan":plan,"more":s.items.len() > 160})
 }
 
 // Only resolve images already attached to an item in this chat. Never take a file path

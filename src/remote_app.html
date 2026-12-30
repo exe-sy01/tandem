@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tandem">
 <meta name="theme-color" content="#000000">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:">
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Tandem</title>
@@ -233,6 +233,82 @@ button.primary:focus-visible{box-shadow:0 0 0 2px var(--panel)}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
+/* settings and chat tools */
+#pbody{padding-bottom:calc(var(--bot) + 32px)}
+.pagein{max-width:640px;margin:0 auto;padding:4px 0}
+.sect{margin:24px 16px 4px;font-size:13px;font-weight:600;color:var(--muted)}
+.hint{margin:4px 16px 8px;font-size:13px;color:var(--muted)}
+.badtext{color:var(--bad)}
+.lead{margin:12px 16px 0;font-size:18px;font-weight:600}
+.lead small{display:block;font-size:13px;font-weight:400;color:var(--muted)}
+.set{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;padding:8px 16px;text-align:left;background:none;border:0;border-bottom:1px solid var(--raised);border-radius:0}
+.set .l{flex:1}
+.set .l small{display:block;color:var(--muted);font-size:13px;line-height:1.4;margin-top:2px}
+.set .v{flex:0 1 auto;max-width:48%;color:var(--muted);font-size:14px;text-align:right}
+.set .go{color:var(--muted)}
+.set.bad .l{color:var(--bad)}
+.sw{flex:none;width:46px;height:28px;border-radius:14px;background:var(--line);position:relative}
+.sw:after{content:"";position:absolute;left:3px;top:3px;width:22px;height:22px;border-radius:50%;background:var(--muted)}
+[aria-checked=true]>.sw{background:var(--accent)}
+[aria-checked=true]>.sw:after{left:21px;background:var(--bg)}
+.tick{flex:none;width:20px;text-align:center;font-style:normal}
+.pickrow[aria-checked=true]{background:var(--raised)}
+.split{display:flex;align-items:stretch;border-bottom:1px solid var(--raised)}
+.split .set{border-bottom:0;flex:1}
+.split .only{flex:none;width:auto}
+.split .act{align-self:center;flex:none;margin-right:12px}
+.step{display:flex;align-items:center;gap:4px;flex:none}
+.step button{padding:0;font-size:18px}
+.step b{min-width:32px;text-align:center;font-weight:500}
+.chips{display:flex;flex-wrap:wrap;gap:8px;padding:4px 16px 12px}
+.chips button{border-radius:22px;padding:8px 16px;font-size:14px}
+.chips [aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.acts{display:flex;flex-wrap:wrap;gap:8px;padding:8px 16px}
+.act.danger{color:var(--bad)}
+.act.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.field{display:block;padding:8px 16px}
+.field span{display:block;font-size:14px;margin-bottom:4px}
+.field small{color:var(--muted);font-size:13px}
+.field textarea{resize:vertical;display:block}
+.find{position:sticky;top:0;background:var(--bg);padding:8px 16px;z-index:1}
+.box{margin:8px 16px;padding:12px 0 4px;border:1px solid var(--line);border-radius:12px}
+.box>:not(.acts){margin-inline:12px}
+.box>small{display:block;color:var(--muted);font-size:13px}
+.box .acts{padding:8px 12px}
+.meter{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:12px 16px 4px}
+.meter i{display:block;height:100%;background:var(--accent)}
+.meter.high i{background:var(--bad)}
+.limit{display:flex;flex-wrap:wrap;justify-content:space-between;font-size:13px;margin:8px 0}
+.limit .meter{flex:0 0 100%;margin:4px 0}
+.bars{display:flex;align-items:stretch;gap:2px;height:120px;padding:0 16px}
+.screen .bars button{flex:1;min-width:0;padding:0;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;display:flex;align-items:flex-end}
+.bars i{display:block;width:100%;background:var(--accent);border-radius:3px 3px 0 0}
+.ends{display:flex;justify-content:space-between;padding:4px 16px;font-size:12px;color:var(--muted)}
+.file{border-bottom:1px solid var(--raised)}
+.file summary{display:flex;align-items:center;gap:8px;min-height:48px;padding:8px 16px;font-size:14px;cursor:pointer;list-style:none}
+.file summary::-webkit-details-marker{display:none}
+.file .path{flex:1}
+.file>small{display:block;padding:0 16px;color:var(--muted)}
+.add{color:#8fd6a5}.del{color:var(--bad)}
+.diff{margin:4px 0 12px;padding:8px 0;overflow-x:auto;background:var(--raised);font:12px/1.5 "Commit Mono",monospace;max-height:60vh}
+.diff span{display:block;white-space:pre;overflow-wrap:normal;padding:0 16px;width:max-content;min-width:100%}
+.diff .at{color:var(--muted)}
+.screen .who .menu{width:44px;height:44px;min-height:44px;margin:-12px -8px -12px 0;padding:0;display:grid;place-items:center;color:var(--muted);flex:none}
+.m.user .who .menu,.who .menu.end{margin-left:auto}
+.m.user .who .person{margin-left:auto}
+.m.user .who .menu{margin-left:0}
+.who .pin{color:var(--accent)}
+#tune{flex:0 1 auto;border-color:transparent;background:none;color:var(--muted);font-size:13px;padding:4px 8px}
+#tune span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#team{flex:0 1 auto}
+#steer{margin-left:auto;font-size:13px;padding:4px 12px}
+#slash{max-width:760px;margin:0 auto 8px;border:1px solid var(--line);border-radius:12px;background:var(--raised);overflow:hidden}
+#slash button{display:block;width:100%;text-align:left;border:0;border-radius:0;background:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#slash b{font-weight:500}#slash small{color:var(--muted)}
+.pair2{display:flex;align-items:stretch;margin:4px 12px;gap:4px}
+.pair2 .member{margin:0;flex:1}
+.pair2 .square{height:auto;width:48px}
+@media(prefers-reduced-motion:no-preference){.sw,.sw:after{transition:left .15s ease-out,background-color .15s}}
 </style>
 </head>
 <body>
@@ -250,7 +326,7 @@ button.primary:focus-visible{box-shadow:0 0 0 2px var(--panel)}
 </div>
 
 <div id="list" class="screen hidden">
-  <header><h1><img src="/icon.png" alt="">Tandem</h1><button class="ghost hidden" id="changepc">Change PC</button><button class="ghost" id="refresh" aria-label="Refresh">↻</button></header>
+  <header><h1><img src="/icon.png" alt="">Tandem</h1><button class="ghost hidden" id="changepc">Change PC</button><button class="ghost" id="refresh" aria-label="Refresh">↻</button><button class="square ghost" id="prefs" aria-label="Settings"></button></header>
   <div id="off1" class="offline hidden">Can't reach Tandem. Retrying…</div>
   <div id="searchbox"><input id="search" type="search" placeholder="Search chats and projects" aria-label="Search chats and projects"></div>
   <div class="scroll" id="chats"></div>
@@ -258,12 +334,13 @@ button.primary:focus-visible{box-shadow:0 0 0 2px var(--panel)}
 </div>
 
 <div id="chat" class="screen hidden">
-  <header><button class="back square" id="back" aria-label="Back">‹</button><h1 id="ctitle"></h1><button class="square ghost hidden" id="sessions" aria-label="Project sessions"></button><button class="ghost hidden" id="stop">Stop</button></header>
+  <header><button class="back square" id="back" aria-label="Back">‹</button><h1 id="ctitle"></h1><button class="ghost hidden" id="stop">Stop</button><button class="square ghost" id="options" aria-label="Chat options"></button></header>
   <div id="off2" class="offline hidden">Can't reach Tandem. Retrying…</div>
   <div class="scroll" id="tscroll"><div class="msgs" id="msgs"></div></div>
   <footer>
     <button class="hidden" id="jump">↓ Latest</button>
-    <div class="status hidden" role="status" id="status"></div>
+    <div class="status hidden"><span id="status" role="status"></span><button class="hidden" id="steer">Send as correction</button></div>
+    <div class="hidden" id="slash"></div>
     <div class="compose">
       <div id="tray" aria-live="polite"></div>
       <textarea id="input" rows="1" placeholder="Message the team…" aria-label="Message"></textarea>
@@ -271,10 +348,16 @@ button.primary:focus-visible{box-shadow:0 0 0 2px var(--panel)}
         <input type="file" id="photos" accept="image/*" multiple hidden>
         <button class="square ghost" id="attach" aria-label="Attach images"></button>
         <button id="team" aria-label="Choose agents" aria-haspopup="dialog">Agents</button>
+        <button id="tune" class="hidden"></button>
         <button class="primary square" id="send" aria-label="Send" disabled>↑</button>
       </div>
     </div>
   </footer>
+</div>
+
+<div id="page" class="screen hidden">
+  <header><button class="back square" id="pback" aria-label="Back"></button><h1 id="ptitle"></h1></header>
+  <div class="scroll" id="pbody"></div>
 </div>
 
 <dialog class="viewer" id="player">
@@ -311,7 +394,7 @@ $("attach").innerHTML=glyph("M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-
 $("zoom").innerHTML=expand;
 const avatar=name=>'<span class="avatar" aria-hidden="true">'+esc(name.slice(0,1))+'</span>';
 let token = localStorage.getItem("tandem.token") || "";
-let cur = null, ver = "", data = null, polling = 0, picked = null, answers = {}, qpage = {}, scrolledUp = false, lastLen = 0;
+let page = null, found = new Set(), cur = null, ver = "", data = null, polling = 0, picked = null, answers = {}, qpage = {}, scrolledUp = false, lastLen = 0;
 
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function inline(s){
@@ -374,7 +457,7 @@ async function api(path,body){
 }
 async function post(path,body){try{await api(path,body);kick()}catch(e){if(e.message!="pair")toast(e.message)}}
 
-function show(name){for(const s of["pair","list","chat"])$(s).classList.toggle("hidden",s!==name)}
+function show(name){if(name!=="page")page=null;for(const s of["pair","list","chat","page"])$(s).classList.toggle("hidden",s!==name)}
 
 // ---- pairing ----
 $("dname").value=localStorage.getItem("tandem.name")||(/iPad/.test(navigator.userAgent)?"iPad":/iPhone/.test(navigator.userAgent)?"iPhone":"Phone");
@@ -414,7 +497,8 @@ function online(ok){$("off1").classList.toggle("hidden",ok);$("off2").classList.
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&token)kick()});
 
 function render(){
-  if(!data)return;
+  // A page over the chat keeps its own data; the chat is drawn on return.
+  if(!data||page)return;
   if(cur&&data.chat)renderChat(data.chat);
   else if(cur){closeChat();toast("This chat is no longer available.")}
   else renderList();
@@ -423,10 +507,9 @@ function render(){
 // ---- chat list ----
 function renderList(){
   const el=$("chats");
-  if(!data.chats.length){el.innerHTML='<div class="empty">No chats yet.</div>';return}
   const groups=new Map(), query=$("search").value.toLowerCase().trim();
   for(const c of data.chats){
-    if(![c.title,c.project,c.preview].some(s=>s?.toLowerCase().includes(query)))continue;
+    if(![c.title,c.project,c.preview].some(s=>s?.toLowerCase().includes(query))&&!found.has(c.id))continue;
     const g=c.pinned?"Pinned":c.project;if(!groups.has(g))groups.set(g,[]);groups.get(g).push(c)}
   let h="";
   for(const[g,l]of groups){
@@ -436,7 +519,8 @@ function renderList(){
        +(c.waiting?'<span class="badge">Needs you</span>':c.busy?'<span class="dot"></span>':'<small style="color:var(--muted)">'+ago(c.updated)+"</small>")+"</div>";
     }
   }
-  el.innerHTML=h||'<div class="empty">No matching chats</div>';
+  el.innerHTML=(h||'<div class="empty">'+(query?"No matching chats":"No chats yet.")+"</div>")+(data.archived&&!query?'<button class="set" id="archived"><span class="l">Archived chats</span><span class="v">'+data.archived+"</span>"+chevron+"</button>":"");
+  if($("archived"))$("archived").onclick=()=>openPage("archived");
   el.querySelectorAll(".chat").forEach(d=>{
     d.onclick=()=>openChat(d.dataset.id);
     d.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();d.click()}};
@@ -446,20 +530,16 @@ $("search").oninput=()=>{if(data)renderList()};
 function openChat(id,push=true){
   clearPictures();cur=id;picked=null;answers={};qpage={};lastLen=0;scrolledUp=false;
   $("ctitle").textContent="";$("team").textContent="Agents";
-  for(const name of ["status","jump","stop","sessions"])$(name).classList.add("hidden");
-  show("chat");restoreDraft();if(push)history.pushState({c:id},"");kick();
+  for(const name of ["jump","stop","tune","steer","slash"])$(name).classList.add("hidden");
+  $("status").parentElement.classList.add("hidden");
+  show("chat");restoreDraft();if(push)history.pushState({d:depth()+1,c:id},"");kick();
 }
 function closeChat(){
   $("viewer").close();$("sheet").close();clearPictures();
   cur=null;show("list");renderList();kick()
 }
 $("back").onclick=()=>history.back();
-window.onpopstate=e=>{
-  $("sheet").close();$("viewer").close();
-  if(e.state?.c)openChat(e.state.c,false);else if(cur)closeChat();
-};
-$("sessions").innerHTML=glyph("M6 4v12m0-6c0 5 12 5 12-3M3 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0M15 4a3 3 0 1 0 6 0 3 3 0 1 0-6 0");
-$("sessions").onclick=()=>{
+function showSessions(){
   const c=data.chat;
   if(c?.id!==cur)return;
   const links=c.linked||[];
@@ -472,22 +552,12 @@ $("sessions").onclick=()=>{
   $("sheetin").querySelectorAll("[data-linked]").forEach(b=>b.onclick=()=>{
     $("sheet").close();openChat(links[+b.dataset.linked].id);
   });
-};
+}
 $("refresh").onclick=kick;
 // Inside the Tandem iPhone app, which can point at another PC.
 const native=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.tandem;
 if(native){$("changepc").classList.remove("hidden");$("changepc").onclick=()=>native.postMessage("change")}
 
-$("newchat").onclick=()=>{
-  const ps=(data&&data.projects)||[];
-  let h='<h3>New chat</h3><button class="opt" data-talk="1">Just talk<small>Chat without files</small></button>';
-  for(const p of ps)h+='<button class="opt" data-cwd="'+esc(p.cwd)+'">'+esc(p.name)+"<small>"+esc(p.cwd)+"</small></button>";
-  $("sheetin").innerHTML=h;openSheet();
-  $("sheetin").querySelectorAll(".opt").forEach(o=>o.onclick=async()=>{
-    $("sheet").close();
-    try{const r=await api("/api/new",o.dataset.talk?{talk:true}:{cwd:o.dataset.cwd});openChat(r.id)}catch(e){toast(e.message)}
-  });
-};
 $("sheet").onclick=e=>{if(e.target===$("sheet"))$("sheet").close()};
 
 
@@ -495,7 +565,6 @@ $("sheet").onclick=e=>{if(e.target===$("sheet"))$("sheet").close()};
 function renderChat(c){
   $("ctitle").innerHTML=esc(c.title)+'<span class="sub">'+esc(c.project)+" · "+esc(c.flow)+"</span>";
   $("stop").classList.toggle("hidden",!c.busy&&!c.queued);
-  $("sessions").classList.toggle("hidden",!c.projectChat);
   const box=$("tscroll");
   const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<80;
   const oldTop=box.scrollTop;
@@ -529,7 +598,9 @@ function renderChat(c){
     const to=user&&it.to?" <small>to "+esc(it.to)+"</small>":it.peer?" <small>to the team</small>":"";
     const model=it.model&&!user?"<small>"+esc(it.model)+"</small>":"";
     const time=it.ts&&!user?'<time>'+esc(new Date(it.ts*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}))+'</time>':"";
-    h+='<div class="m'+(user?" user":"")+(it.live?" live":"")+'" style="--c:'+color(it.who)+'"><div class="who"><span class="person">'+(user?"":avatar(it.who))+esc(it.who)+'</span>'+to+model+time+'</div><div class="body">'+body+'</div></div>';
+    const menu=it.kind==="text"&&!it.live?'<button class="ghost menu'+(time?"":" end")+'" data-menu="'+esc(it.id)+'" aria-label="Message options">'+dots+"</button>":"";
+    const pin=c.pins.includes(it.id)?'<small class="pin">Pinned</small>':"";
+    h+='<div class="m'+(user?" user":"")+(it.live?" live":"")+'" style="--c:'+color(it.who)+'"><div class="who"><span class="person">'+(user?"":avatar(it.who))+esc(it.who)+'</span>'+to+model+pin+time+menu+'</div><div class="body">'+body+'</div></div>';
   }
   flush();
   h+=cards(c);
@@ -542,12 +613,12 @@ function renderChat(c){
     else photosInView.observe(btn);
   });
   box.querySelectorAll(".clip").forEach(b=>b.onclick=()=>playClip(c,c.items.find(it=>it.id===b.dataset.item)));
-  wireCards(c);
+  wireCards(c);wireChat(c);
   if(keep){const i=document.querySelector('[data-ap="'+keep[0]+'"] [data-other]');if(i){i.focus();i.setSelectionRange(keep[1],keep[1])}}
   const busy=c.agents.filter(a=>a.busy).map(a=>a.name);
   const working=busy.length>2?busy.length+" agents":busy.join(", ");
-  $("status").classList.toggle("hidden",!busy.length&&!c.queued);
-  $("status").innerHTML=(busy.length?'<span class="dot"></span>'+esc(working)+(busy.length>1?" are":" is")+" working":"")+(c.queued?" · "+c.queued+" queued":"");
+  $("status").parentElement.classList.toggle("hidden",!busy.length&&!c.queued);
+  $("status").innerHTML=(busy.length?'<span class="dot" style="display:inline-block;margin-right:8px"></span>'+esc(working)+(busy.length>1?" are":" is")+" working":"")+(c.queued?(busy.length?" · ":"")+c.queued+" queued":"");
   renderTeam(c);
   box.scrollTop=lastLen===0||atBottom?box.scrollHeight:oldTop;
   lastLen=c.items.length;
@@ -674,12 +745,12 @@ function cards(c){
         +'<div class="row"><button class="ghost" data-judge>Let the team decide</button></div></div>';
     }
     if(c.plan.draft){
-      h+='<div class="card"><h3>The plan is ready</h3><div class="draft body">'+md(c.plan.draft)+'</div><div class="row"><button class="primary" data-build="1">Approve and build</button><button data-build="0">Approve the plan only</button></div><div style="color:var(--muted);font-size:13px;margin-top:4px">Or reply below to change it.</div></div>';
+      h+='<div class="card"><h3>The plan is ready</h3><div class="draft body">'+md(c.plan.draft)+'</div><div class="row"><button class="primary" data-build="1">Approve and build</button>'+(c.plan.tasks?'<button data-build="tasks">Approve and run as '+c.plan.tasks+' tasks</button>':"")+'<button data-build="0">Approve the plan only</button></div><div style="color:var(--muted);font-size:13px;margin-top:4px">Or reply below to change it.</div></div>';
     }else if(c.plan.questions.length&&!open.length){
       h+='<div class="notice">Thanks, '+esc(c.plan.writer)+" is writing the plan.</div>";
     }
   }
-  return h;
+  return h+workCards(c);
 }
 
 // A question card shows one question at a time. Picking an answer moves on to the next;
@@ -749,7 +820,7 @@ function wireCards(c){
     inp.onkeydown=e=>{if(e.key=="Enter")send(inp.value)};
     card.querySelector("[data-judge]").onclick=()=>send("Use your judgment and record the assumption in the plan.");
   });
-  document.querySelectorAll("[data-build]").forEach(b=>b.onclick=()=>post("/api/plan/approve",{chat:c.id,build:b.dataset.build=="1"}));
+  document.querySelectorAll("[data-build]").forEach(b=>b.onclick=()=>post("/api/plan/approve",{chat:c.id,build:b.dataset.build=="1",tasks:b.dataset.build=="tasks"}));
 }
 
 function renderTeam(c){
@@ -768,24 +839,28 @@ function renderTeam(c){
 function showTeam(c){
   const sheet=$("sheetin"),scroll=$("members")?sheet.scrollTop:0;
   const previous=$("sheet").open?document.activeElement?.dataset.a:null;
-  sheet.innerHTML='<div class="teamtitle"><div><h3>Message agents</h3><small>Select one or more recipients</small></div><button class="primary" id="done">Done</button></div><div id="members"></div>';
-  $("members").innerHTML=c.agents.map(a=>{
+  sheet.innerHTML='<div class="teamtitle"><div><h3>Message agents</h3><small>Tap to choose who replies. Sliders open model and access.</small></div><button class="primary" id="done">Done</button></div><div id="members"></div>';
+  const all=c.agents.length>1&&picked.names.length<c.agents.length;
+  $("members").innerHTML=(all?'<div class="acts"><button class="act" id="everyone">Everyone</button></div>':"")+c.agents.map(a=>{
     const on=picked.names.includes(a.name), ctx=a.context||[];
     const usage=ctx[1]?Math.min(100,Math.round(ctx[0]*100/ctx[1]))+"% context":"";
     const meta=[a.access||a.perm,a.effort,usage].filter(Boolean).map(esc).join(" · ");
     const skills=a.skills?.length?'<small>Skills · '+a.skills.map(esc).join(", ")+'</small>':"";
-    return '<button class="member" aria-pressed="'+on+'" style="--c:'+color(a.name)+'" data-a="'+esc(a.name)+'">'+avatar(a.name)+'<span><strong>'+esc(a.name)+'</strong>'+(a.busy?' <span class="busy">● Working</span>':'')+'<small>'+esc(a.model||"Default model")+'</small><small>'+meta+'</small>'+skills+'</span><span class="select">'+(on?"✓":"")+'</span></button>';
+    return '<div class="pair2"><button class="member" aria-pressed="'+on+'" style="--c:'+color(a.name)+'" data-a="'+esc(a.name)+'">'+avatar(a.name)+'<span><strong>'+esc(a.name)+'</strong>'+(a.busy?' <span class="busy">● Working</span>':'')+'<small>'+esc(a.model||"Default model")+'</small><small>'+meta+'</small>'+skills+'</span><span class="select">'+(on?"✓":"")+'</span></button><button class="square ghost" data-edit="'+esc(a.name)+'" aria-label="'+esc(a.name)+' model and access">'+tune+"</button></div>";
   }).join("");
   openSheet();
   sheet.scrollTop=scroll;
   if(previous!=null)Array.from(sheet.querySelectorAll("[data-a]")).find(b=>b.dataset.a===previous)?.focus({preventScroll:true});
   else if(document.activeElement===document.body)$("done").focus({preventScroll:true});
   $("done").onclick=()=>$("sheet").close();
+  const chosen=()=>{picked.changed=true;renderTeam(c);saveTarget(c)};
+  if(all)$("everyone").onclick=()=>{picked.names=c.agents.map(a=>a.name);chosen()};
+  sheet.querySelectorAll("[data-edit]").forEach(b=>b.onclick=()=>openPage("agent",{chat:c.id,agent:b.dataset.edit}));
   sheet.querySelectorAll(".member").forEach(b=>b.onclick=()=>{
     const n=b.dataset.a,l=picked.names;
     if(l.includes(n)&&l.length===1)return toast("Choose another agent first");
     picked.names=l.includes(n)?l.filter(x=>x!==n):[...l,n];
-    picked.changed=true;renderTeam(c);
+    chosen();
   });
 }
 
@@ -810,6 +885,7 @@ function updateComposer(){
   input.disabled=d.sending;
   $("team").disabled=!picked||d.sending;
   $("attach").disabled=d.sending||d.preparing;
+  if(picked&&data?.chat?.id===cur)renderTune(data.chat);
 }
 function drawTray(){
   const d=draft(cur);
@@ -885,7 +961,7 @@ async function sendDraft(separate){
   d.sending=true;drawTray();
   try{
     const result=await api("/api/send",{chat:id,new_session:separate,text:d.text.trim(),agents:picked.names,images:d.images.map(im=>im.data.split(",")[1])});
-    drafts.delete(id);
+    drafts.delete(id);$("slash").classList.add("hidden");
     if(cur===id&&result.session){openChat(result.session);return}
     if(cur===id){input.value="";input.style.height="auto";$("tscroll").scrollTop=1e9;scrolledUp=false;kick()}
   }catch(e){if(e.message!=="pair")toast(e.message)}
@@ -897,8 +973,7 @@ function start(){
   if(!token){show("pair");return}
   show(cur?"chat":"list");kick();
 }
-history.replaceState({},"");
-start();
 </script>
+<script src="/control.js"></script>
 </body>
 </html>

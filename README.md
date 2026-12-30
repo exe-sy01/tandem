@@ -159,6 +159,8 @@ New sessions start in Chat mode with fresh conversation history. They retain the
 
 ### Phone chat and screenshots
 
+The phone page also controls Tandem. In a chat, tap the model beside the recipients to change it, or open **⋯** for the agents, team mode, file changes, save states, notes, schedules and chat management. The sliders icon on the chat list opens settings for connections, chat defaults, personality, teamwork, skills, MCP servers, notifications and usage. API keys, sign-in, program paths, themes and phone pairing stay on your PC, and MCP server addresses are never sent to the phone. Choices that remove approval checks ask you to confirm.
+
 Open **Settings → Phone**, enable phone control and pair on a trusted network. Use the image button in the phone composer to preview, remove or send photos. Captions are optional. Tandem prepares PNG or JPEG copies on the phone before uploading. There is no fixed photo count. The prepared images must fit within 12 MiB per message. Choose an image-capable model to discuss them. The recipient button opens the team list with model, permissions, activity and skills.
 
 Ask a tool-enabled agent to show you a screenshot. It can use `send_screenshot` with a project-relative PNG or JPEG, or `browser_send_screenshot` for a verified tab in Tandem’s browser when browser tools are enabled. The project tool accepts images up to 24 MiB, 16 megapixels and 8192 pixels per side. Capturing a game or a desktop app requires the agent to have a way to save a screenshot in the project.
