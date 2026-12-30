@@ -624,6 +624,8 @@ pub enum Global {
     Models(Agent, Vec<ModelInfo>),
     ApiModels(Agent, String, Result<Vec<ModelInfo>, String>),
     Clis(Agent, Vec<crate::util::Cli>),
+    /// Whether a direct API has a key for this base URL.
+    ApiKey(Agent, String, bool),
     /// What "Default" means right now: model, effort.
     Default(Agent, String, String),
     Account(Agent, AccountInfo),

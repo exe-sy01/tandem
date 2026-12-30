@@ -252,6 +252,53 @@ fn store_apps(prefix: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Folders on the PATH as Windows has it now. A running program keeps the one it started with,
+/// so it misses anything installed since.
+fn current_path() -> Vec<PathBuf> {
+    if !cfg!(windows) { return vec![]; }
+    [r"HKCU\Environment", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"].into_iter().flat_map(|key| {
+        let out = run_capture_until(Path::new("reg.exe"), &["query", key, "/v", "Path"], None, Some(Instant::now() + Duration::from_secs(5))).unwrap_or_default();
+        path_value(&out).split(';').filter(|d| !d.trim().is_empty()).map(|d| PathBuf::from(expand(d.trim()))).collect::<Vec<_>>()
+    }).collect()
+}
+/// The value in "    Path    REG_EXPAND_SZ    C:\one;C:\two".
+fn path_value(out: &str) -> &str {
+    out.lines().find_map(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ"))).map_or("", |(_, v)| v.trim())
+}
+/// Fill in "%NAME%" from the environment.
+fn expand(s: &str) -> String {
+    let mut parts = s.split('%');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    while let Some(name) = parts.next() {
+        match (std::env::var(name), parts.next()) {
+            (Ok(v), Some(rest)) => { out += &v; out += rest; }
+            (_, rest) => { out += "%"; out += name; if let Some(rest) = rest { out += "%"; out += rest; } }
+        }
+    }
+    out
+}
+fn installed(name: &str) -> Option<PathBuf> {
+    which(name).or_else(|| current_path().into_iter().map(|d| d.join(name)).find(|p| p.is_file()))
+}
+
+/// The file to run for an agent, where that is a single program.
+fn program_file(a: crate::model::Agent) -> Option<String> {
+    use crate::model::Agent;
+    let name = match a {
+        Agent::Claude => "claude", Agent::Codex => "codex", Agent::Grok => "grok",
+        Agent::OpenCode | Agent::OpenCode2 => "opencode", Agent::Copilot => "copilot", Agent::Antigravity => "agy",
+        Agent::Kiro => "kiro-cli", Agent::Vibe => "vibe-acp", Agent::Kimi => "kimi", _ => return None,
+    };
+    Some(if cfg!(windows) { format!("{name}.exe") } else { name.into() })
+}
+/// The program at a path the user gave: the file itself, or the folder it is in. Quotes are fine.
+pub fn program_at(a: crate::model::Agent, typed: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(typed.trim().trim_matches('"'));
+    if p.is_file() { return Some(p); }
+    let name = program_file(a)?;
+    [p.join(&name), p.join("bin").join(&name)].into_iter().find(|p| p.is_file())
+}
+
 fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
     use crate::model::Agent;
     let mut v: Vec<(PathBuf, &'static str)> = vec![];
@@ -262,7 +309,7 @@ fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
             if let Some(h) = dirs::home_dir() {
                 v.push((h.join(".local").join("bin").join(&exe), "Claude Code"));
             }
-            v.extend(which(&exe).map(|p| (p, "Claude Code")));
+            v.extend(installed(&exe).map(|p| (p, "Claude Code")));
             if cfg!(windows) {
                 let mut roots: Vec<PathBuf> = dirs::data_dir().into_iter().map(|d| d.join("Claude").join("claude-code")).collect();
                 if let Some(l) = dirs::data_local_dir() {
@@ -288,7 +335,7 @@ fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
             if let Some(l) = dirs::data_local_dir() {
                 v.push((l.join("Programs").join("OpenAI").join("Codex").join("bin").join(&exe), "Codex CLI"));
             }
-            v.extend(which(&exe).map(|p| (p, "Codex CLI")));
+            v.extend(installed(&exe).map(|p| (p, "Codex CLI")));
             v.extend(store_apps("OpenAI.Codex_").into_iter().map(|p| (p.join("app").join("resources").join(&exe), "Codex desktop app")));
         }
         Agent::Grok => {
@@ -296,7 +343,7 @@ fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
             if let Some(h) = dirs::home_dir() {
                 v.push((h.join(".grok").join("bin").join(&exe), "Grok CLI"));
             }
-            v.extend(which(&exe).map(|p| (p, "Grok CLI")));
+            v.extend(installed(&exe).map(|p| (p, "Grok CLI")));
         }
         Agent::GeminiCli => {
             // Installed with npm: Node runs its script.
@@ -305,15 +352,14 @@ fn candidates(a: crate::model::Agent) -> Vec<(PathBuf, &'static str)> {
             }
         }
         a if a.connection() => {
-            let name = match a {
-                Agent::OpenCode | Agent::OpenCode2 => "opencode", Agent::Copilot => "copilot", Agent::Antigravity => "agy",
-                Agent::Kiro => "kiro-cli", Agent::Vibe => "vibe-acp", Agent::Kimi => "kimi", _ => return v,
-            };
-            let exe = ext(name);
-            v.extend(which(&exe).map(|p| (p, a.program())));
+            let Some(exe) = program_file(a) else { return v };
+            v.extend(installed(&exe).map(|p| (p, a.program())));
             // Google's installer puts it here, and adds it to the PATH only for new terminals.
             if a == Agent::Antigravity && let Some(l) = dirs::data_local_dir() {
                 v.push((l.join("agy").join("bin").join(&exe), "Antigravity CLI"));
+            }
+            if a == Agent::Kimi && let Some(home) = dirs::home_dir() {
+                v.push((home.join(".kimi-code").join("bin").join(&exe), "Kimi Code"));
             }
             if let Some(home) = dirs::home_dir() {
                 v.push((home.join(".local/bin").join(&exe), a.program()));
@@ -605,6 +651,32 @@ fn run_capture_until(exe: &Path, args: &[&str], cwd: Option<&Path>, deadline: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_program_can_be_given_by_its_folder() {
+        use crate::model::Agent;
+        let dir = std::env::temp_dir().join(format!("tandem-program-{}", uuid::Uuid::new_v4()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(if cfg!(windows) { "kimi.exe" } else { "kimi" });
+        assert_eq!(program_at(Agent::Kimi, &bin.to_string_lossy()), None);
+        std::fs::write(&exe, "").unwrap();
+        for typed in [exe.display().to_string(), format!("\"{}\"", exe.display()), format!(" {} ", bin.display()), dir.display().to_string()] {
+            assert_eq!(program_at(Agent::Kimi, &typed).as_ref(), Some(&exe), "{typed}");
+        }
+        assert_eq!(program_at(Agent::CustomAcp, &bin.to_string_lossy()), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn registry_path_is_read_and_expanded() {
+        let out = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\one;%TANDEM_NONE%\\x\r\n\r\n";
+        assert_eq!(path_value(out), "C:\\one;%TANDEM_NONE%\\x");
+        assert_eq!(expand("%TANDEM_NONE%\\x"), "%TANDEM_NONE%\\x");
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(expand("a%PATH%b"), format!("a{path}b"));
+        if cfg!(windows) { assert!(!current_path().is_empty()); }
+    }
+
     #[test]
     fn versions_rank() {
         let k = version_key;

@@ -293,6 +293,8 @@ pub struct Settings {
     #[serde(deserialize_with = "crate::model::fill")]
     pub connection_personas: [Personality; N - 4],
     pub enabled_connections: Vec<Agent>,
+    /// Connections already switched on when found, or set by the user. Finding them again changes nothing.
+    pub known_connections: Vec<Agent>,
     pub api_text_only: Vec<Agent>,
     pub custom_api_urls: [String; 2],
     /// Direct API providers for which terminal commands are disabled.
@@ -392,6 +394,7 @@ impl Default for Settings {
             connection_paths: Default::default(),
             connection_personas: Default::default(),
             enabled_connections: vec![],
+            known_connections: vec![],
             api_text_only: vec![],
             custom_api_urls: Default::default(),
             anthropic_cache_off: false,
@@ -460,6 +463,24 @@ impl Settings {
                 let _ = std::fs::rename(&tmp, p);
             }
         }
+    }
+    /// Whether the user can chat with it.
+    pub fn is_on(&self, a: Agent) -> bool {
+        !self.off.contains(&a) && (!a.connection() || self.enabled_connections.contains(&a))
+    }
+    /// The user's own choice for a connection, which detection then leaves alone.
+    pub fn switch_connection(&mut self, a: Agent, on: bool) {
+        self.enabled_connections.retain(|x| *x != a);
+        if on { self.enabled_connections.push(a); }
+        if !self.known_connections.contains(&a) { self.known_connections.push(a); }
+    }
+    /// Switch on a connection the first time it is found. True when that changed something.
+    pub fn found_connection(&mut self, a: Agent) -> bool {
+        // OpenCode 2 runs the same program as OpenCode, and Custom ACP is whatever the user makes it.
+        if !a.connection() || matches!(a, Agent::OpenCode2 | Agent::CustomAcp) || self.known_connections.contains(&a) { return false; }
+        self.known_connections.push(a);
+        if !self.enabled_connections.contains(&a) { self.enabled_connections.push(a); }
+        true
     }
     pub fn persona(&self, a: Agent) -> &Personality {
         match a {

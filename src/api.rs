@@ -109,6 +109,17 @@ pub(crate) mod vault {
         (!v.is_empty()).then(|| v.to_owned())
     }
 
+    /// Whether a key is saved. Unlike reading it, this never asks the user to unlock their keyring.
+    pub fn exists(name: &str) -> bool {
+        let Some(exe) = tool() else { return false };
+        Command::new(exe)
+            .args(["search", "service", "tandem", "account", name])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+    }
+
     pub fn remove(name: &str) -> Result<(), String> {
         let Some(exe) = tool() else {
             return Err(format!("secret-tool is not installed. Remove {name} from your environment."));
@@ -174,9 +185,11 @@ mod vault_tests {
     fn secret_service_round_trip() {
         let key_name = format!("TANDEM_TEST_KEY_{}", uuid::Uuid::new_v4().simple());
         vault::write(&key_name, "test-vault-secret").expect("write to Secret Service");
+        assert!(vault::exists(&key_name));
         assert_eq!(vault::read(&key_name).as_deref(), Some("test-vault-secret"));
         vault::remove(&key_name).expect("remove from Secret Service");
         assert_eq!(vault::read(&key_name), None);
+        assert!(!vault::exists(&key_name));
         // Removing a missing key must remain idempotent.
         vault::remove(&key_name).expect("idempotent remove");
     }
@@ -206,6 +219,10 @@ pub fn remove_key(p: &Provider) -> Result<(), String> {
     }
 }
 pub fn has_key(p: &Provider) -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if p.credential().is_ok_and(|name| vault::exists(&name)) {
+        return true;
+    }
     key(p).is_ok()
 }
 fn key(p: &Provider) -> Result<String, String> {
