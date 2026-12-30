@@ -1,5 +1,9 @@
 ## 30 December 2026
 
+- Tandem on your phone now covers most of the desktop app. Change each agent's model, effort, access and skills, choose who replies and how the team works, and switch between Talk, Code and Game development. The ⋯ menu in a chat also has file changes with undo, separate copies, save states, pins, project notes, scheduled prompts, handoffs, rename, archive, duplicate, export and delete.
+
+- The phone page has Settings for connections, chat defaults, personality, teamwork, skills, MCP servers, notifications and general options, plus usage and limits. A message's ⋯ menu has copy, pin, edit and resend, ask again and fork. Queued messages can be edited or removed. Keys, sign-in, program paths, themes and phone pairing stay on the PC. Added phone control and privacy tests.
+
 - Fixed undo exports when the system temporary folder and Tandem data are on different drives.
 
 - Added opt-in Project Intelligence with local Graphify setup, a dependency explorer, caller analysis, chat sharing and automatic map updates. Per-project storage limits and expiry keep map storage bounded. Added graph and privacy tests.
