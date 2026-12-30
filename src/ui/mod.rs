@@ -136,6 +136,7 @@ impl App {
             for a in Agent::ALL {
                 e.start(a);
             }
+            e.find_api_keys();
         }
         let eng = Arc::new(Mutex::new(e));
         engine::spawn(eng.clone(), rx, wake);
@@ -165,6 +166,10 @@ impl App {
             "empty" => app.cur = Some(app.eng.lock().unwrap().create_talk()),
             "new" => app.new_open = true,
             "top" => app.chat.top = true,
+            "api" => {
+                app.page = Page::Prefs;
+                app.prefs.show_api = true;
+            }
             v if v.starts_with("prefs") => {
                 app.page = Page::Prefs;
                 use prefs::Tab::*;

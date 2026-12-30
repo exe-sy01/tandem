@@ -53,13 +53,14 @@ pub struct Prefs {
     pub tab: Tab,
     last: Option<Tab>,
     entered: Option<f64>,
-    show_api: bool,
+    pub(super) show_api: bool,
     selected_agent: Option<Agent>,
     cli_details: Option<Agent>,
     api_provider: Option<Agent>,
     api_key: String,
     api_url: String,
-    has_api_key: bool,
+    /// The provider whose settings are open.
+    api_details: Option<Agent>,
     fonts: Arc<Mutex<Option<Vec<(String, bool)>>>>,
     font_q: String,
     mono_only: bool,
@@ -367,25 +368,28 @@ impl Prefs {
             self.direct_api(ui, t, e);
             return;
         }
-        for (extra, heading) in [(false, "Coding agents"), (true, "Additional connections")] {
-            section(ui, t, heading);
-            Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.0;
-                for a in Agent::ALL.into_iter().filter(|a| a.api().is_none() && a.connection() == extra) {
-                    ui.push_id(a, |ui| self.cli(ui, t, e, a));
-                }
-            });
+        let (on, rest): (Vec<Agent>, Vec<Agent>) = Agent::ALL.into_iter().filter(|a| a.api().is_none())
+            .partition(|a| e.set.is_on(*a) && !e.missing(*a));
+        for (heading, list) in [("Enabled", &on), ("Available", &rest)] {
+            group(ui, t, heading, list, |ui, a| self.cli(ui, t, e, a));
+        }
+        if rest.iter().any(|a| e.missing(*a)) {
+            ui.add_space(4.0);
+            if plain(ui, t, "Look again").on_hover_text("Find programs installed since Tandem started").clicked() {
+                for a in rest { if e.missing(a) { e.start(a); } }
+            }
         }
     }
 
     fn cli(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, a: Agent) {
-        let on = !e.set.off.contains(&a) && (!a.connection() || e.set.enabled_connections.contains(&a));
+        let on = e.set.is_on(a);
         let acc = &e.account[a.i()];
-        let (status, color) = if !on {
-            (String::new(), t.muted)
-        } else if util::design_preview() {
-            ("Preview".into(), t.muted)
+        let (status, color) = if util::design_preview() {
+            (if on { "Preview".into() } else { String::new() }, t.muted)
+        } else if e.missing(a) {
+            (if a == Agent::CustomAcp { "Not set up" } else { "Not installed" }.into(), t.muted)
+        } else if !on {
+            (if e.exe(a).is_some() { "Installed".into() } else { String::new() }, t.muted)
         } else if acc.error == crate::acp::SIGNED_OUT {
             ("Sign in".into(), t.warn)
         } else if !acc.error.is_empty() {
@@ -402,26 +406,7 @@ impl Prefs {
         let hint = if acc.error.is_empty() || !on { "Connection details and sign-in".to_owned() } else { acc.error.clone() };
         ui.horizontal(|ui| {
             let expanded = self.cli_details == Some(a);
-            let w = (ui.available_width() - 56.0).max(80.0);
-            let stacked = w < t.size * 22.0;
-            let height = if stacked { t.size * 2.0 + 24.0 } else { t.size + 26.0 };
-            let (rect, r) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-            let h = anim(ui, t, r.id, r.hovered() || r.has_focus() || expanded);
-            let pos = rect.left_center();
-            let p = ui.painter_at(rect);
-            p.rect_filled(rect, t.r_small(), mix(t.raised, t.hover(), h));
-            p.text(pos + vec2(14.0, 0.0), Align2::CENTER_CENTER, if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT }, t.f(-2.0), t.muted);
-            super::marks::paint(ui, a, pos + vec2(34., 0.), 17.,
-                if on { t.agent(a) } else { mix(t.muted, t.raised, 0.42) });
-            let offset = if stacked { 0.63 * t.size } else { 0.0 };
-            p.text(pos + vec2(48.0, -offset), Align2::LEFT_CENTER, a.name(), t.b(0.0), if on { t.text } else { mix(t.text, t.muted, 0.4) });
-            if stacked {
-                p.text(pos + vec2(48.0, offset), Align2::LEFT_CENTER, &status, t.f(-1.0), color);
-            } else {
-                p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, &status, t.f(-1.0), color);
-            }
-            focus_ring(ui, t, &r);
-            r.widget_info(|| WidgetInfo::selected(Role::Button, true, expanded, format!("{} · {}", a.name(), if on { status.as_str() } else { "Off" })));
+            let r = account_row(ui, t, a, on, expanded, &status, color);
             if r.on_hover_text(hint).clicked() {
                 self.cli_details = (!expanded).then_some(a);
             }
@@ -429,8 +414,7 @@ impl Prefs {
             if toggle(ui, t, &mut want, &format!("{} in the team", a.name())).on_hover_text("Available in chat").changed() {
                 e.set.off.retain(|x| *x != a);
                 if a.connection() {
-                    e.set.enabled_connections.retain(|other| *other != a);
-                    if want { e.set.enabled_connections.push(a); }
+                    e.set.switch_connection(a, want);
                 } else if !want && e.team().iter().any(|other| *other != a) {
                     e.set.off.push(a);
                 }
@@ -515,28 +499,51 @@ impl Prefs {
     }
 
     fn direct_api(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine) {
-        let mut selected = self.api_provider.unwrap_or(Agent::OpenAI);
-        section(ui, t, "Provider");
-        card(ui, t, |ui| {
+        let (on, rest): (Vec<Agent>, Vec<Agent>) = crate::api::PROVIDERS.iter().map(|p| p.agent)
+            .partition(|a| e.set.is_on(*a) && e.api_keys[a.i()] != Some(false));
+        for (heading, list) in [("Enabled", &on), ("Available", &rest)] {
+            group(ui, t, heading, list, |ui, a| self.api_row(ui, t, e, a));
+        }
+    }
+
+    fn api_row(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, a: Agent) {
+        let on = e.set.is_on(a);
+        let (status, color) = match e.api_keys[a.i()] {
+            _ if util::design_preview() => (if on { "Preview" } else { "" }, t.muted),
+            Some(true) if on && e.set.defaults.of(a).model.is_empty() => ("Choose a model", t.warn),
+            Some(true) => ("Key available", if on { t.good } else { t.muted }),
+            Some(false) if on => ("Needs a key", t.warn),
+            None if on => ("Checking key", t.muted),
+            _ => ("", t.muted),
+        };
+        let expanded = self.api_details == Some(a);
+        ui.horizontal(|ui| {
+            if account_row(ui, t, a, on, expanded, status, color).on_hover_text("Key, model and permissions").clicked() {
+                self.api_details = (!expanded).then_some(a);
+            }
+            let mut want = on;
+            if toggle(ui, t, &mut want, &format!("{} in the team", a.name())).on_hover_text("Available in chat").changed() {
+                e.set.switch_connection(a, want);
+                if !want { e.revoke_api_terminal(a); }
+            }
+        });
+        if self.api_details == Some(a) {
+            self.api_settings(ui, t, e, a);
+        }
+    }
+
+    fn api_settings(&mut self, ui: &mut Ui, t: &Theme, e: &mut Engine, selected: Agent) {
+        Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ComboBox::from_id_salt("api-provider").width(210.0).selected_text(selected.name()).show_choices(ui, |ui| {
-                for p in crate::api::PROVIDERS {
-                    let label = if e.set.enabled_connections.contains(&p.agent) { format!("{}  ·  On", p.name) } else { p.name.into() };
-                    ui.horizontal(|ui| {
-                        let (r,_) = ui.allocate_exact_size(Vec2::splat(18.),Sense::hover());
-                        super::marks::paint(ui,p.agent,r.center(),17.,t.agent(p.agent));
-                        if ui.selectable_value(&mut selected, p.agent, label).clicked() { ui.close(); }
-                    });
-                }
-            });
             let provider = selected.api().unwrap().configured(&e.set);
             let p = &provider;
             if self.api_provider != Some(selected) {
                 self.api_key.clear();
                 self.api_provider = Some(selected);
                 self.api_url = p.base.to_string();
-                self.has_api_key = !util::design_preview() && crate::api::has_key(p);
-                if self.has_api_key && e.models[selected.i()].is_empty() { e.connect(selected); }
+                let found = !util::design_preview() && crate::api::has_key(p);
+                e.api_key(selected, found);
+                if found && e.models[selected.i()].is_empty() { e.connect(selected); }
             }
             if let Some(slot) = p.slot() {
                 ui.label(strong("OpenAI-compatible base URL", t, 0.0));
@@ -561,8 +568,9 @@ impl Prefs {
                                         e.set.custom_api_urls[slot] = base.clone();
                                         self.api_key.clear();
                                         let saved = p.configured(&e.set);
-                                        self.has_api_key = !util::design_preview() && crate::api::has_key(&saved);
-                                        if self.has_api_key { e.connect(selected); }
+                                        let found = !util::design_preview() && crate::api::has_key(&saved);
+                                        e.api_key(selected, found);
+                                        if found { e.connect(selected); }
                                     }
                                     self.api_url = base;
                                     e.toast("Endpoint saved.", false);
@@ -580,13 +588,6 @@ impl Prefs {
                 ui.label(txt(p.base.as_ref(), t, -1.5, t.muted));
             }
             ui.add_space(4.0);
-            let mut on = e.set.enabled_connections.contains(&selected);
-            row(ui, t, "Available in chat", "", |ui| {
-                if toggle(ui, t, &mut on, "Available in chat").changed() {
-                    e.set.enabled_connections.retain(|a| *a != selected);
-                    if on { e.set.enabled_connections.push(selected); }
-                }
-            });
             if selected == Agent::Anthropic {
                 let mut cache = !e.set.anthropic_cache_off;
                 row(ui,t,"Prompt caching","Reuse matching prompts for five minutes. Writes cost more and reads cost less. See Usage for estimates.",|ui| {
@@ -614,14 +615,14 @@ impl Prefs {
                     if !terminal { e.set.api_terminal_off.push(selected); }
                 }
             });
-            if !tools || !on || !terminal {
+            if !tools || !e.set.is_on(selected) || !terminal {
                 e.revoke_api_terminal(selected);
             }
             ui.separator();
             let demo = util::design_preview();
             ui.horizontal_wrapped(|ui| {
                 ui.label(strong("API key", t, 0.0));
-                if !demo && self.has_api_key { ui.label(txt(format!("{}  Key available", ic::CHECK_CIRCLE), t, -1.0, t.good)); }
+                if !demo && e.api_keys[selected.i()] == Some(true) { ui.label(txt(format!("{}  Key available", ic::CHECK_CIRCLE), t, -1.0, t.good)); }
                 if demo { ui.label(txt("Keys can be entered in your regular workspace.", t, -1.0, t.muted)); }
             });
             ui.add_enabled(!demo, TextEdit::singleline(&mut self.api_key).align(egui::Align2::LEFT_CENTER).password(true)
@@ -629,13 +630,13 @@ impl Prefs {
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(!demo && !self.api_key.trim().is_empty(), |ui| primary(ui, t, "Save key")).inner.clicked() {
                     match crate::api::save_key(p, self.api_key.trim()) {
-                        Ok(()) => { self.api_key.clear(); self.has_api_key = true; e.toast("Key saved to Windows Credential Manager.", false); e.connect(selected); }
+                        Ok(()) => { self.api_key.clear(); e.api_key(selected, true); e.toast("Key saved to Windows Credential Manager.", false); e.connect(selected); }
                         Err(err) => e.toast(err, true),
                     }
                 }
                 if ui.add_enabled(!demo, Button::new(txt("Forget saved key", t, -0.5, t.bad))).clicked() {
                     match crate::api::remove_key(p) {
-                        Ok(()) => { self.has_api_key = crate::api::has_key(p); e.models[selected.i()].clear(); e.toast("Saved key cleared.", false); }
+                        Ok(()) => { let left = crate::api::has_key(p); e.api_key(selected, left); e.models[selected.i()].clear(); e.toast("Saved key cleared.", false); }
                         Err(error) => e.toast(error,true),
                     }
                 }
@@ -1840,6 +1841,43 @@ fn phone(ui: &mut Ui, t: &Theme, s: &mut crate::settings::Settings) {
         s.remote_devices.remove(n);
         s.save();
     }
+}
+
+/// A titled card listing connections, or nothing when there are none.
+fn group(ui: &mut Ui, t: &Theme, heading: &str, list: &[Agent], mut each: impl FnMut(&mut Ui, Agent)) {
+    if list.is_empty() { return; }
+    section(ui, t, heading);
+    Frame::new().fill(t.raised).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for a in list {
+            ui.push_id(a, |ui| each(ui, *a));
+        }
+    });
+}
+
+/// The clickable part of a connection's row, with room left for its switch.
+fn account_row(ui: &mut Ui, t: &Theme, a: Agent, on: bool, expanded: bool, status: &str, color: Color32) -> Response {
+    let w = (ui.available_width() - 56.0).max(80.0);
+    let stacked = w < t.size * 22.0;
+    let height = if stacked { t.size * 2.0 + 24.0 } else { t.size + 26.0 };
+    let (rect, r) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let h = anim(ui, t, r.id, r.hovered() || r.has_focus() || expanded);
+    let pos = rect.left_center();
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, t.r_small(), mix(t.raised, t.hover(), h));
+    p.text(pos + vec2(14.0, 0.0), Align2::CENTER_CENTER, if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT }, t.f(-2.0), t.muted);
+    super::marks::paint(ui, a, pos + vec2(34., 0.), 17., if on { t.agent(a) } else { mix(t.muted, t.raised, 0.42) });
+    let offset = if stacked && !status.is_empty() { 0.63 * t.size } else { 0.0 };
+    p.text(pos + vec2(48.0, -offset), Align2::LEFT_CENTER, a.name(), t.b(0.0), if on { t.text } else { mix(t.text, t.muted, 0.4) });
+    if stacked {
+        p.text(pos + vec2(48.0, offset), Align2::LEFT_CENTER, status, t.f(-1.0), color);
+    } else {
+        p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, status, t.f(-1.0), color);
+    }
+    focus_ring(ui, t, &r);
+    r.widget_info(|| WidgetInfo::selected(Role::Button, true, expanded, format!("{} · {}", a.name(), if on { status } else { "Off" })));
+    r
 }
 
 #[cfg(test)]

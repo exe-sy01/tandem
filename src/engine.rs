@@ -624,6 +624,8 @@ pub struct Engine {
     pub sessions: Vec<Session>,
     pub models: [Vec<ModelInfo>; N],
     pub clis: [Vec<util::Cli>; N],
+    /// Whether each direct API has a key. None until looked for.
+    pub api_keys: [Option<bool>; N],
     scanned: [bool; N],
     /// What "Default" currently means: (model, effort).
     pub default_model: [(String, String); N],
@@ -678,7 +680,7 @@ impl Engine {
             updater: Default::default(),
             bot_listener: crate::grok_bots::Listener::restore(&store, &tx, set.bot_tunnel, wake.clone()),
             api_totals: store.api_totals()?,
-            set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
+            set, store, sessions, models: Default::default(), clis: Default::default(), scanned: [false; N], api_keys: [None; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), skill_folder: None, scanning_skills: false, toasts: vec![], browser: None, show: None,
             sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: Hub::start(tx.clone()).ok(), snap: crate::snap::worker().inspect(|w| { let _ = w.send(crate::snap::Job::Prune); }), codex: None, info: None, threads: HashMap::new(), run_seq: 0,
             last_flush: Instant::now(), last_usage: Instant::now(), reload_session: None, wake, tx,
@@ -699,7 +701,11 @@ impl Engine {
     }
     /// The teammates `a` can reach.
     pub fn mates(&self, a: Agent) -> Vec<Agent> {
-        self.team().into_iter().filter(|o| *o != a && self.account[o.i()].error.is_empty() && !self.missing(*o)).collect()
+        self.team().into_iter().filter(|o| *o != a && self.account[o.i()].error.is_empty() && !self.missing(*o) && self.has_model(*o)).collect()
+    }
+    /// A direct API answers only once a model is chosen, so one that was just found is not a teammate yet.
+    fn has_model(&self, a: Agent) -> bool {
+        a.api().is_none() || !self.set.defaults.of(a).model.is_empty() || self.sessions.iter().any(|s| !s.cfg.of(a).model.is_empty())
     }
 
     /// The program to run: the user's choice, otherwise the newest installed.
@@ -724,6 +730,24 @@ impl Engine {
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Global(Global::Clis(a, util::detect(a))));
         });
+    }
+
+    /// Look for saved and environment API keys. Reading a keyring can be slow, so not on the UI thread.
+    pub fn find_api_keys(&self) {
+        if crate::util::design_preview() { return; }
+        let providers: Vec<_> = crate::api::PROVIDERS.iter().map(|p| p.configured(&self.set)).collect();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for p in providers {
+                let found = !p.base.is_empty() && crate::api::has_key(&p);
+                let _ = tx.send(Msg::Global(Global::ApiKey(p.agent, p.base.to_string(), found)));
+            }
+        });
+    }
+    /// Note whether a direct API has a key, and switch it on the first time it does.
+    pub fn api_key(&mut self, a: Agent, found: bool) {
+        self.api_keys[a.i()] = Some(found);
+        if found && self.set.found_connection(a) { self.set.save(); }
     }
 
     /// Bring one agent up far enough to know models, plans and limits.
@@ -992,7 +1016,7 @@ impl Engine {
     /// A conversation with the whole team, in no project.
     pub fn create_talk(&mut self) -> String {
         let id = self.create(&util::talk_dir());
-        let team = self.team();
+        let team: Vec<Agent> = self.team().into_iter().filter(|a| self.has_model(*a)).collect();
         if let Some(i) = self.idx(&id) {
             let s = &mut self.sessions[i];
             s.cfg.talk = true;
@@ -2616,11 +2640,16 @@ impl Engine {
                     }
                 }
             }
+            Global::ApiKey(a, base, found) => {
+                // The URL may have changed while its key was looked up.
+                if a.api().is_some_and(|p| p.configured(&self.set).base == base) { self.api_key(a, found); }
+            }
             Global::Models(a, m) => self.models[a.i()] = m,
             Global::Default(a, m, e) => self.default_model[a.i()] = (m, e),
             Global::Clis(a, c) => {
                 self.clis[a.i()] = c;
                 self.scanned[a.i()] = true;
+                if self.exe(a).is_some() && self.set.found_connection(a) { self.set.save(); }
                 self.connect(a);
                 if a == Agent::Codex {
                     let cwd = self.idx(&self.set.last_session).map_or_else(String::new, |i| self.sessions[i].cwd.clone());
@@ -4517,7 +4546,7 @@ pub(crate) mod tests {
             voice: Default::default(),
             bot_listener: Default::default(),
             api_totals: Default::default(),
-            set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
+            set, store, sessions: vec![], models: Default::default(), clis: Default::default(), scanned: [false; N], api_keys: [None; N], default_model: Default::default(), account: Default::default(), limits: Default::default(), limits_at: [0; N],
             commands: vec![], daily: vec![], mcp: Default::default(), skills: Default::default(), skill_folder: None, scanning_skills: false, toasts: vec![], browser: None, show: None,
             sounds: Default::default(), completed_reply: false, attention: false, indexing: HashMap::new(), watches: HashMap::new(), hub: None, snap: None, codex: None, info: None, threads: HashMap::new(), run_seq: 0, last_flush: Instant::now(),
             last_usage: Instant::now(), reload_session: None, wake: Arc::new(|| {}), tx,
@@ -6026,5 +6055,50 @@ pub(crate) mod tests {
         e.sessions[0].run[0].run = 2;
         e.handle(Msg::Agent { session: "s".into(), agent: Agent::Claude, run: 1, ev: Ev::Notice("old".into(), true) });
         assert!(e.sessions[0].items.is_empty());
+    }
+
+    #[test]
+    fn found_connections_switch_on_once() {
+        let (mut e, _rx, _) = engine();
+        let cli = std::env::current_exe().unwrap();
+        for a in [Agent::Copilot, Agent::OpenCode, Agent::OpenCode2, Agent::Kimi] { e.set.path_mut(a).clear(); }
+        let found = || vec![util::Cli { path: cli.clone(), version: String::new(), source: "test" }];
+        // Kept from probing the stand-in program.
+        e.set.off = vec![Agent::Grok, Agent::Cursor, Agent::Copilot, Agent::OpenCode, Agent::OpenCode2, Agent::Kimi];
+        e.global(Global::Clis(Agent::Copilot, found()));
+        e.global(Global::Clis(Agent::OpenCode, found()));
+        e.global(Global::Clis(Agent::OpenCode2, found()));
+        e.global(Global::Clis(Agent::Kimi, vec![]));
+        assert_eq!(e.set.enabled_connections, [Agent::Copilot, Agent::OpenCode]);
+        // Turned off by the user, it stays off when found again.
+        e.set.switch_connection(Agent::Copilot, false);
+        e.global(Global::Clis(Agent::Copilot, found()));
+        assert_eq!(e.set.enabled_connections, [Agent::OpenCode]);
+        // Installed later.
+        e.global(Global::Clis(Agent::Kimi, found()));
+        assert_eq!(e.set.enabled_connections, [Agent::OpenCode, Agent::Kimi]);
+    }
+
+    #[test]
+    fn found_api_keys_switch_on_but_wait_for_a_model() {
+        let (mut e, _rx, _) = engine();
+        let key = |a: Agent, found| Global::ApiKey(a, a.api().unwrap().base.to_string(), found);
+        e.global(key(Agent::OpenAI, true));
+        e.global(key(Agent::Groq, false));
+        // Looked up for a URL that has since changed.
+        e.global(Global::ApiKey(Agent::CustomApi, "https://old.example/v1".into(), true));
+        assert_eq!(e.set.enabled_connections, [Agent::OpenAI]);
+        assert_eq!((e.api_keys[Agent::Groq.i()], e.api_keys[Agent::CustomApi.i()]), (Some(false), None));
+        assert!(e.team().contains(&Agent::OpenAI));
+        assert!(!e.mates(Agent::Claude).contains(&Agent::OpenAI));
+        let talk = e.create_talk();
+        assert!(!e.sessions[e.idx(&talk).unwrap()].cfg.target.includes(Agent::OpenAI));
+        e.set.defaults.of_mut(Agent::OpenAI).model = "gpt-test".into();
+        assert!(e.mates(Agent::Claude).contains(&Agent::OpenAI));
+        let talk = e.create_talk();
+        assert!(e.sessions[e.idx(&talk).unwrap()].cfg.target.includes(Agent::OpenAI));
+        e.set.switch_connection(Agent::OpenAI, false);
+        e.global(key(Agent::OpenAI, true));
+        assert!(!e.set.enabled_connections.contains(&Agent::OpenAI));
     }
 }

@@ -1,5 +1,7 @@
 ## 30 December 2026
 
+- Tandem finds installed CLIs and saved or environment API keys when it starts, switches them on the first time and lists them under Enabled in Settings → Accounts. Everything else is under Available. A connection you turn off stays off, and an API joins the team once you choose its model.
+
 - Fixed OpenAI API models such as GPT-5.4 and GPT-6 failing with a 400 error about function tools and reasoning_effort. Tandem now uses the OpenAI Responses API, so these models can reason and use tools in the same turn.
 
 ## 28 December 2026
