@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{fs, io::Cursor, path::Path};
 
 #[derive(Clone, Copy)]
-pub enum Format { Anthropic, Acp, ChatCompletions }
+pub enum Format { Anthropic, Acp, ChatCompletions, Responses }
 
 /// Build the whole list before sending. An unreadable attachment must never
 /// silently turn a visual request into a text-only prompt.
@@ -18,6 +18,7 @@ pub fn blocks(paths: &[String], format: Format) -> Result<Vec<Value>, String> {
             Format::Anthropic => json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}),
             Format::Acp => json!({"type":"image","mimeType":mime,"data":data}),
             Format::ChatCompletions => json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}),
+            Format::Responses => json!({"type":"input_image","image_url":format!("data:{mime};base64,{data}")}),
         })
     }).collect()
 }
@@ -118,9 +119,10 @@ mod tests {
         assert_eq!(blocks(&files, Format::Anthropic).unwrap()[0]["source"]["data"], data);
         assert_eq!(blocks(&files, Format::Acp).unwrap()[0]["data"], data);
         assert_eq!(blocks(&files, Format::ChatCompletions).unwrap()[0]["image_url"]["url"], format!("data:image/png;base64,{data}"));
+        assert_eq!(blocks(&files, Format::Responses).unwrap()[0]["image_url"], format!("data:image/png;base64,{data}"));
         let broken = dir.path().join("broken.png");
         std::fs::write(&broken, b"not a PNG").unwrap();
-        for format in [Format::Anthropic, Format::Acp, Format::ChatCompletions] {
+        for format in [Format::Anthropic, Format::Acp, Format::ChatCompletions, Format::Responses] {
             let error = blocks(&[file.clone(), broken.to_string_lossy().into_owned()], format).unwrap_err();
             assert!(error.contains("broken.png") && error.contains("not sent"));
         }
